@@ -8,6 +8,7 @@
 **Amended 2026-12-07 (owner decision, #2034): the delivery-bound retention.** A log file on a host exists only to be delivered: delivered in full, it is deleted after a quiet period; not delivered, it is kept for its class's retention and then deleted with a log line and a sensor (points 11 and 12, and the consequences).
 **Amended 2026-12-07 (owner decision, #2102): source ids and read positions.** A source written without an id keeps the id of the stored source it matches (the server, `aicontext/features/server/product-logs/feature.md`), and the agent removes the read positions (`data/src-<id>`) of a source the configuration no longer has, once Vector runs without it (point 18, last bullet). A source the product keeps but the host does not run (switched off, switched off from its type, skipped by the server for now) is not gone: the host configuration names it in `knownSources` and its read positions stay; the agent removes nothing when the server sends no such list (a server older than the agent). Only a source deleted from the configuration loses them. The body with the list has a version of its own and the server names each agent the version of the body it would get, so an agent upgraded to one that reads the list fetches it again, and a downgraded one fetches the body without it.
 **Amended 2026-12-08 (#2118 part 8): the `local` folder.** Vector reads a second configuration folder, `local`, beside HSM's: a host administrator's own configuration, which HSM never writes, deletes or applies its policy to. While it does not validate with HSM's files, the agent changes nothing and reports the first error (point 15).
+**Amended 2026-12-08 and 2026-12-09 (owner decisions, #2118): the simple first version.** A module names its log folder and may declare how to read it; parsing is VRL; one agent ships many products. See [the amendment](#amendment-the-simple-first-version-2118), which also lists the points below that no longer hold (2, 3, 9, 10, 12, 17).
 **Amended 2026-12-10 (owner decision, #2034):** the rules preview moved to the branch `feature/2034-first-design-extras`. Amendment D1 applies to that branch only: here nothing reads log lines into the app (points 4 and 20). The saved queries of a product type and the log catalog (#2043 step 8.2, #2042) moved there too: here a reader finds the store through the links of the product and sensor pages and the read gate (points 21 to 23). So did the administration of the store (volumes, lines per day) and the deletion of stored lines by filter (#2043 steps 8.6 and 8.7, point 27): here HSM deletes nothing from a store, and the bundled stores run without `-delete.enable`. And so did the sensors an administrator defines on a product type and the check for credentials in the stored lines (#2041; point 20 and the consequences): here the sensors from logs are the counts of each stream.
 **Supersedes:** —
 
@@ -148,6 +149,35 @@ Versions tested: Vector 0.63.0, VictoriaLogs v1.55.0, Caddy 2.11.4.
 25. **Retention is per instance and needs a restart**, as planned; a day can also be dropped at runtime by detaching its partition. A storage class stays a deployment setting.
 26. **Backup** uses VictoriaLogs partition snapshots: they were consistent (a row written after the snapshot was absent; all 1 M rows restored) and took under a second.
 27. **Delete by filter** is an asynchronous rewrite: 1.1 s for 333 k rows in the test, other products untouched. (On the branch `feature/2034-first-design-extras` only: see the amendment of 2026-12-10.)
+
+## Amendment: the simple first version (#2118)
+
+Owner decisions of 2026-12-08 and 2026-12-09. The first design asked an administrator to learn sources, structured rules and folder conventions before the first line arrived. The first version starts from what a person knows: which module writes where, and what its files look like. What was built before stays and keeps working, except what is listed under "Moved out"; it is not the way in.
+
+| Decision | Reason |
+|---|---|
+| Each module reports its own log folder through its DataCollector. Software without one is a row an administrator enters on the product. | The same software sits on different drives on different machines, so a path belongs to the product or the host, never to the product type. |
+| A module may declare its kinds (mask, start pattern, VRL). They are defaults: an administrator overrides them or switches them off on the product type. | Who writes the log knows its format; whoever runs HSM decides. |
+| The product type holds module -> kind -> parsing. Two modules may have a kind of one name with different parsings. | |
+| Parsing is VRL, the code Vector itself takes, with a deny-list (network, environment, secrets, metrics, enrichment tables). | |
+| Only files ending in `.log` and `.csv` are read from a module's folder. The agent has the list built in. | What leaves a host must not depend on the server. |
+| A folder is allowed on the host by hand, once. Access rights are never changed automatically. | A compromised server must not be able to read other files of the hosts. The price is one visit per new place; a parent folder covers later modules. |
+| One agent ships many products. The host's administrator lists the keys of the other products on the host, and each product's configuration is fetched with its own key. The server cannot add a product to an agent. | Several products share a machine. The same protection as for folders; the keys are secrets and are never logged or shown. |
+| The stream fields are `module` and `kind`. | |
+| A folder `local` for a hand-made Vector configuration that HSM does not touch. | |
+| A product without a type reads the kinds its modules declare. | |
+| A reported row is removed by hand and never expires. It comes back if the module reports again. | A service may report only at its start and run for more than 30 days. |
+| The Windows Event Log is not in the first version. Containers and the system journal come after it. | |
+
+**What no longer holds for the first version**
+
+- **Point 2, and `application` and `log` wherever they stand below:** the fields are `module` and `kind`. Lines stored before keep the old names.
+- **Point 3, "all logs of a host belong to the product of its agent":** an agent ships its own product and those whose keys the host lists. Each product's lines go to the tenant of that product's folder, with the write login its own configuration carries.
+- **Points 9 and 10, parsing by structured rules only:** a kind's parsing is VRL that an administrator or a module wrote. It runs after the masking and before the fields that say whose line it is, so it cannot change those, except `kind`. The structured rules stay for the other sources. Records of several lines are joined by the start pattern of the kind's parsing.
+- **Points 11 and 12, deletion:** files in a module's log folder are never deleted by the agent. The delivery-bound retention holds for the conventional root and for sources that allow deletion.
+- **Point 17, the Windows Event Log:** the source kind exists, but the first version does not offer it.
+
+**Moved out on 2026-12-10** to the branch `feature/2034-first-design-extras`: the rules preview, the saved queries of a product type, the log catalog, the administration of the store, the deletion of stored lines by filter, the sensors an administrator defines on a product type, and the check for credentials in the stored lines. The points this touches are named in the amendment of that date, above.
 
 ## Consequences
 

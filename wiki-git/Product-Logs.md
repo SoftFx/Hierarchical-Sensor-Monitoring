@@ -1,26 +1,159 @@
 # Product Logs
 
-> You need an HSM server built with epic [#2034](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2034) (no release number yet: your server has it when the **Configuration** menu has **Product logs**), and on each host the HSM Linux agent 0.18.4 or later or the HSM Windows agent 0.9.4 or later.
+> You need HSMServer 3.46.10 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
 
-## What you get
+The log files of your applications, from all your hosts, end up in one place where you can search them. You say once, in HSM, what each application writes and how to read it. HSM then sets up the hosts.
 
-The log files of your hosts end up in one place, where you can search them.
-You choose what to read on one page in HSM, and HSM sets up every host for you.
-Log files are deleted from the hosts once they are safely stored (or once they are too old to store), so hosts no longer fill up with old logs.
-HSM shows how much each log writes, and alerts you when logs stop arriving.
+This page is for the administrator of HSM and of the hosts. A developer whose application should report its own logs reads [DataCollector Product Logs](DataCollector-Product-Logs).
+
+| Word | Meaning |
+|---|---|
+| **Store** | The log database that keeps the lines, VictoriaLogs. HSM can run it for you. |
+| **Agent** | The HSM agent on a host. It runs **Vector**, the program that reads the files and sends the lines to the store. |
+| **Module** | One part of a product that writes logs, such as `Api`. It has one log folder on a host. |
+| **Kind** | One sort of log file in that folder, such as `event`: a name and a file mask. |
+| **Parsing** | How the lines of a kind are read: where a record starts, and which fields to take out of it. Optional. |
+| **Product type** | A named set of modules and kinds. Products that run the same software share one. |
+
+---
+
+## First setup
+
+The example: the product `Billing` runs on the Linux host `web-1`. Its module `Api` writes `*.log` files to `/srv/billing/api`.
+
+You need to be an HSM administrator and root on the host. HSM runs with Docker Compose, as in [Installation](Installation), and the host reaches it over HTTPS.
+
+### 1. Start the store
+
+On the HSM server, in the folder with `docker-compose.yml`:
+
+1. Add two lines to `.env`. If it already has a `COMPOSE_PROFILES` line, add `product-logs` to that line after a comma.
+
+   ```
+   COMPOSE_PROFILES=product-logs
+   HSM_LOGS_MODE=bundled
+   ```
+
+2. In `Config/appsettings.json`, find the section `LogStore`, which the server wrote at its first start. Change its `Mode` from `Off` to `Bundled` and leave the rest.
+3. Run `docker compose up -d`.
+
+*It worked when* the sensor `Log store/short/Available` of the product **HSM Server Monitoring** is true, about 2 minutes later.
+
+### 2. Say what the module writes
+
+Open **Configuration → Product logs**.
+
+1. Tab **Product types**: under **New product type** enter `billing` (lowercase) and click **Create**.
+2. Tab **Logs of a type**: choose `billing`. Enter `Api` in **Module name**, click **+ Module**, then **+ Kind** at the module.
+3. Enter the name `event` and, in **Files to read**, the mask `*.log`. Only `.log` and `.csv` files are read.
+4. Click **Save**.
+
+Leave **Parsing** for later: without it every line is stored as it is. When you want it, **A record starts with** takes a regular expression for the first line of a record, so that a stack trace stays with its error. **VRL** takes a short script in [Vector's language](https://vector.dev/docs/reference/vrl/) that fills fields. The [developer's page](DataCollector-Product-Logs#net) has an example of both.
+
+### 3. Give the product its type and the folder
+
+1. Tab **Products**: choose `Billing`. In **Product type** choose `billing` and click **Set**.
+2. Tab **Logs of a product**: choose `Billing` and click **+ Add module folder**. Enter the module `Api` and the folder `/srv/billing/api`. Click **Save**.
+
+The row now says `Waiting for hosts`.
+
+**If the application reports its folder itself**, do not add the row: it appears by itself, with `Application` and the host under **Set by**. If the application also declares its kinds, you need neither step 2 nor a type.
+
+### 4. Create a key for the agent
+
+The agent needs an access key of `Billing` with the permission `canSendLogs`. The site cannot give this permission, so create the key through the API (or with the [MCP](MCP) tool `create_access_key`):
+
+```bash
+HSM=https://hsm.example.com
+TOKEN=<your personal API token>
+PRODUCT=<id of Billing>
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  "$HSM/api/v1/products/$PRODUCT/accessKeys" \
+  -d '{"displayName": "logs", "permissions": ["canSendLogs"]}'
+```
+
+- The token: user menu, **Personal tokens**, with **Read-only** not ticked.
+- The product's id: choose `Billing` on the tab **Products**; the address bar ends with `product=<id>`.
+
+The `id` in the answer is the key. Keep it like a password: with it, anyone can get the store's login for writing logs.
+
+### 5. Set up the host
+
+Each host's agent has a product of its own, here `web-1`, and serves `Billing` besides it. If the host has no agent yet, create the product `web-1`, click **Download Linux probe** (or **Download Windows agent**) on that product's page, and install the package.
+
+**On Linux:**
+
+1. In `/etc/hsm-linux-probe/config.json` add at the top level `"productLogs": {"enabled": true}`, and run `sudo systemctl restart hsm-linux-probe`.
+2. In `/etc/hsm-linux-probe/logs-policy.json` put the host name of your HSM server into `sinkHosts`: `"sinkHosts": ["hsm.example.com"]`. The host sends logs nowhere else.
+3. Allow the folder, start the log service, and add the key. The last command asks for the key of step 4.
+
+   ```bash
+   sudo hsm-linux-probe-logs --allow-folder /srv/billing/api
+   sudo systemctl enable --now hsm-linux-probe-logs
+   sudo hsm-linux-probe-logs --add-product-key
+   ```
+
+The folder must exist. Every folder above it must belong to root, and only root may write there; the log folder itself may belong to the application. On Ubuntu `/var/log` does not meet this, because the group `syslog` may write there, so folders below it are refused.
+
+**On Windows**, for example with the folder `D:\Logs\Billing\Api`:
+
+1. The package from the server does not contain Vector. Take `hsm-agent-vector.zip` from the [release](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/releases) of the same agent version and unpack it. Put its folder `vector` beside `install.cmd` before you run that. If the agent is installed already, run this in PowerShell as administrator: `& "$env:ProgramFiles\HSM Agent\hsm-agent.exe" --install --vector-from <unpacked folder>\vector`.
+2. In `%ProgramData%\HSM Agent\config.json` add at the top level `"productLogs": {"enabled": true}`, and restart the service `HSMAgent`.
+3. In `%ProgramData%\HSM\logs-policy.json` put the host name of your HSM server into `sinkHosts`.
+4. In PowerShell as administrator, allow the folder and add the key of step 4:
+
+   ```powershell
+   & "$env:ProgramFiles\HSM Agent\hsm-agent.exe" --allow-logs-folder 'D:\Logs\Billing\Api'
+   & "$env:ProgramFiles\HSM Agent\hsm-agent.exe" --add-product-key
+   ```
+
+Allowing a parent folder, such as `/srv/billing`, covers every module that logs below it later. HSM cannot allow a folder from the server. That is on purpose: whoever breaks into the server still cannot read other files of your hosts.
+
+### 6. Check it
+
+On **Logs of a product**, the row of `Api` becomes `Read`, usually within a few minutes. Then click `Billing` in the product tree. Its info panel shows **Logs:** with the link **short**, which opens the store's web page with the lines of `Billing`. (The button **Open logs** in the module's row does not work yet.)
+
+### What the states mean
+
+On **Logs of a product**, each module has a state, with the reason under it:
+
+| State | Meaning | What to do |
+|---|---|---|
+| `Read` | A host reads the folder. | Nothing. |
+| `Waiting for hosts` | No host has said yet that it reads the folder. | Wait a few minutes, then look at the card below. |
+| `Not allowed on this host` | The host's administrator has not allowed the folder. | On that host, run the command the row shows. |
+| `No kinds` | Nobody said which files to read. | Add a kind for the module on **Logs of a type**. |
+| `Problem` | A host cannot read a kind, for example because its VRL does not compile. Other kinds are still read. | Read the reason in the row. |
+| `Not sent` | HSM sends the folder to no host. | Read the reason in the row. |
+
+Below the table, the card **Hosts that ship this product's logs** lists the hosts whose agent serves the product:
+
+| State | Meaning |
+|---|---|
+| `Applied` | The host runs the current configuration. |
+| `Waiting` | The host has not applied the newest configuration yet. |
+| `Refused` | The host cannot apply it. **What it means** says why: a folder or the store's address is not allowed there, or the key is blocked. |
+
+If a host is missing from the card, its agent does not have the product's key. `Silent for …` means that its agent stopped reporting. The card shows the host's name; `Unnamed host` is an agent that does not send one, an older version. A folder that an application on such a host reports stays `Waiting for hosts`, even when it is read.
+
+### A second product on the same machine
+
+`Reports` also runs on `web-1`. The agent is already there, so you only:
+
+1. do steps 2 to 4 for `Reports`;
+2. on `web-1`, allow its folder and add its key, with the same two commands as in step 5.
+
+One agent takes the keys of up to 20 other products.
+
+### A second machine
+
+`Billing` also runs on `web-2`. Do step 5 there, with the same key of `Billing`. The agent on `web-2` needs a product of its own, `web-2`. On Linux, the rule is one product per host for the agent's own key: two agents with the same one write to the same sensors and appear as one row.
+
+A folder you enter on **Logs of a product** is read on every host that serves the product. A folder an application reports is read on the host that reported it.
 
 ---
 
 ## How it works
-
-HSM keeps the log lines in a **store**: a log database, VictoriaLogs. HSM can run the store for you (the *bundled* store), or use a VictoriaLogs you already run (an *existing* store).
-
-The store is split into **storage classes**. Each class keeps lines for its own time, its **retention**. The bundled store has two classes: `short` keeps lines for 60 days and `long` for 365 days, by default. You can run one or both.
-
-Inside the store, lines are kept apart by **tenant**: a separate space, written as two numbers, `AccountID:ProjectID`. One tenant, `0:0`, is enough for most installs.
-
-HSM does not carry the log lines itself. On each host, the HSM agent runs **Vector**, a separate log shipper that comes with the agent, as its own service: `hsm-vector` on Linux, `HsmVector` on Windows. Vector reads the logs, hides passwords in them by the rules you set, and sends them straight to the store.
-
 
 ```mermaid
 flowchart LR
@@ -32,7 +165,7 @@ flowchart LR
   hsm["HSM server"]
   store[("Store<br>VictoriaLogs")]
   you["You"]
-  apps -- "log lines" --> vector
+  apps -- "log files" --> vector
   vector -- "log lines" --> store
   agent -- "fetches its settings" --> hsm
   agent -- "sets up" --> vector
@@ -40,163 +173,33 @@ flowchart LR
   you -- "search" --> store
 ```
 
-Two kinds of traffic: log lines go from Vector to the store, and the agent fetches its settings from HSM. The HSM application never handles a log line. With the bundled store, the lines still pass through the web proxy on the HSM machine (the `caddy` service), which is why the hosts send to HSM's host name. You search the store in its web UI: with the bundled store, through the link in HSM.
+1. From the modules, kinds and rules of a product, HSM makes a **host configuration**: what to read, what to hide, where to send it.
+2. The agent fetches it, has Vector check it, and applies it. If Vector refuses a new one, the last one that worked keeps running.
+3. Vector reads the files, hides passwords by your rules and sends the lines to the store. The HSM application never handles a log line. With the bundled store the lines pass through the web proxy on the HSM machine, which is why the hosts send to HSM's host name.
 
-What Vector does is decided in HSM:
+Every line says whose it is: `product`, `host`, `module` and `kind`, and `product_type` when the product has a type. The lines of one product, host, module and kind form a **stream**. (An early build stored `application` and `log` instead of `module` and `kind`; lines stored then keep the old names.)
 
-1. You say what each product's hosts read. One thing to read (a folder, some systemd units, some containers, some Windows Event Log channels) is a **source**. Products that run the same software can share their sources and rules through a **product type**: a named set of settings you give to each such product.
-2. HSM turns a product's sources and rules into a **host configuration**: what to read, how to mask it, and where to send it.
-3. HSM tells the agent on each host when there is a new version. The agent fetches its product's host configuration, checks it with Vector, and applies it. If Vector refuses a new one, the last one that worked keeps running.
-4. Vector reads the logs, masks them and sends them to the store.
-5. Once the store has every line of a file, the agent deletes the file on the host.
+### What an application reports, and what you set
 
+An application with an HSM collector can report its log folder and declare its kinds. You have the last word:
 
-```mermaid
-sequenceDiagram
-  actor Admin as Administrator
-  participant HSM as HSM server
-  participant Agent as HSM agent on the host
-  participant Vector
-  Admin->>HSM: Save sources or rules
-  HSM->>Agent: The configuration has a new version
-  Agent->>HSM: Fetch the host configuration
-  Agent->>Vector: Check it
-  alt Vector accepts it
-    Agent->>Vector: Apply it
-  else Vector refuses it
-    Agent->>Agent: Keep the last one that worked
-  end
-  Agent->>HSM: Report the version and each source's state
-```
-
-A saved change becomes a new configuration version, and HSM tells each agent the version it should run. The agent fetches it, has Vector check it, and only then applies it (on Linux its helper, `hsm-linux-probe-logs`, does the applying). Whatever happens, the agent reports back, so the **Hosts** tab and the host's sensors show whether the change arrived.
-
-Every line in the store says whose it is: the product's name (`product`), the host (`host`), the module that wrote it (`module`) and the kind of log (`kind`). When the product has a product type, the line also carries it (`product_type`). No rule can change these fields. All lines of one product, host, module and kind form a **stream**.
-
-Before #2118, `module` and `kind` were called `application` and `log`. Lines stored then keep the old names until their retention ends, so a query by `module` or `kind` does not find them. Only the server needs the upgrade, not the agents.
+- **The folder.** Enter a folder for the same module on **Logs of a product**. Your row wins, on every host. The kinds the application declared are not used then, so the type must have them.
+- **A kind.** On **Logs of a type**, declared kinds are marked `application`. **Override** copies one into the type, where you can change it. **Switch off** stops reading it on every product of the type. Then click **Save**.
+- **A row nobody needs.** Rows do not disappear by themselves. Click **Remove**, then **Save**. If the application reports its folder again, the row comes back.
 
 ---
 
-## Quick start: the bundled store and one Linux server
-
-This turns product logs on for one product and one Linux server. It takes about 15 minutes.
-
-**Before you start**
-
-- HSM runs with Docker Compose, as in [Installation](Installation), and the Linux server reaches it over HTTPS.
-- You are an HSM administrator.
-- A product, here `MyProduct`, gets data from the HSM Linux agent (the package `hsm-linux-probe`, 0.18.4 or later; `hsm-linux-probe --version` prints it) on a Linux server.
-- You have a personal API token: user menu, **Personal tokens**, create a token with **Read-only** left unticked. A token acts with your rights, so it must be yours as an administrator.
-
-**1. Start the store.** On the HSM server, in the folder with `docker-compose.yml`:
-
-- In `.env`, add these two lines. If `.env` already has a `COMPOSE_PROFILES` line, add `product-logs` to it, separated by a comma.
-
-  ```
-  COMPOSE_PROFILES=product-logs
-  HSM_LOGS_MODE=bundled
-  ```
-
-  The first line starts the store. The second switches HSM and its web proxy (the `caddy` service) to it.
-
-- In `Config/appsettings.json`, add this section at the top level, next to the other sections (mind the comma before it):
-
-  ```json
-  "LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short", "Tenants": "0:0", "PublicUrl": "" } }
-  ```
-
-  `Mode` and `HSM_LOGS_MODE` must agree: with `Mode` set to `Bundled` but no `HSM_LOGS_MODE=bundled`, HSM keeps product logs off and writes an error to its log. `PublicUrl` empty means the hosts reach the store at your HSM server's own address.
-
-- Run `docker compose up -d`. It starts the store and recreates HSM with the new settings.
-
-*It worked when:* within about 2 minutes, the sensor `Log store/short/Available` in the product **HSM Server Monitoring** is true.
-
-**2. Let the agent's key send logs.** The access key the agent uses needs the permission `canSendLogs`. Only an administrator can grant it, and only through the API (or the [MCP](MCP) tool `update_access_key`).
-
-- Find the product's id: on **Configuration → Product logs**, tab **Products**, choose `MyProduct`. The address bar now ends with `product=<id>`.
-- List the product's keys:
-
-  ```bash
-  HSM=https://hsm.example.com
-  TOKEN=hsm_pat_v1_...
-  PRODUCT=<product id>
-  curl -s -H "Authorization: Bearer $TOKEN" "$HSM/api/v1/products/$PRODUCT/accessKeys"
-  ```
-
-  A key's `id` is the key text itself, so the agent's key is the one whose `id` is the key the agent was installed with. `lastIp`, the address it was last used from, helps to find it. Note its `id` and its `permissions`.
-
-- Send the same permissions back with `canSendLogs` added. For a key with the usual agent permissions:
-
-  ```bash
-  curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    "$HSM/api/v1/products/$PRODUCT/accessKeys/<key id>" \
-    -d '{"permissions": ["canSendSensorData", "canAddNodes", "canAddSensors", "canSendLogs"]}'
-  ```
-
-  If the key had other permissions, list them instead of the first three.
-
-*It worked when:* the answer lists `canSendLogs` in `permissions`. The agent needs no restart.
-
-**3. Turn logs on for the product.** A product reads logs once it has a product type or a source of its own. A product type is the quickest; its name has nothing to do with module names. Every product that reads logs also reads one folder by convention, `/var/log/hsm` on Linux; its source is called `convention:root`.
-
-- **Configuration → Product logs**, tab **Product types**. Under **New product type**, type the name `myapp` and click **Create**.
-- Tab **Products**, choose `MyProduct`. In **Product type** choose `myapp` and click **Set**.
-
-*It worked when:* **Effective sources** lists `convention:root`, marked `convention`. In the **Hosts** card, the first table shows the platform `linux` with the configuration `composed`: HSM has built the host configuration for Linux hosts.
-
-**4. Set up the Linux server.** On the Linux server:
-
-- In `/etc/hsm-linux-probe/config.json`, add at the top level `"productLogs": {"enabled": true}`. Then run `sudo systemctl restart hsm-linux-probe`.
-- `/etc/hsm-linux-probe/logs-policy.json` is the host's policy file (see [The host's policy file](#the-hosts-policy-file)); the agent package creates it. Put the host name of your HSM server in `sinkHosts`: the host part of its address, `HSM_DOMAIN` in the server's `.env` (or the host of `PublicUrl` when you set one). With the bundled store, that is where the store is reached. The file then looks like this; leave the other values as they are:
-
-  ```json
-  { "sinkHosts": ["hsm.example.com"], "readRoots": ["/var/log/hsm"], "deletionRoots": ["/var/log/hsm"],
-    "minRetentionSecs": 3600, "deleteUndelivered": true, "journaldUnits": [], "containers": [] }
-  ```
-
-- Run:
-
-  ```bash
-  sudo hsm-linux-probe-logs --write-unit-drop-ins
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now hsm-linux-probe-logs
-  sudo systemctl try-restart hsm-vector
-  ```
-
-  The first command writes the systemd settings that let Vector and the agent's helper see the folders the policy names. The third starts the helper, `hsm-linux-probe-logs`, which applies the host configuration and starts Vector. The last restarts Vector if it already runs.
-
-*It worked when:* within about a minute, `MyProduct` has the folder `.probe/Product logs`. There, `Configuration` reads `<version> applied` and `Vector running` is true (Vector runs on the host). On **Configuration → Product logs**, tab **Hosts**, the server is listed with the state `current`.
-
-**5. Write a test line.** On the Linux server:
-
-```bash
-sudo mkdir -p /var/log/hsm/myapp/main
-echo "hello from $(hostname) at $(date -Is)" | sudo tee /var/log/hsm/myapp/main/test.log
-```
-
-*It worked when:*
-
-- Click `MyProduct` in the tree. Its info panel shows **Logs: short**. The link opens the store's web UI. Run `{product="MyProduct"}` there: the line is shown, with `module` `myapp` and `kind` `main`.
-- Within about 10 minutes, the product has the sensors `.logs/myapp/main/Lines` and `.logs/myapp/main/Bytes`.
-- About an hour later, `test.log` is gone from the Linux server: the policy's `deletionRoots` already lists `/var/log/hsm`. Its line stays in the store for 60 days.
-
-From now on, any application on that server that writes its logs to `/var/log/hsm/<module>/<kind>/` is shipped the same way, with no other setup.
-
----
-
-## Switch it on
-
-The quick start covers the common case. This part covers the rest.
+## More settings
 
 ### The store
 
-The store is set in the `LogStore` section of `Config/appsettings.json`. `Mode` is one of:
+The section `LogStore` of `Config/appsettings.json` sets the store. `Mode` is one of:
 
 - `Off`: no product logs. This is the default.
-- `Bundled`: HSM runs the store in its own Docker Compose, as in the quick start.
+- `Bundled`: HSM runs the store in its own Docker Compose. `.env` must then have `HSM_LOGS_MODE=bundled`; otherwise HSM keeps product logs off and writes an error to its log.
 - `Existing`: HSM uses a VictoriaLogs you already run. Its settings are in the [technical details](#technical-details).
 
-Each class of the bundled store runs as its own service, `logs-short` and `logs-long`; the `product-logs` profile starts both. `Classes` says which of them HSM uses: write `"Classes": "short,long"` to use both.
+The store has **storage classes**. Each keeps lines for its own time, its **retention**. The bundled store has `short` and `long`. Lines go to `short`, unless you [choose another class](#which-storage-class-a-log-goes-to). `Bundled.PublicUrl` is the address the hosts send to; empty means your HSM server's own address.
 
 The retention and the disk limit of each class are set in `.env`:
 
@@ -215,7 +218,9 @@ The retention also decides how long hosts keep a file that could not be delivere
 
 ### Tenants and product folders
 
-A product's lines go to the tenant of the HSM folder the product is in (the folder in the product tree, not a folder on disk). A product folder without its own tenant uses the store's first tenant, `0:0` in the quick start.
+Inside the store, lines are kept apart by **tenant**: a separate space, written as two numbers, `AccountID:ProjectID`. One tenant is enough for most installs.
+
+A product's lines go to the tenant of the HSM folder the product is in (the folder in the product tree, not a folder on disk). A product folder without its own tenant uses the store's first tenant, `0:0` by default.
 
 To give a product folder another tenant:
 
@@ -224,42 +229,28 @@ To give a product folder another tenant:
 
 Do it before the folder's products read logs. After that the tenant is locked, because stored lines cannot move to another tenant.
 
-### The access key
-
-The agent fetches its host configuration with its product's access key. That configuration holds the store's login, so the key needs the permission `canSendLogs`. A new key does not have it.
-
-Only an administrator can grant or remove `canSendLogs`, through the API (step 2 of the quick start) or the MCP tool `update_access_key`. The access key page on the site keeps the permission when you edit a key, but cannot grant it.
-
-### Each host
-
-**Linux.** Do step 4 of the quick start. The helper writes to the journal: `journalctl -u hsm-linux-probe-logs`.
-
-**Windows.**
-
-- In `%ProgramData%\HSM Agent\config.json`, add at the top level `"productLogs": {"enabled": true}`. Restart the agent's service, `HSMAgent`.
-- In `%ProgramData%\HSM\logs-policy.json`, put the host name of your HSM server in `sinkHosts`. The agent reads this file again every 30 seconds; nothing needs a restart.
-- Vector runs as the account `NT SERVICE\HsmVector`. It can read `%ProgramData%\HSM\logs`. For any other folder you add to `readRoots`, grant that account read access to the folder and to every folder above it.
-
-*It worked when:* the product has the folder `<computer name>/HSM Agent/Product logs`, where `Configuration` reads `<version> applied`, and the **Hosts** tab lists the host as `current`.
-
 ### The host's policy file
 
-Each host has a local policy file: `/etc/hsm-linux-probe/logs-policy.json` on Linux, `%ProgramData%\HSM\logs-policy.json` on Windows. It says what this host allows. HSM cannot widen it, only stay inside it. Its main keys:
+Each host has a local policy file: `/etc/hsm-linux-probe/logs-policy.json` on Linux, `%ProgramData%\HSM\logs-policy.json` on Windows. It says what this host allows. HSM cannot widen it. Its main keys:
 
 - `sinkHosts`: the store hosts Vector may send to. Until it names the store's host, the host sends nothing.
-- `readRoots`: the folders sources may read.
+- `readRoots`: the folders that may be read. The command that allows a folder adds it here and sets up everything else it needs.
 - `deletionRoots`: the folders the agent may delete in.
 - `deleteUndelivered` and `minRetentionSecs`: see [When files are deleted](#when-files-are-deleted).
-- `journaldUnits` and `containers` (Linux), `eventLogChannels` (Windows): what those sources may read.
+- `journaldUnits` and `containers` (Linux): which systemd units and containers may be read.
 
-Each key holds a list of text values, except `deleteUndelivered` (`true` or `false`) and `minRetentionSecs` (a number). The Linux file of the quick start is an example.
+Each key holds a list of text values, except `deleteUndelivered` (`true` or `false`) and `minRetentionSecs` (a number).
 
-On Linux, after every change to the policy, run:
+Windows reads a change within 30 seconds. On Linux, after a change by hand, run:
 
 ```bash
 sudo hsm-linux-probe-logs --write-unit-drop-ins && sudo systemctl daemon-reload \
   && sudo systemctl try-restart hsm-linux-probe-logs hsm-vector
 ```
+
+### Your own Vector configuration on a host
+
+For something HSM does not offer, put Vector configuration files of your own into the folder `local` on the host: `/var/lib/hsm-vector/local` on Linux, `%ProgramData%\HSM\vector\local` on Windows. Vector runs them beside HSM's, and HSM never changes them. While they contain an error, the agent changes nothing on the host and reports the error.
 
 ### Where you manage it
 
@@ -267,54 +258,34 @@ Everything is on the page **Configuration → Product logs**. Only administrator
 
 Every change is recorded in the **Journal**, under the kind `productLogs`.
 
-A change reaches the hosts usually within a minute. Until a host has applied it, the **Hosts** tab shows it as `behind`.
+A change reaches the hosts usually within a minute. Until a host has applied it, the card **Hosts that ship this product's logs** shows it as `Waiting`.
 
 ---
 
-## Choose what to read
+## Other ways to read logs
 
-```mermaid
-flowchart LR
-  conv["Conventional folder<br>app folder / log folder / file"]
-  folder["Another folder<br>a folder source"]
-  journal["systemd units, Linux<br>a journal source"]
-  cont["Docker containers, Linux<br>a containers source"]
-  evt["Event Log channels, Windows<br>a windowsEventLog source"]
-  vector["Vector<br>masks the lines"]
-  streams[("Streams in the store<br>product, host,<br>module, kind")]
-  conv --> vector
-  folder --> vector
-  journal --> vector
-  cont --> vector
-  evt --> vector
-  vector --> streams
-```
+Modules and kinds cover most applications. This part is for the rest: files the agent should delete after delivery, systemd units and containers. Each is a **source**, on the tab **Products**. Read a folder in one way only: read in two ways, its lines are stored twice.
 
-Each thing a host can read is a source. Whatever the source, Vector masks its lines and they land in the store as streams, named by product, host, module and kind. In the conventional folder the module and the kind are the two folders above the file; for a container the module is the container's name and the kind its stream (`stdout` or `stderr`); for the other sources you set them on the source's card.
-
+A source can also belong to a product type: the **Sources** section on the tab **Product types**. Every product of the type reads it. To leave it out for one product, untick it under **Sources of the product type** on the tab **Products**.
 
 ### The conventional folder
 
-Every product that reads logs reads one folder by convention, the **conventional root**:
+Every product that reads logs also reads one folder by convention, the **conventional root**:
 
 | Host | Folder |
 |---|---|
 | Linux | `/var/log/hsm/<module>/<kind>/<file>` |
 | Windows | `%ProgramData%\HSM\logs\<module>\<kind>\<file>` |
 
-The two folders above a file name its module and its kind. An application that writes its logs there needs no other setup. This is what the quick start used.
+The two folders above a file name its module and its kind. An application that writes there needs no row and no kind.
 
-### Product types
+- The agent deletes the files there once they are stored: see [When files are deleted](#when-files-are-deleted).
+- **If the agent serves more than one product, every one of them reads this folder**, and its lines are stored under each. Switch it off for all products but one: tab **Products**, **Own sources**, choose **the conventional root (change or switch off)**, click **Add source**, untick **Enabled**, click **Save sources**.
+- Do not enter a folder below it as a module's folder.
 
-A product type is created on the **Product types** tab and given to a product on the **Products** tab. Its settings are in sections: **Rules**, **Sources** and **Masking**.
+### A folder the agent cleans up
 
-A type's sources are in its **Sources** section. Every product of the type reads them. To leave one out for one product, untick it under **Sources of the product type** on the **Products** tab.
-
-**Which storage class a log goes to.** In the **Rules** section of a type, **Storage classes** has routes: a module and a kind (wildcards allowed) and the class they go to. The first route that matches wins. A log that no route matches goes to the type's **Default class (lines no route picks)**, set in the same card, or else to the store's first class. Click **Save rules** to keep the change. The class is chosen per module and kind, never per line, so one file has one retention.
-
-### A folder outside the conventional root
-
-Add a source of kind `folder`. On the **Products** tab, under **Own sources**, choose `folder` and click **Add source**. The card asks for:
+Use a source of kind `folder` when the agent should delete the files after delivery, or when you need to leave files out. On the **Products** tab, under **Own sources**, choose `folder` and click **Add source**. The card asks for:
 
 - **Module** and **Kind**: the names its lines are stored under (`module` and `logKind` in the API, where a source's `kind` is the kind of source).
 - **Path**: the folder, as an absolute path.
@@ -323,23 +294,23 @@ Add a source of kind `folder`. On the **Products** tab, under **Own sources**, c
 
 Then click **Save sources**.
 
-For example, an application that writes `/opt/billing/logs/*.log` and a noisy `debug.log` you do not want:
+For example, an application that writes `/opt/billing/worker/*.log` and a noisy `debug.log` you do not want:
 
 | Field | Value |
 |---|---|
 | Kind | `folder` |
-| Module | `billing` |
+| Module | `worker` |
 | Kind | `main` |
-| Path | `/opt/billing/logs` |
+| Path | `/opt/billing/worker` |
 | File masks | `*.log` |
 | Exclusions | `debug.log` |
 | Delete uploaded files | ticked |
 
-The host's policy must allow the folder: add `/opt/billing/logs` to `readRoots`. For the agent to delete there, also add it to `deletionRoots`. On Linux, then run the commands of [The host's policy file](#the-hosts-policy-file). On Windows, also grant `NT SERVICE\HsmVector` read access to the folder (see [Each host](#each-host)).
+On the host, allow the folder as in [step 5](#5-set-up-the-host). For the agent to delete there, also add it to `deletionRoots` in [the host's policy file](#the-hosts-policy-file).
 
 The agent only ever deletes files a source reads. Here, `debug.log` and any other file the masks do not name are never touched.
 
-*It worked when:* once the host has applied the change, the card shows the source's id (`id …`), and the host has a sensor for it, `.probe/Product logs/Sources/src-…` on Linux, named after that id. It reads `ok`, and `{product="MyProduct", module="billing"}` finds its lines. If the policy does not allow the folder, that sensor reads `not applied` with the reason.
+*It worked when* `{product="Billing", module="worker"}` finds its lines in the store. If not, see [Something is wrong](#something-is-wrong).
 
 The same through the API. The call replaces the product's whole list, so send the sources you keep too, each with its `id` field as `GET /api/v1/products/<id>/logs` returns it in `sources`. A new source has no id: HSM gives it one. `disabledTypeSourceIds` lists the ids of the type's sources this product leaves out.
 
@@ -347,21 +318,21 @@ The same through the API. The call replaces the product's whole list, so send th
 curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   "$HSM/api/v1/products/$PRODUCT/logs/sources" -d '{
   "sources": [
-    {"kind": "folder", "module": "billing", "logKind": "main",
-     "path": "/opt/billing/logs", "include": ["*.log"], "exclude": ["debug.log"],
+    {"kind": "folder", "module": "worker", "logKind": "main",
+     "path": "/opt/billing/worker", "include": ["*.log"], "exclude": ["debug.log"],
      "deleteUploaded": true}
   ],
   "disabledTypeSourceIds": []
 }'
 ```
 
-On Windows, write the path with a drive letter: `D:\Logs\Billing`.
+On Windows, write the path with a drive letter: `D:\Logs\Billing\Worker`.
 
 A part of a mask (the piece between two slashes) that starts with a dot cannot hold a wildcard: `.*` is refused. Name such hidden files in full.
 
 ### systemd units (Linux)
 
-Add a source of kind `journal` and list the units, one per line in **Units**. Through the API: `{"kind": "journal", "module": "myapp", "logKind": "journal", "units": ["myapp.service"]}`. HSM never ships the whole journal. The host's policy must allow the units in `journaldUnits`.
+Add a source of kind `journal` and list the units, one per line in **Units**. Through the API: `{"kind": "journal", "module": "scheduler", "logKind": "journal", "units": ["scheduler.service"]}`. HSM never ships the whole journal. The host's policy must allow the units in `journaldUnits`.
 
 ### Containers (Linux)
 
@@ -375,9 +346,9 @@ The module of each line is the container's name, and its kind the stream (`stdou
 
 A product type can have a `containers` source of its own instead.
 
-### Windows Event Log
+### Which storage class a log goes to
 
-Add a source of kind `windowsEventLog` and list its channels. The host's policy must allow them in `eventLogChannels`.
+On the tab **Product types**, in the **Rules** section of a type, **Storage classes** has routes: a module and a kind (wildcards allowed) and the class they go to. The first route that matches wins. A log that no route matches goes to the type's **Default class (lines no route picks)**, set in the same card, or else to the store's first class. Click **Save rules** to keep the change. The class is chosen per module and kind, never per line, so one file has one retention.
 
 ### Switching a source off, and removing it
 
@@ -425,7 +396,7 @@ is stored as
 login ok user=tester token=***
 ```
 
-*It worked when:* the host's `Configuration` sensor shows a new version `applied`, and new lines show `***`.
+*It worked when* new lines show `***`, usually after a minute.
 
 Masking applies to new lines only. A secret already stored stays until its class's retention ends: HSM cannot delete lines from the store. Change a password that reached the logs.
 
@@ -435,26 +406,26 @@ If masking cannot handle a line (a JSON value nested more than three levels deep
 
 ## Read the logs
 
-With the bundled store, a product's info panel (click the product in the tree) shows **Logs:** with one link per storage class. The link opens the store's web UI, already limited to that product's logs. Anyone who can see the product in HSM can read its logs.
+With the bundled store, a product's info panel (click the product in the tree) shows **Logs:** with one link per storage class. The link opens the store's web UI, already limited to that product's logs. Anyone who can see the product in HSM can read its logs. The button **Open logs** on the tab **Logs of a product** does not work yet.
 
 The web UI takes LogsQL queries. Some to start with:
 
 All lines of the product in the last hour:
 
 ```
-_time:1h {product="MyProduct"}
+_time:1h {product="Billing"}
 ```
 
 Lines with the word `error` from one module in the last day:
 
 ```
-_time:1d {product="MyProduct", module="billing"} error
+_time:1d {product="Billing", module="worker"} error
 ```
 
 The lines of one host, newest first:
 
 ```
-_time:1h {product="MyProduct", host="linux-server-1"} | sort by (_time desc)
+_time:1h {product="Billing", host="web-1"} | sort by (_time desc)
 ```
 
 With an existing store, use that store's own web UI.
@@ -476,7 +447,7 @@ The product **HSM Server Monitoring** has `Log store/<class>/` sensors for each 
 **In the store.** Lines and bytes per module and kind, last day:
 
 ```
-_time:1d {product="MyProduct"} | stats by (module, kind) count() lines, sum_len(_msg) bytes | sort by (bytes desc)
+_time:1d {product="Billing"} | stats by (module, kind) count() lines, sum_len(_msg) bytes | sort by (bytes desc)
 ```
 
 The largest products, last day:
@@ -491,7 +462,9 @@ _time:1d | stats by (product) count() lines, sum_len(_msg) bytes | sort by (byte
 
 ## When files are deleted
 
-A log file on a host exists only to be delivered. This holds on Linux and on Windows.
+**HSM never deletes the files of a module's folder.** The application, or you, must clean them up.
+
+This part is about the conventional root and the sources with **Delete uploaded files**. Their files exist only to be delivered, on Linux and on Windows alike.
 
 | The file | What happens |
 |---|---|
@@ -531,37 +504,30 @@ A storage class whose retention is shorter than a day cannot take folder sources
 
 **HSM's own log.** HSM deletes its own old log files by age: the setting `Logs:RetentionDays` (in `Config/appsettings.json`, or the environment variable `Logs__RetentionDays`), 7 days by default, `0` for no limit. If an agent on the HSM server ships HSM's own log folder, set this to the retention of the class those lines go to, so the files are not deleted before the store has them.
 
-**The hidden name (Linux).** To delete a file safely, the Linux agent first renames it to a hidden name, `.<name>.hsm-deleting`, checks it once more, then removes it. Sometimes another source of the product would read that hidden name. Then the file is kept, and the sensor of the file's own source, `Product logs/Sources/<source>`, reads `deletion off`. Its comment names the other source and the exclusion mask to add to it. The Windows agent renames nothing.
+**The hidden name (Linux).** To delete a file safely, the Linux agent first renames it to a hidden name, `.<name>.hsm-deleting`, checks it once more, then removes it. Sometimes another source of the product would read that hidden name. Then the file is kept, and the state of the file's own source is `deletion off`. Its comment names the other source and the exclusion mask to add to it. The Windows agent renames nothing.
 
 ---
 
 ## Something is wrong
 
-```mermaid
-flowchart TD
-  start["Logs do not arrive"] --> listed{"Configuration → Product logs,<br>Hosts tab: is the host listed?"}
-  listed -- no --> fetch["It never fetched its configuration: check the key's<br>canSendLogs and productLogs in the agent's config;<br>on Linux, that hsm-linux-probe-logs is enabled"]
-  listed -- yes --> state{"State current?"}
-  state -- no --> problem["not applied: Problems says why,<br>for example the store's host is not in sinkHosts.<br>behind or unknown: wait a minute, then check the agent"]
-  state -- yes --> skipped{"Is your source under<br>Skipped sources?"}
-  skipped -- yes --> reason["The reason is next to it"]
-  skipped -- no --> sensors{"Host sensors: Vector running,<br>Oldest undelivered small, Not read 0?"}
-  sensors -- no --> vector["Vector is down or cannot reach the store:<br>read Errors and Configuration"]
-  sensors -- yes --> sources{"Sources/&lt;source&gt; ok?"}
-  sources -- no --> comment["Its comment says why;<br>Problems on the Hosts tab says it too"]
-  sources -- yes --> query["Lines arrive: check the query,<br>and the .logs sensors of the stream"]
-```
+Look in this order:
 
-Look in this order: the **Hosts** tab first, then the host's own sensors, then the sensors of each source and stream. The sections below explain each step.
+1. **The module's row and the card below it** on **Logs of a product**. [What the states mean](#what-the-states-mean) says what to do.
+2. **The host is not in the card.** Check, on the host, that the product's key is added, that the key has `canSendLogs`, that `productLogs` is enabled in the agent's `config.json`, and on Linux that `hsm-linux-probe-logs` is enabled.
+3. **The row says `Read`, but no lines come.** `Read` means that the host runs the configuration. It does not mean that the folder has files. Check the folder, the mask, and that the application writes new lines.
+4. **Still no lines.** Read [the host's sensors](#read-the-hosts-sensors): whether Vector runs, and how long lines wait for the store.
 
+### What you see for which product
 
-### Start with the Hosts tab
+An agent reports in full about its **own** product: on the **Hosts** tab, and with a sensor for each source. About the other products it serves, such as `Billing` in the first setup, it reports one state per product: in the card **Hosts that ship this product's logs**, and in the sensor `Product logs/Other products` of its own product, which also gives the reason.
 
-**Configuration → Product logs**, tab **Hosts**, lists every host that reports its logs. A healthy Linux server looks like this:
+### The Hosts tab
+
+**Configuration → Product logs**, tab **Hosts**, lists every agent that reads logs for its own product. A healthy Linux server looks like this:
 
 | Host | Product | Platform | Version | State | Problems | Skipped sources | Last seen |
 |---|---|---|---|---|---|---|---|
-| linux-server-1 | MyProduct | linux | 3f2a9c1d0e8b7a65 | current |  | convention:containers: No container names to include: the Linux agent ships only containers given by name (or name prefix). | 07.12.2026, 10:42:00 |
+| web-1 | web-1 | linux | 3f2a9c1d0e8b7a65 | current |  | convention:containers: No container names to include: the Linux agent ships only containers given by name (or name prefix). | 07.12.2026, 10:42:00 |
 
 - **State** `current`: the host runs the latest configuration. `behind`: it runs an older one. `not applied`: it got a configuration it could not apply; **Problems** says why. `unknown`: it has not reported a version.
 - **Problems**: why a configuration was not applied, and every source of the host that is not `ok`, as `<source>: <state> — <reason>`, in red for `error`. A source the host stopped reporting more than 5 minutes ago is not shown.
@@ -572,7 +538,7 @@ The **Products** tab, card **Hosts**, shows the same for one product, plus the c
 
 ### Read the host's sensors
 
-Each host posts sensors every minute, in the folder `Product logs` under the agent's node of the product: `.probe/Product logs` for the Linux agent, `<computer name>/HSM Agent/Product logs` for the Windows agent.
+Each host posts sensors every minute, in the folder `Product logs` under the agent's node of its own product: `.probe/Product logs` for the Linux agent, `<computer name>/HSM Agent/Product logs` for the Windows agent.
 
 - `Oldest undelivered`: how long the oldest unsent line has waited. It alerts above an hour. A broken delivery shows here first.
 - `Undelivered bytes`, `Errors`, `Discarded events`: Vector's backlog and its trouble.
@@ -580,7 +546,8 @@ Each host posts sensors every minute, in the folder `Product logs` under the age
 - `Not read`: how many sources or containers Vector does not read now; the comment names them. It alerts while it is above 0, once an hour (see below).
 - `Vector running`: whether Vector runs. It turns to Timeout when the agent stops reporting.
 - `Configuration`: the version applied, or what was not applied.
-- `Sources/<source>`: the state of each source. Anything but `ok` has a comment that says why.
+- `Other products`: the same for each other product the agent serves.
+- `Sources/<source>`: the state of each source of the own product. Anything but `ok` has a comment that says why.
 
 ### A file is not deleted (Linux)
 

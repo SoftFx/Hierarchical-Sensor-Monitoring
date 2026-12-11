@@ -997,8 +997,8 @@ From 0.15.0 the package carries [Vector](https://vector.dev), which reads the ho
 journal and container output and sends them to the product's log store (epic #2034,
 [ADR-0026](../../docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md)). From
 0.16.0 the root helper `hsm-linux-probe-logs` configures, runs and watches it and deletes log
-files by the delivery-bound retention (below); what the server sends and how the probe hands it over is the next part of #2040, so
-nothing runs on its own yet:
+files by the delivery-bound retention (below). Nothing runs until an administrator turns product
+logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
 
 - **The pinned release, unmodified.** `src/vector/vector.pin` names the version and the SHA-256 of
   its archives; `packaging/fetch-vector.sh` downloads the static `x86_64-unknown-linux-musl` build
@@ -1150,8 +1150,7 @@ defence is its input.
   does not name, VRL that calls a network, environment, secret or file function or writes to
   Vector's own log (`log`, `assert`, `assert_eq`), and refuses anything else
   before `vector validate` sees it. Read only when it is a regular file owned by root or `hsm-probe`
-  with no group or other access (opened without following a link or blocking). The probe does not
-  write it yet.
+  with no group or other access (opened without following a link or blocking).
 - **Every 30 s** it applies a changed configuration (ADR-0026 points 15–16): each file is generated,
   staged and checked with `vector validate --no-environment --resolve-secrets` on the base file plus
   the staging copy, with a cleared environment, as `hsm-vector-validate` (a user of its own in
