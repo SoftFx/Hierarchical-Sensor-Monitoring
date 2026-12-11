@@ -101,7 +101,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(rules.Success, rules.Message);
 
             foreach (var product in new[] { _fixture.Older, _fixture.Newer })
+            {
                 Assert.True(logs.SetProductType(product, type, Admin).Success);
+                Assert.True(logs.SetProductSources(product, [HostLogConfigurationServiceTests.ListedRoot], null, Admin).Success);
+            }
 
             var olderKey = AddKey(_fixture.Older);
             var newerKey = AddKey(_fixture.Newer);

@@ -1,16 +1,15 @@
 {
-  "version": "d3510fed8d03d3d9",
+  "version": "5a1fdaace9b1ff4f",
   "files": [
     {
       "name": "p2038a1d4-pipeline.json",
-      "version": "943205f1e6c5316d",
+      "version": "7badf69f9d8f3477",
       "spec": {
         "transforms": {
           "p2038a1d4-logs_mask": {
             "type": "remap",
             "inputs": [
               "p2038a1d4-stamp-audit-journal-a240870d",
-              "p2038a1d4-stamp-root",
               "p2038a1d4-stamp-srv-logs"
             ],
             "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\nif exists(.message) {\n  msg = if is_string(.message) { string!(.message) } else { encode_json(.message) }\n  msg = replace(msg, r'Bearer [A-Za-z0-9._-]+', \"Bearer ***\")\n  hsm_type = %hsm_stamp.product_type\n  if hsm_type == \"gateway\" {\n    msg = replace(msg, r'(^|[\\x01|\\r\\n])(554|925)=[^\\x01|\\r\\n]*', \"$\\{1}$\\{2}=***\")\n    if contains(msg, \"\\\\u\") || contains(msg, \"\\\\\\\"\") {\n      hsm_j, hsm_je = parse_json(msg)\n      if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {\n        hsm_w = {\"v\": hsm_j}\n        hsm_w = map_values(hsm_w, recursive: true) -> |hsm_v1| {\n          if is_string(hsm_v1) {\n            hsm_s1, hsm_e1 = parse_json(string!(hsm_v1))\n            if hsm_e1 == null && (is_object(hsm_s1) || is_array(hsm_s1)) {\n              hsm_w1 = {\"v\": hsm_s1}\n              hsm_w1 = map_values(hsm_w1, recursive: true) -> |hsm_v2| {\n                if is_string(hsm_v2) {\n                  hsm_s2, hsm_e2 = parse_json(string!(hsm_v2))\n                  if hsm_e2 == null && (is_object(hsm_s2) || is_array(hsm_s2)) {\n                    hsm_w2 = {\"v\": hsm_s2}\n                    hsm_w2 = map_values(hsm_w2, recursive: true) -> |hsm_v3| {\n                      if is_string(hsm_v3) {\n                        hsm_s3, hsm_e3 = parse_json(string!(hsm_v3))\n                        if hsm_e3 == null && (is_object(hsm_s3) || is_array(hsm_s3)) {\n                          hsm_w3 = {\"v\": hsm_s3}\n                          hsm_t3 = encode_json(hsm_w3.v)\n                          replace(hsm_t3, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                        } else { hsm_v3 }\n                      } else { hsm_v3 }\n                    }\n                    hsm_t2 = encode_json(hsm_w2.v)\n                    replace(hsm_t2, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                  } else { hsm_v2 }\n                } else { hsm_v2 }\n              }\n              hsm_t1 = encode_json(hsm_w1.v)\n              replace(hsm_t1, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n            } else { hsm_v1 }\n          } else { hsm_v1 }\n        }\n        msg = encode_json(hsm_w.v)\n      }\n    }\n    msg = replace(msg, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n    msg = replace(msg, r'(\\\\\"(?i:password)\\\\\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*)(?:\\\\\"(?:[^\"\\\\]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\"|\\\\\\\\[^\"\\\\]|\\\\[^\"\\\\])*\\\\\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\\\\\"***\\\\\\\"\")\n    if match(msg, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[\\[{]') { abort }\n    hsm_d = decode_percent(replace(msg, r'\\\\+u00([0-9a-fA-F]{2})', \"%$1\"))\n    hsm_d = replace(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*\\\\*\"\\*\\*\\*\\\\*\"', \"\")\n    hsm_unmasked = match(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*')\n    if hsm_unmasked { abort }\n  }\n  .message = msg\n}\n",
@@ -250,33 +249,6 @@
       }
     },
     {
-      "name": "p2038a1d4-source-root.json",
-      "version": "5645c33eb277192d",
-      "spec": {
-        "sources": {
-          "p2038a1d4-src-root": {
-            "type": "file",
-            "include": [
-              "/var/log/hsm/*/*/*"
-            ],
-            "exclude": [],
-            "maxLineBytes": 4194304,
-            "retentionSecs": 31536000,
-            "deleteOutsideRoot": false
-          }
-        },
-        "transforms": {
-          "p2038a1d4-stamp-root": {
-            "type": "remap",
-            "inputs": [
-              "p2038a1d4-src-root"
-            ],
-            "source": ".product = \"gateway-eu\"\n.product_type = \"gateway\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\nhsm_m = parse_regex(string(.file) ?? \"\", r'^/var/log/hsm/(?P<module>[^/]+)/(?P<kind>[^/]+)/') ?? {}\n.module = string(hsm_m.module) ?? \"\"\n.kind = string(hsm_m.kind) ?? \"\"\n"
-          }
-        }
-      }
-    },
-    {
       "name": "p2038a1d4-source-srv-logs.json",
       "version": "fafa532b318048b8",
       "spec": {
@@ -315,6 +287,7 @@
   },
   "knownSources": [
     "p2038a1d4-src-events",
+    "p2038a1d4-src-root",
     "p2038a1d4-src-win-folder"
   ]
 }

@@ -879,6 +879,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var (logs, hosts) = CreateServices();
             var a = await AddProductAsync(logs, CreateType(logs));
+            ListRoot(logs, a);
             var key = AddKey(a, LogKey);
             var tag = HostNaming.TagOf(a.Id);
 
@@ -928,6 +929,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var (logs, hosts) = CreateServices();
             var a = await AddProductAsync(logs, CreateType(logs));
+            ListRoot(logs, a);
             var key = AddKey(a, LogKey);
 
             var result = AgentController(key, "0.18.13").GetLogConfiguration(hosts, "linux", variant);
@@ -1010,6 +1012,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var billing = await AddProductAsync(logs, type);
             var infra = await AddProductAsync(logs, type);
             var idle = await AddProductAsync(logs, type);
+            ListRoot(logs, billing);
             var (own, other) = (AddKey(billing, LogKey), AddKey(infra, LogKey));
             var current = Composed(hosts, billing).Version;
             var additional = Composed(hosts, billing, HostPlatform.Linux, HostConfigurationVariant.Additional).Version;
@@ -1046,6 +1049,39 @@ namespace HSMServer.Core.Tests.ProductLogs
             // A product none of them ships has no host, and the agents' own product has no row of its shared text.
             Assert.Empty(Rows(hosts, idle));
             Assert.Empty(Rows(hosts, infra));
+        }
+
+        // The conventional root is not read for a product through another product's agent unless listed (#2118): the rows of
+        // such agents say so, with and without another source; the product's own agents read it and say nothing.
+        [Fact]
+        public async Task ASharedHost_SaysThatTheConventionalFolderIsNotReadForTheProduct()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var (own, other) = (AddKey(billing, LogKey), AddKey(infra, LogKey));
+            string Serves(string state) => $"serves also: {billing.DisplayName}; {billing.DisplayName}: {state}";
+
+            await AddValueAsync(other, infra, $"shared-1/.probe/{OtherProducts}", Serves("nothing to send"));
+            Assert.Equal([("shared-1", ProductLogHostState.Waiting,
+                $"There is nothing to send: No log source of the product can be read by a Linux agent. {HostConfigurationComposer.ConventionalRootIsShared}")], Rows(hosts, billing));
+            Assert.Equal(HostConfigurationAnswerStatus.NotFound,
+                hosts.Serve(own.Id.ToString(), "10.0.0.7", HostPlatform.Linux, "0.18.13", HostConfigurationVariant.Additional).Status);
+
+            var source = new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/var/log/billing", Include = ["*.log"], Module = "api", LogKind = "main" };
+            Assert.True(logs.SetProductSources(billing.Id, [source], null, Admin).Success);
+
+            var additional = Composed(hosts, billing, variant: HostConfigurationVariant.Additional);
+            Assert.Contains($"{HostNaming.TagOf(billing.Id)}-src-root", additional.KnownSources);
+
+            await AddValueAsync(own, billing, $"app-1/.probe/{Configuration}", $"{Composed(hosts, billing).Version} applied");
+            await AddValueAsync(other, infra, $"shared-1/.probe/{OtherProducts}", Serves($"applied {additional.Version}"));
+            Assert.Equal(
+            [
+                ("app-1", ProductLogHostState.Applied, "The host runs the current configuration."),
+                ("shared-1", ProductLogHostState.Applied, $"The host runs the current configuration. {HostConfigurationComposer.ConventionalRootIsShared}"),
+            ], Rows(hosts, billing));
         }
 
         // A Linux agent has no computer name in its path by default and says its host's name in its report folder.
@@ -1115,6 +1151,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var type = CreateType(logs);
             var billing = await AddProductAsync(logs, type);
             var infra = await AddProductAsync(logs, type);
+            ListRoot(logs, billing);
             var key = AddKey(infra, LogKey);
             var additional = Composed(hosts, billing, variant: HostConfigurationVariant.Additional).Version;
 
@@ -1296,6 +1333,12 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             return _valuesCache.GetProduct(product.Id);
         }
+
+        // The conventional root as an administrator lists it: an additional answer reads it only then (#2118).
+        internal static LogSource ListedRoot => new() { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention };
+
+        private static void ListRoot(ProductLogsService logs, ProductModel product) =>
+            Assert.True(logs.SetProductSources(product.Id, [ListedRoot], null, Admin).Success);
 
         private AccessKeyModel AddKey(ProductModel product, KeyPermissions permissions, KeyState state = KeyState.Active, DateTime? expiration = null)
         {
