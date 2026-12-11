@@ -160,8 +160,18 @@
             cache: false,
             contentType: "application/json",
             success: function (response) {
-                if (previousReceivedTime === response.time)
+                // A sensor without a value yet answers no description (an empty body). Its list is loaded all the same,
+                // once: it shows the uploads in progress (the first large file of a new sensor) or says "No data" (#2133).
+                const time = response && response.time !== undefined ? response.time : null;
+
+                if (previousReceivedTime === time)
                     return;
+
+                if (time === null) {
+                    loadFiles();
+                    previousReceivedTime = time;
+                    return;
+                }
 
                 // A large file value has no preview: the list shows its state and its download.
                 if (response.isLarge) {
