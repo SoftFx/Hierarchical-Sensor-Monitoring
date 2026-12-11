@@ -1,6 +1,6 @@
 # Product Logs
 
-> You need HSMServer 3.46.12 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
+> You need HSMServer 3.46.13 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
 
 The log files of your applications, from all your hosts, end up in one place where you can search them. You say once, in HSM, what each application writes and how to read it. HSM then sets up the hosts.
 
@@ -135,6 +135,7 @@ On **Logs of a product**, each module has a state, with the reason under it:
 | `No kinds` | Nobody said which files to read. | Add a kind for the module on **Logs of a type**. |
 | `Problem` | A host cannot read a kind, for example because its VRL does not compile. Other kinds are still read. | Read the reason in the row. |
 | `Not sent` | HSM sends the folder to no host. | Read the reason in the row. |
+| `Refused` | An application reported a folder it may not report: [the conventional folder](#the-conventional-folder), a folder above it or one in it. No host reads it through this row. | Click **Remove**. The agent reads that folder for its own product without a row. For another product, add the folder by hand if it must be read. |
 
 Below the table, the card **Hosts that ship this product's logs** lists the hosts whose agent serves the product:
 
@@ -291,7 +292,7 @@ The two folders above a file name its module and its kind. An application that w
 
 - The agent deletes the files there once they are stored: see [When files are deleted](#when-files-are-deleted).
 - **If the agent serves more than one product, it reads this folder for its own product only** (server 3.46.12 or later). For another product use a folder of its own. If it must read this one, add it by hand: tab **Products**, **Own sources**, **the conventional root (change or switch off)**, **Add source**. Enter a mask for that product's modules, for example `billing/*/*`; without one the product gets the lines of every application that writes there.
-- Do not enter a folder below it as a module's folder.
+- An application cannot report this folder, a folder above it or one in it, because it holds the logs of every product of the host. The server refuses the report, and the application gets the reason in `Collector errors` (server 3.46.13 or later). You can still enter such a folder by hand, but a folder below it is better left to the agent: with a row, its lines can be stored twice.
 
 ### A folder the agent cleans up
 

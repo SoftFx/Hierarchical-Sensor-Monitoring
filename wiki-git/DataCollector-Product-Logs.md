@@ -1,6 +1,6 @@
 # DataCollector Product Logs
 
-> You need HSMServer 3.46.12 or later and one of: HSMDataCollector `5.3.0-preview` (.NET), the native collector 0.19.0 (C, C++), the C++ wrapper 2.3.0; or a later version of it.
+> You need HSMServer 3.46.13 or later and one of: HSMDataCollector `5.3.0-preview` (.NET), the native collector 0.19.0 (C, C++), the C++ wrapper 2.3.0; or a later version of it.
 
 This page is for a developer whose application already has an HSM collector and writes log files. With one call the application tells HSM where its log files are and how to read them. The lines then appear in the log store under your product. How an administrator sets up the store and the hosts is on [Product Logs](Product-Logs).
 
@@ -156,6 +156,7 @@ In the VRL:
 |---|---|
 | `The log folder report is refused: AccessKey doesn't have CanAddSensors.` | Give the key that permission. |
 | `The log folder report is refused: folder: ...`, `module: ...` or `computerName: ...` | Nothing was taken. Correct that name or folder. |
+| `The log folder report is refused: This folder is, holds or is in the conventional log folder ...` | You reported `/var/log/hsm` (Windows: `%ProgramData%\HSM\logs`), a folder above it or one in it. The agent already reads that folder as `<module>/<kind>/<file>` for its own product, so remove the call of `ReportLogFolder`. If your application belongs to another product, write its logs to a folder of its own and report that one, or ask an HSM administrator to add the folder by hand. |
 | `The log folder is taken; 1 of its 2 declared kinds are refused and not stored: kinds[1].mask: ...` | The folder and the good kinds are in use. Correct the kind named; the count starts at 0. |
 | `HTTP 400` | The server is too old. Update it. The report goes again at the next start. |
 

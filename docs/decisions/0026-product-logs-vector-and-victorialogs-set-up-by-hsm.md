@@ -168,6 +168,7 @@ Owner decisions of 2026-12-08 and 2026-12-09. The first design asked an administ
 | A product without a type reads the kinds its modules declare. | |
 | A reported row is removed by hand and never expires. It comes back if the module reports again. | A service may report only at its start and run for more than 30 days. |
 | The Windows Event Log is not in the first version. Containers and the system journal come after it. | |
+| *Added 2026-12-11, while building it:* an agent reads the conventional root for its own product only, and a module may not report that folder, one above it or one in it. An administrator may enter it by hand for any product. | The folder holds the lines of every product of a host and is allowed on every host by default, so another product would get them with nobody's approval. |
 
 **What no longer holds for the first version**
 
