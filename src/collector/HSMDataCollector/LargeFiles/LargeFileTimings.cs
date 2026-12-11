@@ -56,6 +56,12 @@ namespace HSMDataCollector.LargeFiles
         /// <summary>How long a handed-over file waits for another process's lock on its state file before it is put back.</summary>
         internal virtual TimeSpan StateLockWait => TimeSpan.FromSeconds(5);
 
+        /// <summary>
+        /// The priority the uploader's thread takes as it starts (below normal, as the native collector's; no effect on Linux).
+        /// Tests that are not about the uploader's priority keep it normal, so a saturated CPU does not starve it.
+        /// </summary>
+        internal virtual ThreadPriority UploaderPriority => ThreadPriority.BelowNormal;
+
         /// <summary>How long Stop waits for the uploader's thread.</summary>
         internal virtual TimeSpan StopWait => TimeSpan.FromSeconds(1);
 

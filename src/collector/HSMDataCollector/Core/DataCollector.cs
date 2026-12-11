@@ -506,7 +506,12 @@ namespace HSMDataCollector.Core
                 lock (_opLock)
                 {
                     if (_lifecycle.CompleteStart())
+                    {
+                        // Before the Running handlers, which may stop the collector: the errors reported while it
+                        // took no values go to Collector errors now that its sensors are registered (#1772).
+                        _dataProcessor.OnRunning();
                         LogAndRaise(CollectorStatus.Running);
+                    }
                     return;
                 }
             }
@@ -824,7 +829,11 @@ namespace HSMDataCollector.Core
                     // A rollback stop here would run a second, start-rollback stop that clears the
                     // queues the owner is draining, so, as in Start, there is nothing left to do.
                     if (_lifecycle.CompleteStart())
+                    {
+                        // As in Start (#1772).
+                        _dataProcessor.OnRunning();
                         LogAndRaise(CollectorStatus.Running);
+                    }
                 }
             }
             catch (Exception ex)

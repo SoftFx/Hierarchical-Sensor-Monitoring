@@ -12,7 +12,8 @@ namespace HSMDataCollector.Exceptions
         private readonly ConcurrentDictionary<string, CachedMessage> _messageCache;
         private readonly TimeSpan _deduplicationWindow;
         private readonly int _maxMessages;
-        private readonly Action<string> _action;
+        // Gets a message and the number of reports it stands for (1 for a first occurrence).
+        private readonly Action<string, int> _action;
         private readonly ICollectorScheduler _ownedScheduler;
 
         private readonly ScheduledTask _task;
@@ -23,16 +24,26 @@ namespace HSMDataCollector.Exceptions
         /// Prefer the internal overload when a shared <see cref="ICollectorScheduler"/> is available.
         /// </summary>
         public MessageDeduplicator(Action<string> action, TimeSpan window, int maxMessages)
-            : this(action, window, maxMessages, scheduler: null, ownsScheduler: true)
+            : this(ToCountedAction(action), window, maxMessages, scheduler: null, ownsScheduler: true)
         {
         }
 
         internal MessageDeduplicator(ICollectorScheduler scheduler, Action<string> action, TimeSpan window, int maxMessages)
+            : this(ToCountedAction(action), window, maxMessages, scheduler ?? throw new ArgumentNullException(nameof(scheduler)), ownsScheduler: false)
+        {
+        }
+
+        /// <summary>
+        /// For a receiver that needs the message and its count apart (#1772: errors kept until the collector runs are
+        /// coalesced by message). The action gets the message as it was reported and the number of reports the
+        /// emission stands for; <see cref="BuildMessage"/> of the two is the text the other overloads emit.
+        /// </summary>
+        internal MessageDeduplicator(ICollectorScheduler scheduler, Action<string, int> action, TimeSpan window, int maxMessages)
             : this(action, window, maxMessages, scheduler ?? throw new ArgumentNullException(nameof(scheduler)), ownsScheduler: false)
         {
         }
 
-        private MessageDeduplicator(Action<string> action, TimeSpan window, int maxMessages, ICollectorScheduler scheduler, bool ownsScheduler)
+        private MessageDeduplicator(Action<string, int> action, TimeSpan window, int maxMessages, ICollectorScheduler scheduler, bool ownsScheduler)
         {
             if (maxMessages <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxMessages), "Max messages must be greater than zero.");
@@ -54,7 +65,7 @@ namespace HSMDataCollector.Exceptions
             var effectiveScheduler = scheduler ?? _ownedScheduler;
 
             var now = DateTime.UtcNow;
-            _task = effectiveScheduler.Schedule(Cleanup, now.Ceil(window) - now, window, ex => _action?.Invoke(ex.ToString()));
+            _task = effectiveScheduler.Schedule(Cleanup, now.Ceil(window) - now, window, ex => _action?.Invoke(ex.ToString(), 1));
         }
 
 
@@ -62,13 +73,13 @@ namespace HSMDataCollector.Exceptions
         {
             if (_deduplicationWindow == TimeSpan.Zero)
             {
-                _action?.Invoke(message);
+                _action?.Invoke(message, 1);
                 return;
             }
 
             var now = DateTime.UtcNow;
             var expiryTime = now + (window ?? _deduplicationWindow);
-            var messagesToSend = new List<string>();
+            var messagesToSend = new List<KeyValuePair<string, int>>();
 
             while (true)
             {
@@ -79,7 +90,7 @@ namespace HSMDataCollector.Exceptions
                         if (!TryRemoveExact(message, value))
                             continue;
 
-                        messagesToSend.Add(BuildMessage(message, value.Count + 1));
+                        messagesToSend.Add(new KeyValuePair<string, int>(message, value.Count + 1));
                         break;
                     }
 
@@ -94,7 +105,7 @@ namespace HSMDataCollector.Exceptions
 
                     if (_messageCache.TryAdd(message, new CachedMessage(expiryTime, 0)))
                     {
-                        messagesToSend.Add(message);
+                        messagesToSend.Add(new KeyValuePair<string, int>(message, 1));
                         break;
                     }
                 }
@@ -120,21 +131,21 @@ namespace HSMDataCollector.Exceptions
         private void Cleanup()
         {
             var now = DateTime.UtcNow;
-            var messagesToSend = new List<string>();
+            var messagesToSend = new List<KeyValuePair<string, int>>();
 
             RemoveExpiredMessages(now, messagesToSend);
 
             SendMessages(messagesToSend);
         }
 
-        private void RemoveExpiredMessages(DateTime now, List<string> messagesToSend)
+        private void RemoveExpiredMessages(DateTime now, List<KeyValuePair<string, int>> messagesToSend)
         {
             foreach (var item in _messageCache)
             {
                 if (item.Value.ExpireTime < now)
                 {
                     if (TryRemoveExact(item.Key, item.Value) && item.Value.Count != 0)
-                        messagesToSend.Add(BuildMessage(item.Key, item.Value.Count));
+                        messagesToSend.Add(new KeyValuePair<string, int>(item.Key, item.Value.Count));
                 }
             }
         }
@@ -168,15 +179,18 @@ namespace HSMDataCollector.Exceptions
                 .Remove(new KeyValuePair<string, CachedMessage>(message, value));
         }
 
-        private static string BuildMessage(string message, int count)
+        internal static string BuildMessage(string message, int count)
         {
             return message + (count > 1 ? $" {count} times" : string.Empty);
         }
 
-        private void SendMessages(List<string> messages)
+        private static Action<string, int> ToCountedAction(Action<string> action) =>
+            action == null ? null : new Action<string, int>((message, count) => action(BuildMessage(message, count)));
+
+        private void SendMessages(List<KeyValuePair<string, int>> messages)
         {
             foreach (var message in messages)
-                _action?.Invoke(message);
+                _action?.Invoke(message.Key, message.Value);
         }
 
         private sealed class CachedMessage

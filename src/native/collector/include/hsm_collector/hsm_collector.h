@@ -770,8 +770,8 @@ hsm_result_t hsm_collector_get_registration_json(
    product) and module. `folder` is an absolute folder of the host, sent as given (copied).
    - HSM_RESULT_INVALID_ARGUMENT: NULL collector, NULL or whitespace-only folder.
    - HSM_RESULT_INVALID_STATE: the collector has no module (empty or whitespace-only), or is disposed.
-   Every refusal is logged through the error channel (the logger and ".module/Collector errors") and
-   keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it; a
+   Every refusal is logged through the error channel (the logger and ".module/Collector errors", which
+   takes no values while the collector is stopped) and keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it; a
    call while the collector is starting or running is also sent at once; a call while it is stopped is
    sent by the next Start. On the wire it is a LogFolder command (/api/sensors/commands, or the
    session's `commands` frame), always in a request of its own, sent on a thread of its own: a server

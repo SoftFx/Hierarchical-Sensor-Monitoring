@@ -172,16 +172,20 @@ namespace HSMDataCollector.Tests
             Assert.Equal(1, sender.AcceptedReports);
         }
 
-        // A server that takes the command names a refusal in the per-path errors of its 200.
-        [Fact]
-        public async Task A_report_the_drain_sends_and_the_server_refuses_by_path_is_said()
+        // The answer to the report of the stop drain comes after the values have gone, when the queues take none: the
+        // error is kept for the next Start (#1772). A server names a refusal in the per-path errors of a 200, or in a 400.
+        [Theory]
+        [InlineData(true, "The server refused the log folder report of logs-host/logs-module: no such kind")]
+        [InlineData(false, "The server refused the log folder report of logs-host/logs-module: HTTP 400.")]
+        public async Task A_refusal_of_the_report_the_drain_sends_is_logged_once_and_sent_once_by_the_next_Start(bool byPath, string refusal)
         {
-            var sender = new OldServerSender { RefuseReports = false, FailRegistrations = true, PathError = "no such kind" };
+            var sender = new OldServerSender { RefuseReports = !byPath, ReportsRefused = 1, PathError = byPath ? "no such kind" : null, FailRegistrations = true };
             var logger = new RecordingLogger();
 
             using (var collector = CreateCollector(sender))
             {
                 collector.AddCustomLogger(logger);
+                AddCollectorErrors(collector);
                 await collector.Start();
 
                 collector.CreateIntSensor("logs/held");
@@ -189,11 +193,62 @@ namespace HSMDataCollector.Tests
                 Assert.True(collector.ReportLogFolder("/var/log/api"));
 
                 await collector.Stop();
+
+                Assert.Equal(1, sender.ReportPackages);
+                Assert.StartsWith(refusal, Assert.Single(logger.Errors, e => e.Contains("log folder report")));
+                Assert.DoesNotContain(sender.CollectorErrors, e => e.Contains("log folder report"));
+
+                // The next Start sends the folder again, and this time the server takes it.
+                sender.FailRegistrations = false;
+                sender.PathError = null;
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.CollectorErrors.Any(e => e.StartsWith(refusal)) && sender.ReportPackages == 2, Timeout),
+                            "The refusal never reached Collector errors.");
+
+                await collector.Stop();
             }
 
-            Assert.Equal(1, sender.ReportPackages);
-            Assert.Equal("The server refused the log folder report of logs-host/logs-module: no such kind",
-                         Assert.Single(logger.Errors, e => e.Contains("log folder report")));
+            Assert.Single(sender.CollectorErrors, e => e.Contains("log folder report"));
+            Assert.Single(logger.Errors, e => e.Contains("log folder report"));
+        }
+
+        // A call refused locally while the collector takes no values (#1772).
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task A_call_refused_while_the_collector_does_not_run_is_logged_once_and_sent_once_by_the_next_Start(bool afterARun)
+        {
+            const string refusal = "The log folder was not reported: the folder is empty.";
+
+            var sender = new OldServerSender();
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.AddCustomLogger(logger);
+                AddCollectorErrors(collector);
+
+                if (afterARun)
+                {
+                    await collector.Start();
+                    await collector.Stop();
+                }
+
+                Assert.False(collector.ReportLogFolder(" "));
+                Assert.Equal(refusal, Assert.Single(logger.Errors));
+                Assert.Empty(sender.CollectorErrors);
+
+                await collector.Start();
+
+                Assert.True(await sender.WaitAsync(() => sender.CollectorErrors.Count > 0, Timeout), "The refusal never reached Collector errors.");
+
+                await collector.Stop();
+            }
+
+            Assert.Equal(refusal, Assert.Single(sender.CollectorErrors));
+            Assert.Equal(refusal, Assert.Single(logger.Errors));
+            Assert.Equal(0, sender.ReportPackages);
         }
 
         // The native list: native_http_log_folder_retry_delays_match_net.
@@ -344,6 +399,14 @@ namespace HSMDataCollector.Tests
         }
 
 
+        private static void AddCollectorErrors(DataCollector collector)
+        {
+            if (DataCollector.IsWindowsOS)
+                collector.Windows.AddCollectorErrors();
+            else
+                collector.Unix.AddCollectorErrors();
+        }
+
         private static DataCollector CreateCollector(IDataSender sender, string module = "logs-module", TimeSpan? requestTimeout = null)
         {
             var collector = new DataCollector(new CollectorOptions
@@ -375,6 +438,18 @@ namespace HSMDataCollector.Tests
             private readonly List<(CommandRequestBase[] Commands, bool Accepted)> _packages = new List<(CommandRequestBase[], bool)>();
 
             private int _sends;
+
+            private readonly List<string> _collectorErrors = new List<string>();
+
+            // The values of the Collector errors sensor, as they were sent.
+            internal List<string> CollectorErrors
+            {
+                get
+                {
+                    lock (_lock)
+                        return _collectorErrors.ToList();
+                }
+            }
 
             internal int UnansweredSends { get; set; }
 
@@ -513,7 +588,13 @@ namespace HSMDataCollector.Tests
                     : answer;
             }
 
-            public ValueTask<PackageSendingInfo> SendDataAsync(IEnumerable<SensorValueBase> items, CancellationToken token) => Answer(HttpStatusCode.OK);
+            public ValueTask<PackageSendingInfo> SendDataAsync(IEnumerable<SensorValueBase> items, CancellationToken token)
+            {
+                lock (_lock)
+                    _collectorErrors.AddRange(items.OfType<StringSensorValue>().Where(v => v.Path.EndsWith("Collector errors", StringComparison.Ordinal)).Select(v => v.Value));
+
+                return Answer(HttpStatusCode.OK);
+            }
 
             public ValueTask<PackageSendingInfo> SendPriorityDataAsync(IEnumerable<SensorValueBase> items, CancellationToken token) => Answer(HttpStatusCode.OK);
 

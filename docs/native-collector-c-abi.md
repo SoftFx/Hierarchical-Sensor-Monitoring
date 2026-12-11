@@ -615,7 +615,9 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
   `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed. The
   module is checked first, as in the managed collector. Every refusal is logged through the error channel
   ("The log folder was not reported: ...", the logger and `.module/Collector errors`) and keeps the folder
-  reported before. The folder itself is sent as given.
+  reported before. While the collector is stopped, before its first Start included, that sensor takes no values,
+  so such a refusal is in the logger only (the managed collector keeps it for the next Start, #1772). The folder
+  itself is sent as given.
 - **When it is sent.** The last folder accepted is kept. Every Start sends it; a call while the
   collector is starting or running is sent at once; a call while it is stopped (or stopping) is sent by the next
   Start. It goes on a thread of its own, started by the first report, so the registrations and the values never
