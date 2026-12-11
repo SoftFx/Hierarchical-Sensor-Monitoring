@@ -346,8 +346,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Host { get; init; }
 
         // noKinds (the type names no kind of the module: not read), notAllowed (a host refuses its folder: not under the
-        // host's readRoots), refused (a host refuses it for another reason, or the server skipped it), read (every host that
-        // reports it reads it), waiting (no host reports it yet).
+        // host's readRoots), problem (a host refuses it for another reason), notSent (the server sends it to no host), read
+        // (every host that reports it reads it), waiting (no host reports it yet), refused (a collector may not report this
+        // folder: the conventional log folder, one above it or one in it; sent to no host).
         public string State { get; init; }
 
         // The host's or the server's text for a state other than read.

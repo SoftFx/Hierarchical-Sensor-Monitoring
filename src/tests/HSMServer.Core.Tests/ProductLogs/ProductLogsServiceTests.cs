@@ -1415,6 +1415,42 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
         }
 
+        // #2118: the conventional log folder is no module's to report; what the module reported before stays. A row of it
+        // stored before that rule is neither changed nor removed by the same report, however often it comes; a report of a
+        // folder of its own replaces it.
+        [Fact]
+        public async Task AReportOfTheConventionalFolder_IsRefused_AndChangesNoStoredRow()
+        {
+            const string refusal = $"The log folder report is refused: {ConventionalFolder.ReportRefused}";
+
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Equal(refusal, service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/hsm/gateway/main", collector, [EventKind]));
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector));
+            Assert.Equal(refusal, service.ReportModuleFolder(product.Id, "host-a", "Api", @"C:\ProgramData\HSM\logs", collector));
+            var taken = service.GetProduct(product.Id).Value.Model;
+            Assert.Equal("/var/log/api", Assert.Single(taken.ModuleFolders).Folder);
+
+            var stored = taken with { ModuleFolders = [taken.ModuleFolders[0] with { Folder = "/var/log/hsm", DeclaredKinds = [EventKind] }] };
+            _databaseCoreManager.DatabaseCore.PutProductLogs(ProductLogsEntityMapper.ToEntity(stored));
+            var again = CreateService();
+            _records.Clear();
+
+            for (var i = 0; i < 3; i++)
+                Assert.Equal(refusal, again.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/hsm", collector, i == 0 ? [EventKind] : null));
+
+            var model = again.GetProduct(product.Id).Value.Model;
+            Assert.Equal((stored.ModuleFolders[0], stored.Revision), (Assert.Single(model.ModuleFolders), model.Revision));
+            Assert.Empty(_records);
+
+            Assert.Null(again.ReportModuleFolder(product.Id, "host-a", "Api", "/srv/api/logs", collector));
+            Assert.Equal("/srv/api/logs", Assert.Single(again.GetProduct(product.Id).Value.Model.ModuleFolders).Folder);
+
+            // An administrator names the same folder.
+            Assert.True(again.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/var/log/hsm/gateway/main" }], Admin).Success);
+        }
+
         // A row stored before part 5a has no kinds field: it reads as a row without declared kinds, and a row without them is
         // stored as before (no field).
         [Fact]

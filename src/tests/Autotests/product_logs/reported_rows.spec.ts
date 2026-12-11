@@ -386,4 +386,47 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveCount(0);
     await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .badge')).toHaveCount(1);
   });
+
+  // #2118: the conventional log folder is no application's to report. The server refuses such a report, so no API stores the
+  // row: one stored before the rule is played back here, the row of the report above with that folder, state and text.
+  test('A report of the conventional log folder is refused; a row stored before shows as refused', async ({ adminPage: page }) => {
+    const conventional = '/var/log/hsm/gateway/main';
+    const api = await playwrightRequest.newContext({ baseURL, ignoreHTTPSErrors: true });
+    let refusal = '';
+    try {
+      const response = await api.post('/api/Sensors/commands', {
+        headers: { Key: key, ClientName: 'autotest-client' },
+        data: [{ Type: 1, ComputerName: host, Module: 'Gateway', Folder: conventional, Path: `${host}/Gateway` }],
+      });
+      expect(response.status(), await response.text()).toBe(200);
+      refusal = (await response.json())[`${host}/Gateway`];
+    } finally {
+      await api.dispose();
+    }
+
+    expect(refusal).toContain('The log folder report is refused: ');
+    expect(refusal).toContain('no report is needed');
+    expect(refusal).toContain('ask an administrator to add this one by hand');
+    const detail = refusal.replace('The log folder report is refused: ', '');
+
+    const modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
+    expect(modules.modules.map((m: { module: string }) => m.module)).not.toContain('Gateway');
+
+    await page.route('**/ProductLogs/ProductModules?**', async route => {
+      const answer = await (await route.fetch()).json();
+      const row = answer.modules.find((m: { module: string }) => m.module === 'Api');
+      answer.modules = [{ ...row, folder: conventional, state: 'refused', detail, kinds: [] }];
+      await route.fulfill({ json: answer });
+    });
+    await openTab(page);
+
+    const row = reportedRow(page);
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText(conventional);
+    await expect(row.locator('.badge.bg-danger', { hasText: 'Refused' })).toBeVisible();
+    await expect(row).toContainText(detail);
+    // It is removed as any reported row.
+    await expect(row.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' })).toBeEnabled();
+    await page.unroute('**/ProductLogs/ProductModules?**');
+  });
 });

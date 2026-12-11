@@ -1,6 +1,7 @@
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
@@ -85,6 +86,25 @@ namespace HSMServer.Core.Tests.SensorApi
 
             Assert.True(_valuesCache.TryGetSensorByPath(TestProductsManager.ProductId, "logs/http", out _));
             Assert.True(_valuesCache.TryGetSensorByPath(TestProductsManager.ProductId, "logs/session", out _));
+            Assert.Empty(_logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders);
+        }
+
+        // The refusal of the conventional log folder reaches the application whole: the per-path answer is what a collector
+        // puts into its Collector errors.
+        [Fact]
+        public async Task AReportOfTheConventionalFolder_IsAnsweredWithWhatToDo_OverBothTransports()
+        {
+            await using var host = await SensorApiTestHost.StartAsync(_valuesCache, new CollectorSessionsConfig(), moduleFolders: _logs);
+            using var socket = await OpenSessionAsync(host);
+
+            var http = await PostAsync(host, "commands", $"[{Report("http-host", "Api", "/var/log/hsm/gateway/main")}]");
+            var ack = await SendAsync(socket, 1, "commands", $"[{Report("session-host", "Api", @"C:\\ProgramData\\HSM\\logs")}]");
+
+            var refusal = $"The log folder report is refused: {ConventionalFolder.ReportRefused}";
+            Assert.Equal(HttpStatusCode.OK, http.Status);
+            Assert.Equal(refusal, (string)JsonNode.Parse(http.Body)["http-host/Api"]);
+            Assert.Equal(200, (int)ack["status"]);
+            Assert.Equal(refusal, (string)ack["body"]["session-host/Api"]);
             Assert.Empty(_logs.GetProduct(TestProductsManager.ProductId).Value.Model.ModuleFolders);
         }
 
