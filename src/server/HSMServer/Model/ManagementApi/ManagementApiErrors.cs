@@ -38,10 +38,6 @@ namespace HSMServer.Model.ManagementApi
         // pre-#1500 endpoints keep answering 400 for their validation failures.
         public const string UnprocessableEntityCode = "unprocessable_entity";
 
-        // 413 — the request body is larger than the action takes, refused before it is
-        // bound (BoundedBodyAttribute, #2043); the message names the limit.
-        public const string PayloadTooLargeCode = "payload_too_large";
-
         // 500 — unhandled server error; details carries {traceId}.
         public const string InternalErrorCode = "internal_error";
 
@@ -123,12 +119,6 @@ namespace HSMServer.Model.ManagementApi
             })
             {
                 StatusCode = StatusCodes.Status422UnprocessableEntity,
-            };
-
-        public static ObjectResult PayloadTooLarge(string message) =>
-            new(new ManagementApiErrorDto { Error = PayloadTooLargeCode, Message = message })
-            {
-                StatusCode = StatusCodes.Status413PayloadTooLarge,
             };
 
         public static ObjectResult Unavailable(string message) =>

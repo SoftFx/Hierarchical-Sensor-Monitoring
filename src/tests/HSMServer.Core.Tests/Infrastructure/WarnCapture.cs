@@ -17,7 +17,7 @@ namespace HSMServer.Core.Tests.Infrastructure
         private static readonly object ConfigurationGate = new();
 
         private readonly Func<string, bool> _keep;
-        private readonly MemoryTarget _memory;
+        private readonly MemoryTarget _memory = new() { Layout = "${message}" };
         private readonly LoggingRule _rule;
         private readonly LoggingConfiguration _config;
 
@@ -26,12 +26,10 @@ namespace HSMServer.Core.Tests.Infrastructure
         public WarnCapture(string path, LogLevel minLevel = null) : this(line => line.Contains($"'{path}'"), minLevel) { }
 
 
-        // The lines `keep` accepts, from `minLevel` up, of the logger `loggerName` (TreeValuesCache by default; "*" for all),
-        // written with `layout` ("${message}" by default).
-        public WarnCapture(Func<string, bool> keep, LogLevel minLevel, string loggerName = null, string layout = null)
+        // The lines `keep` accepts, from `minLevel` up, of the logger `loggerName` (TreeValuesCache by default; "*" for all).
+        public WarnCapture(Func<string, bool> keep, LogLevel minLevel, string loggerName = null)
         {
             _keep = keep;
-            _memory = new MemoryTarget { Layout = layout ?? "${message}" };
 
             lock (ConfigurationGate)
             {

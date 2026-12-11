@@ -450,7 +450,6 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.DeleteLogProductType))] = [401, 403, 404, 409, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSources))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeRules))] = [400, 401, 403, 404, 409, 422, 500],
-            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.PreviewLogProductTypeRules))] = [400, 401, 403, 404, 413, 500, 503],
             // Deletion by filter (#2043, step 8.7).
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.PreviewLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RunLogDeletion))] = [400, 401, 403, 404, 409, 422, 500],

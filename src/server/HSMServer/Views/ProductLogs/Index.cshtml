@@ -412,34 +412,6 @@
                                 </div>
                             </div>
 
-                            <div class="card mb-3" id="plPreviewCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Preview</h6>
-                                    <p class="text-muted small mb-2">What the hosts would make of lines with this draft (parsing, routes, what is not kept, the type's masking): the masking in force runs first, then the draft's. The server computes it in place of Vector, so it is an approximation. The lines are not stored; the preview is journaled without them.</p>
-                                    <div class="d-flex gap-3 mb-2 small">
-                                        <div class="form-check">
-                                            <input class="form-check-input" type="radio" name="plPreviewSource" id="plPreviewPasted" value="lines" checked />
-                                            <label class="form-check-label" for="plPreviewPasted">Pasted lines</label>
-                                        </div>
-                                        <div class="form-check">
-                                            <input class="form-check-input" type="radio" name="plPreviewSource" id="plPreviewStore" value="store" />
-                                            <label class="form-check-label" for="plPreviewStore">Recent lines from the store (at most 50 of the last 24 hours)</label>
-                                        </div>
-                                    </div>
-                                    <div id="plPreviewPastedBox">
-                                        <div class="row g-2 mb-2">
-                                            <div class="col-md-3"><label for="plPreviewModule" class="form-label small mb-0">Module</label><input id="plPreviewModule" class="form-control form-control-sm" placeholder="app" autocomplete="off" data-error-key="lines[0].module" /></div>
-                                            <div class="col-md-3"><label for="plPreviewKind" class="form-label small mb-0">Kind</label><input id="plPreviewKind" class="form-control form-control-sm" placeholder="main" autocomplete="off" data-error-key="lines[0].kind" /></div>
-                                        </div>
-                                        <label for="plPreviewLines" class="form-label small mb-0">Lines, one per row (at most 50, each at most 32 KB)</label>
-                                        <textarea id="plPreviewLines" class="form-control form-control-sm font-monospace mb-2" rows="4" spellcheck="false" autocomplete="off" data-error-key="lines"></textarea>
-                                    </div>
-                                    <button id="plPreviewRun" class="btn btn-sm btn-outline-primary" type="button">Preview</button>
-                                    <div id="plPreviewSummary" class="small text-muted mt-2"></div>
-                                    <div id="plPreviewResults" class="mt-2"></div>
-                                </div>
-                            </div>
-
                             <div class="card mb-3">
                                 <div class="card-body">
                                     <h6 class="card-title">What a product's hosts get</h6>

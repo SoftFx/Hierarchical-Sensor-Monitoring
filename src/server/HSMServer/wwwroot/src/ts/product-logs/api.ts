@@ -437,35 +437,6 @@ export interface HostRules {
     transforms: unknown;
 }
 
-// The rules preview (#2043, step 8.5): LogRulesPreviewDto. Every string in it is text from a line or a rule.
-export interface RulesPreview {
-    engine: string;
-    approximate: boolean;
-    productType: string;
-    source: 'lines' | 'store';
-    lines: PreviewLine[];
-    ruleProblems: { kind: string; scope: string; id: string | null; problem: string }[];
-    notPreviewed: number;
-    deadlinePassed: boolean;
-    store: { status: string; windowHours: number; skipped: number; failures: string[] } | null;
-}
-
-export interface PreviewLine {
-    module: string | null;
-    kind: string | null;
-    product: string | null;
-    host: string | null;
-    message: string | null;
-    fields: Record<string, unknown> | null;
-    rules: { kind: string; scope: string; id: string | null; count: number }[];
-    ruleFailed: string | null;
-    maskingFailed: boolean;
-    dropped: boolean;
-    class: string | null;
-    redactions: number;
-    notes: string[];
-}
-
 export interface FolderTenant {
     folderId: string;
     tenant: string | null;

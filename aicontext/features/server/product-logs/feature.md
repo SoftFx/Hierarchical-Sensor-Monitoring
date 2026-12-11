@@ -1,6 +1,6 @@
 # Feature: Product logs: the server model and rules
 
-> Owner: server | Last reviewed: 2026-12-09 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-10 | Canonical: yes
 > Scope: what HSM keeps about the logs of products and how administrators change it (#2037, step 2 of epic #2034, ADR-0026): the product type and log names of a product, the log sources of products and product types, the masking, parsing and class-routing rules of each type, the masking rules of all types, the log tenant of a folder, the names found in the store, the `canSendLogs` key permission, and the Vector transforms the rules make for the host configuration; and (#2038, step 3) the host configuration composed from them, its delivery to the agents and the state the hosts report; and (#2040, part W2, step 1) one host configuration per platform, Linux and Windows. The plan is `docs/initiatives/product-logs.md`.
 
 ---
@@ -10,6 +10,12 @@
 HSM does not carry log lines. Vector on each host reads the logs, masks, parses, picks the storage class and sends straight to VictoriaLogs; HSM only configures it (ADR-0026, point 4). This feature is the server's half of that configuration: the model administrators edit and the transforms generated from it. Composing a host's whole configuration (sources, sinks, write logins, retention) and sending it to the agent is step 3; running Vector on the hosts is step 5; the store connection is step 1 (`aicontext/features/server/log-store/feature.md`): with a store configured, the store seams are `ConfiguredLogStore` (the store's default tenant, storage classes, retention and names). Without one the server runs with an unconfigured store (`UnconfiguredLogStore`): everything here can be edited, the default tenant is `0:0`, there are no storage classes, and the hourly listing of the store's names does nothing.
 
 Everything is administered by HSM administrators only, through `/api/v1` and `/mcp` (step 8 adds a page, whose backend seams are `aicontext/features/server/log-administration/feature.md`), and every change is recorded in the journal under the kind `productLogs`.
+
+### Moved to `feature/2034-first-design-extras` (owner, 2026-12-10)
+
+What the simple first version (#2118) does not call lives on that branch, complete (code, tests, docs), and is no longer here:
+
+- **The rules preview** (#2043, step 8.5): the .NET twin of the generated VRL over pasted or recent lines (`ProductLogs/Preview/*`, `POST logProductTypes/{name}/rules/preview`, MCP `preview_log_product_type_rules`, the Preview card of the Product types tab). It stored no model; the journal records it wrote (`Rules preview`) stay in the journal and are listed as before.
 
 ## Invariants
 
@@ -83,7 +89,6 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `PUT products/{id}/logs/modules` | `set_product_log_modules` | Replaces the module table: `{modules: [{module, folder}], expectedRevision}` (the product's revision); journal `Module folder` |
 | `DELETE products/{id}/logs/modules/reported?module=&host=&expectedRevision=` | `remove_reported_product_log_module` | Removes one row a module's collector reported (#2118): the module's row from `host` (any case), or without a host its row for every host; `expectedRevision` the product's revision (409 when newer); 200 with the product's log model; a row that does not exist is a 404 whose message names it (an unknown product keeps the single 404 body); journal `Reported module folder` with the row as the old value; the row comes back if the module reports again |
 | `PUT logProductTypes/{name}/modules` | `set_log_product_type_modules` | Replaces the type's tree and parsings: `{modules: [{name, kinds: [{name, mask, parsing}]}], parsings: [{name, startPattern, vrl}], switchedOffKinds?: [{module, kind}], expectedRevision}`; `switchedOffKinds` (part 5e) replaces the type's switched-off kinds when given, left out (null) keeps them, `[]` switches every one on; the type's read (`GET logProductTypes/{name}`, `get_log_product_type`) answers them; journal `Modules and kinds`, `Parsings`, `Switched-off kinds`; every product of the type gets a new host configuration |
-| `POST logProductTypes/{name}/rules/preview` | `preview_log_product_type_rules` | The rules preview (#2043, step 8.5): a draft over pasted lines or up to 50 recent lines from the store; see `aicontext/features/server/log-administration/feature.md` ("The rules preview") |
 | `GET` / `PUT logProductTypes/{name}/sensors` | `get_log_product_type_sensors` / `set_log_product_type_sensors` | The type's log-based sensors (#2041), replaced as a whole with `expectedRevision?`; checked, then run once by the store (422 when it refuses one); the type's revision and host configuration unchanged |
 | `GET` / `PUT logProductTypes/{name}/queries` | `get_log_product_type_queries` / `set_log_product_type_queries` | The type's saved queries (#2043): `{productType, queries[{id, name, description, language, query}], revision, unchecked?}`, replaced as a whole with `{queries, expectedRevision?}`; see "Saved queries" below |
 | `GET` / `PUT folders/{id}/logTenant` | `get_folder_log_tenant` / `set_folder_log_tenant` | `{folderId, tenant, isDefault}`; 409 once the folder's products have logs in use |
@@ -287,7 +292,7 @@ The administrator's troubleshooting reference (where each operator detail lives,
 - The host's policy (`/etc/hsm-linux-probe/logs-policy.json`: `readRoots`, `journaldUnits`, `containers`, `sinkHosts`) is not seen by the server: it must cover what the product's sources name, or the helper refuses those sources (shown per source in the host's report, `Product logs/Sources/<id>`), and refuses everything when it does not allow the store's write host. The server checks everything else the helper checks.
 - A denied VRL function name followed by `(` is refused even inside a string or regex literal (`r'error log (\d+)'`): the helper's pattern does not tell a literal from code, and the server mirrors it, so such a rule makes `pipeline.json` refused on both sides. A rule can avoid it (`log:`, `log\s*\(`).
 - Deliveries are in memory: after a restart `logs/hosts` lists no key until the agents fetch again.
-- No `rules/test` operation runs Vector. The server checks rules statically, and the rules preview (step 8.5, `rules/preview`) evaluates them in .NET as an approximation. Whether a rule set compiles and runs is checked by `vector validate` on each host (step 5) and by the tests that run Vector (`HSM_VECTOR_TESTS=1`), the preview's parity tests among them.
+- No `rules/test` operation runs Vector. The server checks rules statically. Whether a rule set compiles and runs is checked by `vector validate` on each host (step 5) and by the tests that run Vector (`HSM_VECTOR_TESTS=1`).
 - A masking failure is caused only by a `jsonKeys` rule meeting a masked key whose value nests more than three deep (proven in Vector); the general marker path is proven by inserting a line at the marker component.
 - The list of product types (`GET logProductTypes`) leaves out a type whose row cannot be read; reading it by name answers the 503 naming the row. An unreadable row is repaired outside HSM: the server never writes over it.
 - The web access-key form keeps a key's `canSendLogs` bit but cannot grant it; it has no unit test of its own.
