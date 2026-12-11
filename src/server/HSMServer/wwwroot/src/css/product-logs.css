@@ -54,7 +54,7 @@
 
 /* "Logs of a product": a long state must not squeeze the folder's input until its path cannot be read. */
 #productLogsPage #plModRows td:nth-child(2) {
-    min-width: 14rem;
+    min-width: 18rem;
 }
 
 /* Where a module or kind of a type's tree comes from: set here, or declared by its application. */
