@@ -1442,6 +1442,142 @@ namespace HSMServer.Core.Tests.LargeFiles
             Assert.Equal(sensor.Id, moved.Id);
         }
 
+        // === A begin at an old path of a moved sensor (#2110) ===
+
+        [Fact]
+        public async Task A_begin_at_the_old_path_of_a_renamed_file_sensor_follows_the_alias_and_continues_and_completes_through_it()
+        {
+            var sensor = await CreateFileSensorAsync("archive");
+            var oldPath = sensor.Path;
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(sensor.Id, _product, $"{_root}/archive-renamed")).Outcome);
+
+            var content = Content(2 * Piece);
+
+            // Begun at the new path, interrupted after one piece.
+            var first = await BeginAsync(sensor.Path, content.Length, raw: true);
+            Assert.Equal(LargeFileBeginOutcome.Started, first.Outcome);
+            await AppendAllAsync(first.Lease, content, count: 1);
+            _service.Release(first.Lease);
+
+            // Continued at the old path: the same upload of the same sensor.
+            var resumed = await BeginAsync(oldPath, content.Length, raw: true);
+            Assert.True(resumed.Outcome == LargeFileBeginOutcome.Continue, resumed.Error);
+            Assert.Equal(first.FileId, resumed.FileId);
+            Assert.Equal(1, resumed.NextPiece);
+
+            var record = Store.TryGetFile(resumed.FileId);
+            Assert.Equal(sensor.Id, record.SensorId);
+            Assert.Equal(_product, record.ProductId);
+
+            await AppendAllAsync(resumed.Lease, content, from: 1);
+            var finish = await _service.FinishAsync(resumed.Lease, SHA256.HashData(content), _checker, default);
+            Assert.Equal(LargeFileFinishOutcome.Verified, finish.Outcome);
+            _service.Release(resumed.Lease);
+
+            Assert.Equal(finish.FileId, Assert.IsType<LargeFileValue>(sensor.LastValue).FileId);
+            Assert.False(_valuesCache.TryGetSensorByPath(_product, oldPath, out _), "the old path was recreated");
+
+            // The alias hit is stamped as for an ordinary value.
+            Assert.True(Assert.Single(sensor.Aliases).LastHit > DateTime.MinValue);
+
+            // A new file begun at the old path starts there too, and the stored one answers AlreadyStored.
+            Assert.Equal(LargeFileBeginOutcome.AlreadyStored, (await BeginAsync(oldPath, content.Length, raw: true)).Outcome);
+            Assert.Equal(LargeFileBeginOutcome.Started, (await BeginAsync(oldPath, 10, raw: true, name: "other.dmp")).Outcome);
+        }
+
+        [Fact]
+        public async Task A_begin_at_an_alias_of_a_file_sensor_moved_to_another_product_lands_in_that_product()
+        {
+            var sensor = await CreateFileSensorAsync("archive");
+            var oldPath = sensor.Path;
+            var other = await _valuesCache.AddProductAsync($"other{Guid.NewGuid():N}"[..14], Guid.Empty);
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(sensor.Id, other.Id, "archive")).Outcome);
+
+            var content = Content(Piece);
+            var begin = await BeginAsync(oldPath, content.Length, raw: true);
+            Assert.True(begin.Outcome == LargeFileBeginOutcome.Started, begin.Error);
+
+            // The record belongs to the sensor's product, where the value, the pass and the archive look for it.
+            var record = Store.TryGetFile(begin.FileId);
+            Assert.Equal(sensor.Id, record.SensorId);
+            Assert.Equal(other.Id, record.ProductId);
+
+            await AppendAllAsync(begin.Lease, content);
+            var finish = await _service.FinishAsync(begin.Lease, SHA256.HashData(content), _checker, default);
+            Assert.Equal(LargeFileFinishOutcome.Verified, finish.Outcome);
+            _service.Release(begin.Lease);
+
+            Assert.Equal(finish.FileId, Assert.IsType<LargeFileValue>(sensor.LastValue).FileId);
+            Assert.True(Assert.Single(sensor.Aliases).LastHit > DateTime.MinValue);
+        }
+
+        [Fact]
+        public async Task A_begin_at_an_alias_of_a_sensor_of_another_type_is_refused_without_a_hit_and_keeps_the_alias()
+        {
+            var integer = await CreateIntSensorAsync("number");
+            var oldPath = integer.Path;
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(integer.Id, _product, $"{_root}/number-renamed")).Outcome);
+
+            var begin = await BeginAsync(oldPath, 10, raw: true);
+
+            Assert.Equal(LargeFileBeginOutcome.SensorRefused, begin.Outcome);
+            Assert.Contains($"moved to '{integer.FullPath}'", begin.Error);
+            Assert.Contains("Integer", begin.Error);
+
+            // Not displaced (a begin creates no sensor in its place) and not hit.
+            var alias = Assert.Single(integer.Aliases);
+            Assert.Equal(DateTime.MinValue.Ticks, alias.LastHit.Ticks);
+            Assert.False(_valuesCache.TryGetSensorByPath(_product, oldPath, out _));
+        }
+
+        [Fact]
+        public async Task A_begin_at_an_alias_of_a_blocked_file_sensor_is_refused_and_names_the_new_path()
+        {
+            var sensor = await CreateFileSensorAsync("archive");
+            var oldPath = sensor.Path;
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(sensor.Id, _product, $"{_root}/archive-renamed")).Outcome);
+            Assert.True((await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = sensor.Id, State = SensorState.Blocked, Initiator = InitiatorInfo.System })).IsOk);
+
+            var begin = await BeginAsync(oldPath, 10, raw: true);
+
+            Assert.Equal(LargeFileBeginOutcome.SensorRefused, begin.Outcome);
+            Assert.Contains("blocked", begin.Error);
+            Assert.Contains($"moved to '{sensor.FullPath}'", begin.Error);
+        }
+
+        [Fact]
+        public async Task A_begin_at_an_old_path_whose_alias_is_gone_is_refused()
+        {
+            var sensor = await CreateFileSensorAsync("archive");
+            var oldPath = sensor.Path;
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(sensor.Id, _product, $"{_root}/archive-renamed")).Outcome);
+            Assert.True(await _valuesCache.RemoveSensorAliasAsync(sensor.Id, _product, oldPath));
+
+            var begin = await BeginAsync(oldPath, 10, raw: true);
+
+            Assert.Equal(LargeFileBeginOutcome.SensorRefused, begin.Outcome);
+            Assert.Contains("No sensor is registered", begin.Error);
+        }
+
+        [Fact]
+        public async Task A_begin_at_an_old_path_another_sensor_took_over_goes_to_that_sensor()
+        {
+            var moved = await CreateFileSensorAsync("archive");
+            var oldPath = moved.Path;
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(moved.Id, _product, $"{_root}/archive-renamed")).Outcome);
+
+            // A real sensor at the path displaces the alias: it wins.
+            var occupant = await CreateFileSensorAsync("newcomer");
+            Assert.Equal(SensorMoveOutcome.Moved, (await _valuesCache.MoveSensorAsync(occupant.Id, _product, oldPath)).Outcome);
+            Assert.True(_valuesCache.TryGetSensorByPath(_product, oldPath, out var real));
+            Assert.Equal(occupant.Id, real.Id);
+
+            var begin = await BeginAsync(oldPath, 10, raw: true);
+
+            Assert.Equal(LargeFileBeginOutcome.Started, begin.Outcome);
+            Assert.Equal(occupant.Id, Store.TryGetFile(begin.FileId).SensorId);
+        }
+
         // === The UI's value edit ===
 
         [Fact]
