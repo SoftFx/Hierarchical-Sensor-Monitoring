@@ -4452,7 +4452,10 @@ namespace
                 Require(step.size() >= 5, "session_server_ack_containing requires an op, a text, a status and a count");
                 Require(step[1] == "list" || step[1] == "commands", ("session_server_ack_containing: unknown op '" + step[1] + "'").c_str());
                 Require(ToInt(step[3]) > 0, "session_server_ack_containing: 0 is no status");
-                server.AckContaining(step[1], step[2], ToInt(step[3]), ToInt(step[4]));
+                Require(step.size() == 5 || (step.size() == 7 && ToInt(step[3]) == 200), "session_server_ack_containing: the per-path error is a path and a text, of a 200");
+                // The path and the text of the corpus hold nothing that JSON escapes.
+                server.AckContaining(step[1], step[2], ToInt(step[3]), ToInt(step[4]),
+                                     step.size() == 7 ? "{\"" + step[5] + "\":\"" + step[6] + "\"}" : "{}");
                 return;
             }
 
@@ -11056,15 +11059,16 @@ namespace
         Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "log folder report of host-a/Api", "HTTP 400", "predates log folder reports" }),
                 "the refusal is logged as an error naming the status");
 
-        // A 200 that refuses the node by path.
+        // A 200 that refuses the node by path: final, said once, in the words of the managed collector.
         server.AnswerBodyContaining("\"Type\":1", 200, -1, "{\"host-a/Api\":\"the product has no such module\"}");
         Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "restart failed");
         Require(WaitUntilFor([&] { return LogFolderPosts(server) == 2; }, 10000), "the restart posts the folder again");
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "second stop failed");
         Require(LogFolderPosts(server) == 2, "a folder the server refused by path is not posted again");
-        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "log folder report of host-a/Api", "the product has no such module" }),
+        Require(LogsContain(sink, HSM_LOG_LEVEL_ERROR, { "The server refused the log folder report of host-a/Api: the product has no such module" }),
                 "the per-path refusal is logged");
+        Require(LogsCount(sink, "the product has no such module") == 1, "the per-path refusal is one line");
     }
 
     // After a 5xx the report is sent again until the server takes it, said once; the registrations are

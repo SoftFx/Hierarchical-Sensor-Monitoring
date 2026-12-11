@@ -1240,7 +1240,9 @@ namespace HSMDataCollector.Tests
                 case "session_server_ack_containing":
                     Assert.True(step.Arg(0) == "list" || step.Arg(0) == "commands", $"session_server_ack_containing: unknown op '{step.Arg(0)}'.");
                     Assert.True(int.Parse(step.Arg(2)) > 0, "session_server_ack_containing: 0 is no status.");
-                    SessionServer(state).AckRequestsContaining(step.Arg(0), step.Arg(1), int.Parse(step.Arg(2)), int.Parse(step.Arg(3)));
+                    Assert.True(step.ArgCount == 4 || (step.ArgCount == 6 && step.Arg(2) == "200"), "session_server_ack_containing: the per-path error is a path and a text, of a 200.");
+                    SessionServer(state).AckRequestsContaining(step.Arg(0), step.Arg(1), int.Parse(step.Arg(2)), int.Parse(step.Arg(3)),
+                                                               step.TryArg(4, out var errorPath) ? errorPath : null, step.TryArg(5, out var pathError) ? pathError : null);
                     break;
 
                 // (#2118) The pauses between the attempts of a log folder report: the first and the longest, in ms.

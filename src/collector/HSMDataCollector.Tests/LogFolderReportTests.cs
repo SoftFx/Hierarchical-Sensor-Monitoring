@@ -172,6 +172,30 @@ namespace HSMDataCollector.Tests
             Assert.Equal(1, sender.AcceptedReports);
         }
 
+        // A server that takes the command names a refusal in the per-path errors of its 200.
+        [Fact]
+        public async Task A_report_the_drain_sends_and_the_server_refuses_by_path_is_said()
+        {
+            var sender = new OldServerSender { RefuseReports = false, FailRegistrations = true, PathError = "no such kind" };
+            var logger = new RecordingLogger();
+
+            using (var collector = CreateCollector(sender))
+            {
+                collector.AddCustomLogger(logger);
+                await collector.Start();
+
+                collector.CreateIntSensor("logs/held");
+                Assert.True(await sender.WaitAsync(() => sender.Packages >= 1, Timeout), sender.Describe());
+                Assert.True(collector.ReportLogFolder("/var/log/api"));
+
+                await collector.Stop();
+            }
+
+            Assert.Equal(1, sender.ReportPackages);
+            Assert.Equal("The server refused the log folder report of logs-host/logs-module: no such kind",
+                         Assert.Single(logger.Errors, e => e.Contains("log folder report")));
+        }
+
         // The native list: native_http_log_folder_retry_delays_match_net.
         [Fact]
         public void The_pause_grows_from_15_s_to_30_min()
@@ -364,6 +388,9 @@ namespace HSMDataCollector.Tests
             // A report gets no answer until its send is cancelled.
             internal bool HangReports { get; set; }
 
+            // The per-path error of a report that is taken; null for none.
+            internal string PathError { get; set; }
+
             // Every package without a report is answered 503.
             internal bool FailRegistrations { get; set; }
 
@@ -479,7 +506,11 @@ namespace HSMDataCollector.Tests
                     _packages.Add((list, !refused));
                 }
 
-                return await Answer(refused ? Refusal : HttpStatusCode.OK).ConfigureAwait(false);
+                var answer = await Answer(refused ? Refusal : HttpStatusCode.OK).ConfigureAwait(false);
+
+                return isReport && !refused && PathError != null
+                    ? answer.WithPathErrors(new Dictionary<string, string> { [list.OfType<LogFolderRequest>().First().Path] = PathError })
+                    : answer;
             }
 
             public ValueTask<PackageSendingInfo> SendDataAsync(IEnumerable<SensorValueBase> items, CancellationToken token) => Answer(HttpStatusCode.OK);

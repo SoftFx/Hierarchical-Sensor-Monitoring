@@ -89,6 +89,23 @@ namespace HSMDataCollector.IntegrationTests.Helpers
         /// <paramref name="status"/>; it takes precedence over <see cref="FailNextCommandRequests"/>.</summary>
         public void AnswerNextCommandRequest(HttpStatusCode status) => _scriptedCommandStatuses.Enqueue(status);
 
+        private readonly ConcurrentDictionary<string, string> _registrationErrors = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>The 200 of a command POST that carries <paramref name="path"/> names it with
+        /// <paramref name="error"/>, as the server names a command it refuses.</summary>
+        public void RefuseRegistrationOf(string path, string error) => _registrationErrors[path] = error;
+
+        private string RegistrationErrorsFor(string body)
+        {
+            var errors = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            foreach (var refusal in _registrationErrors)
+                if (body.Contains("\"Path\":\"" + refusal.Key + "\""))
+                    errors[refusal.Key] = refusal.Value;
+
+            return System.Text.Json.JsonSerializer.Serialize(errors);
+        }
+
         /// <summary>The next <paramref name="count"/> command POSTs get no answer at all: the
         /// connection is dropped, which the collector sees as a failed transport, not a status.
         /// Such a request is captured with <see cref="CapturedRequest.Answer"/> 0.</summary>
@@ -211,7 +228,7 @@ namespace HSMDataCollector.IntegrationTests.Helpers
                 // failed send to the command handler.
                 if (isCommand && statusCode == HttpStatusCode.OK)
                 {
-                    var accepted = System.Text.Encoding.UTF8.GetBytes("{}");
+                    var accepted = System.Text.Encoding.UTF8.GetBytes(RegistrationErrorsFor(body));
                     context.Response.ContentType = "application/json";
                     context.Response.Close(accepted, willBlock: true);
                 }

@@ -19,8 +19,10 @@
 #   session_server_accept_upgrades                           upgrades are accepted again (the default)
 #   session_server_ack|op|status                             requests of op (list, commands) are acknowledged
 #                                                            with this status (default 200; 0 is no status)
-#   session_server_ack_containing|op|text|status|count       the next count requests of op that contain text are
-#                                                            acknowledged with this status (-1: every one)
+#   session_server_ack_containing|op|text|status|count[|path|error]
+#                                                            the next count requests of op that contain text are
+#                                                            acknowledged with this status (-1: every one); a 200 may
+#                                                            carry the per-path error of one path
 #   log_folder_retry_delays|first_ms|max_ms                  the pauses between the attempts of a log folder report
 #   session_server_stay_silent|count                         the next count requests are recorded and get no ack
 #   session_server_stop_answering_pings                      heartbeats are recorded and not answered
@@ -282,6 +284,26 @@ log_folder_report_refused_with_400_is_final|expect_session_requests_containing|c
 log_folder_report_refused_with_400_is_final|expect_session_count|1|5
 log_folder_report_refused_with_400_is_final|stop
 log_folder_report_refused_with_400_is_final|expect_no_http_requests
+
+# A server that takes the command refuses a report, or one of its kinds, in the per-path errors of a 200. That is final
+# too, and said once, with the server's text, where every other failure of the collector goes: the log and the
+# Collector errors sensor (the stop sends what that sensor holds, so a second value would show).
+log_folder_report_refused_in_a_200_answer|create_collector_on_session|50|20|5000
+log_folder_report_refused_in_a_200_answer|log_folder_retry_delays|20|40
+log_folder_report_refused_in_a_200_answer|add_collector_monitoring_sensors
+log_folder_report_refused_in_a_200_answer|session_server_ack_containing|commands|"Folder":"/var/log/api"|200|-1|conformance-host/conformance-module|The log folder report is refused: no such kind
+log_folder_report_refused_in_a_200_answer|start
+log_folder_report_refused_in_a_200_answer|report_log_folder|/var/log/api
+log_folder_report_refused_in_a_200_answer|expect_session_accepted_contains|list|"The server refused the log folder report of conformance-host/conformance-module: The log folder report is refused: no such kind"|15
+log_folder_report_refused_in_a_200_answer|create_int_sensor|contract/session/log-folder-later
+log_folder_report_refused_in_a_200_answer|expect_session_accepted_contains|commands|contract/session/log-folder-later"|15
+log_folder_report_refused_in_a_200_answer|create_int_sensor|contract/session/log-folder-last
+log_folder_report_refused_in_a_200_answer|expect_session_accepted_contains|commands|contract/session/log-folder-last"|15
+log_folder_report_refused_in_a_200_answer|stop
+log_folder_report_refused_in_a_200_answer|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_refused_in_a_200_answer|expect_session_requests_containing|list|The log folder report is refused: no such kind|1|0
+log_folder_report_refused_in_a_200_answer|expect_session_count|1|5
+log_folder_report_refused_in_a_200_answer|expect_no_http_requests
 
 # A value batch answered 4xx goes back to the queue and is sent again, as over HTTP.
 value_batch_refused_with_4xx_is_sent_again|create_collector_on_session|50|20|5000

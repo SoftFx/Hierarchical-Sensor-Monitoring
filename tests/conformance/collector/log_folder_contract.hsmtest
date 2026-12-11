@@ -12,6 +12,7 @@
 # Contract notes:
 # - The module is the collector's own (CollectorOptions.Module); without one the call is refused and logged.
 # - A null or whitespace-only folder is refused; a refused call keeps the folder reported before.
+# - The module is checked first, so a call with neither a module nor a folder says the same in both collectors.
 # - A folder reported while the collector is stopped is sent by the next Start; every Start sends it again.
 # - While the collector is starting or running a call is sent at once; the last folder reported wins, also
 #   over one that still waits to be delivered.
@@ -77,6 +78,14 @@ a_collector_without_a_module_cannot_report|start
 a_collector_without_a_module_cannot_report|expect_report_log_folder_refused|/var/log/api
 a_collector_without_a_module_cannot_report|stop
 a_collector_without_a_module_cannot_report|expect_log_folder_report_count|0
+
+a_call_without_a_module_and_a_folder_names_the_module|create_collector_with_identity|host-a|token:null
+a_call_without_a_module_and_a_folder_names_the_module|add_collector_monitoring_sensors
+a_call_without_a_module_and_a_folder_names_the_module|start
+a_call_without_a_module_and_a_folder_names_the_module|expect_report_log_folder_refused|token:blank
+a_call_without_a_module_and_a_folder_names_the_module|expect_eventually_payload_contains|Collector errors","Value":"The log folder was not reported: the collector has no module (set the module of the collector options)."|5
+a_call_without_a_module_and_a_folder_names_the_module|stop
+a_call_without_a_module_and_a_folder_names_the_module|expect_log_folder_report_count|0
 
 a_blank_folder_is_refused_and_keeps_the_one_before|create_collector_with_identity|host-a|Api
 a_blank_folder_is_refused_and_keeps_the_one_before|report_log_folder|/var/log/api

@@ -3418,19 +3418,20 @@ namespace
 
         // hsm_collector_report_log_folder (#2118 part 4). The last folder accepted is kept (under mutex_)
         // and sent by every Start; a call while the collector is starting or running is also recorded at
-        // once and, on a live transport, posted on the worker's next cycle. A call while stopped (or
-        // stopping) only stores the folder. A refused call keeps the folder reported before, and every
-        // refusal is logged through the error channel (rule 8).
+        // once and, on a live transport, posted on the report's own thread (SendLogFolderWhenDue), apart
+        // from the worker. A call while stopped (or stopping) only stores the folder. A refused call keeps
+        // the folder reported before, and every refusal is logged through the error channel (rule 8).
         // hsm_collector_report_log_folder_with_kinds (#2118 part 5b) adds the kinds the module declares:
         // copied here (outside the lock), kept with the folder and replaced with it, so the last call wins
         // for both. No kinds (a count of 0) is "declares none", which takes back the kinds declared before.
         hsm_result_t ReportLogFolder(const char* folder, const hsm_log_kind_t* kinds = nullptr, size_t kind_count = 0)
         {
-            if (folder == nullptr || IsBlank(folder))
-                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the folder is empty");
+            // The checks are in the managed collector's order, so one bad call says the same in both.
             // Blank counts as none: the node's path skips a blank part, so the report would name no module.
             if (IsBlank(module_))
                 return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector has no module (set the module of the collector options)");
+            if (folder == nullptr || IsBlank(folder))
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the folder is empty");
             if (kinds == nullptr && kind_count != 0)
                 return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the kinds are NULL with a count of " + std::to_string(kind_count));
 

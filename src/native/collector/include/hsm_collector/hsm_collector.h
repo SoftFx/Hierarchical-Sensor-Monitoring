@@ -771,13 +771,13 @@ hsm_result_t hsm_collector_get_registration_json(
    - HSM_RESULT_INVALID_ARGUMENT: NULL collector, NULL or whitespace-only folder.
    - HSM_RESULT_INVALID_STATE: the collector has no module (empty or whitespace-only), or is disposed.
    Every refusal is logged through the error channel (the logger and ".module/Collector errors") and
-   keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it
-   (after the Start's sensor registrations); a call while the collector is starting or running is also
-   sent at once; a call while it is stopped is sent by the next Start. On the wire it is a LogFolder
-   command (/api/sensors/commands, or the session's `commands` frame), always in a request of its own,
-   sent on a thread of its own: a server that does not take it costs the report and nothing else. A
-   4xx is final and logged as an error (a server that predates the command answers 400). No answer or a
-   5xx is retried after 15 s, then twice as long each time, up to 30 min, and logged once per status;
+   keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it; a
+   call while the collector is starting or running is also sent at once; a call while it is stopped is
+   sent by the next Start. On the wire it is a LogFolder command (/api/sensors/commands, or the
+   session's `commands` frame), always in a request of its own, sent on a thread of its own: a server
+   that does not take it costs the report and nothing else. A refusal is final and logged as an error:
+   a 4xx (a server that predates the command answers 400), or the server's text for the module's node
+   in the body of a 200. No answer or a 5xx is retried after 15 s, then twice as long each time, up to 30 min, and logged once per status;
    only the latest folder waits. Stop does not wait for a retry. Callable from any thread,
    concurrently with Start and Stop; never throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);

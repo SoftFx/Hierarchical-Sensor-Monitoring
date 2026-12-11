@@ -658,14 +658,16 @@ namespace hsm::test
         }
 
         // The next `count` requests of `op` whose frame contains `text` are acknowledged with `status`
-        // (-1: every one, 0: lifts it), whatever the other scripts say (#2118).
-        void AckContaining(const std::string& op, const std::string& text, int status, int count)
+        // (-1: every one, 0: lifts it), whatever the other scripts say (#2118). `body` is what a 2xx ack
+        // of them carries: the per-path errors of a commands request, as JSON.
+        void AckContaining(const std::string& op, const std::string& text, int status, int count, const std::string& body = "{}")
         {
             std::lock_guard<std::mutex> guard(mutex_);
             ack_text_op_ = "\"op\":\"" + op + "\"";
             ack_text_ = text;
             ack_text_status_ = status;
             ack_text_budget_ = count;
+            ack_text_body_ = body;
         }
 
         // The next `count` requests are recorded and get no ack.
@@ -2192,11 +2194,13 @@ namespace hsm::test
                     command_acks_.erase(command_acks_.begin());
                 }
             }
+            std::string ack_body = "{}";
             {
                 std::lock_guard<std::mutex> guard(mutex_);
                 if (ack_text_budget_ != 0 && payload.find(ack_text_op_) != std::string::npos && payload.find(ack_text_) != std::string::npos)
                 {
                     status = ack_text_status_;
+                    ack_body = ack_text_body_;
                     if (ack_text_budget_ > 0)
                         --ack_text_budget_;
                 }
@@ -2204,7 +2208,7 @@ namespace hsm::test
             // Recorded with its status only once the ack is written: a test that sees a request as
             // accepted and then cuts the session must not race the ack it is counting on.
             const bool acked = SendFrame(0x1, /*fin=*/true,
-                                         status >= 200 && status < 300 ? "{\"ack\":" + id + ",\"status\":" + std::to_string(status) + ",\"body\":{}}"
+                                         status >= 200 && status < 300 ? "{\"ack\":" + id + ",\"status\":" + std::to_string(status) + ",\"body\":" + ack_body + "}"
                                                                        : "{\"ack\":" + id + ",\"status\":" + std::to_string(status) + ",\"error\":\"refused by the test\"}");
 
             std::lock_guard<std::mutex> guard(mutex_);
@@ -2228,6 +2232,7 @@ namespace hsm::test
         std::string ack_text_;
         int ack_text_status_ = 0;
         int ack_text_budget_ = 0;
+        std::string ack_text_body_;
         std::atomic<bool> answer_pings_{ true };
         std::atomic<int> refused_upgrades_{ 0 };
         std::atomic<int> plain_http_requests_{ 0 };

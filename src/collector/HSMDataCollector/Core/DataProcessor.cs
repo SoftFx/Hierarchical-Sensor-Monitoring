@@ -165,7 +165,7 @@ namespace HSMDataCollector.Core
         {
             await SensorStorage.InitAsync().ConfigureAwait(false);
 
-            // Every Start sends the module's log folder again, after the registrations (#2118).
+            // Every Start sends the module's log folder again, once its registrations are queued (#2118).
             SendLogFolder();
 
             await SensorStorage.StartAsync().ConfigureAwait(false);
@@ -199,7 +199,7 @@ namespace HSMDataCollector.Core
             List<LogKindDeclaration> copies = null;
 
             if (string.IsNullOrWhiteSpace(module))
-                refusal = "the collector has no module (CollectorOptions.Module): a log folder is reported for a module";
+                refusal = "the collector has no module (set the module of the collector options)";
             else if (string.IsNullOrWhiteSpace(folder))
                 refusal = "the folder is empty";
             else if (kinds != null)

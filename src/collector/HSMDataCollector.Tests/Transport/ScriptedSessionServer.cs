@@ -128,8 +128,9 @@ namespace HSMDataCollector.Tests.Transport
         /// <summary>
         /// The next <paramref name="requests"/> requests of <paramref name="op"/> whose frame contains <paramref name="text"/>
         /// are answered <paramref name="status"/> (-1: every one, 0: lifts it), whatever the other scripts say (#2118).
+        /// With an <paramref name="errorPath"/> a 2xx ack carries <paramref name="error"/> as the per-path error of that path.
         /// </summary>
-        public void AckRequestsContaining(string op, string text, int status, int requests)
+        public void AckRequestsContaining(string op, string text, int status, int requests, string errorPath = null, string error = null)
         {
             lock (_script)
             {
@@ -137,6 +138,7 @@ namespace HSMDataCollector.Tests.Transport
                 _ackText = text;
                 _ackTextStatus = status;
                 _ackTextRequests = requests;
+                _ackTextBody = errorPath == null ? null : JsonSerializer.Serialize(new Dictionary<string, string> { [errorPath] = error });
             }
         }
 
@@ -144,9 +146,12 @@ namespace HSMDataCollector.Tests.Transport
         private string _ackText;
         private int _ackTextStatus;
         private int _ackTextRequests;
+        private string _ackTextBody;
 
-        private int? ScriptedForText(string op, string frame)
+        private int? ScriptedForText(string op, string frame, out string ackBody)
         {
+            ackBody = null;
+
             lock (_script)
             {
                 if (_ackTextRequests == 0 || op != _ackTextOp || !frame.Contains(_ackText))
@@ -155,6 +160,7 @@ namespace HSMDataCollector.Tests.Transport
                 if (_ackTextRequests > 0)
                     _ackTextRequests--;
 
+                ackBody = _ackTextBody;
                 return _ackTextStatus;
             }
         }
@@ -526,7 +532,7 @@ namespace HSMDataCollector.Tests.Transport
             if (!id.HasValue)
                 return;
 
-            var status = ScriptedForText(op, text) ?? FaultFor(op, body) ?? (_ackStatus.TryGetValue(op ?? string.Empty, out var scripted) ? scripted : 200);
+            var status = ScriptedForText(op, text, out var ackBody) ?? FaultFor(op, body) ?? (_ackStatus.TryGetValue(op ?? string.Empty, out var scripted) ? scripted : 200);
             var hold = false;
 
             lock (_script)
@@ -574,7 +580,7 @@ namespace HSMDataCollector.Tests.Transport
             try
             {
                 await SendAsync(socket, status >= 200 && status < 300
-                    ? $"{{\"ack\":{id.Value},\"status\":{status},\"body\":{RegistrationErrorsFor(op, body)}}}"
+                    ? $"{{\"ack\":{id.Value},\"status\":{status},\"body\":{ackBody ?? RegistrationErrorsFor(op, body)}}}"
                     : $"{{\"ack\":{id.Value},\"status\":{status},\"error\":\"scripted refusal\"}}").ConfigureAwait(false);
             }
             catch (Exception)

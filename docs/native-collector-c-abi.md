@@ -612,14 +612,15 @@ option) and module, and reads the folder through the kinds the product's type na
 server side (#2118) comes in a release later than HSMServer 3.46.0; an older server refuses the report.
 
 - **Refusals.** `HSM_RESULT_INVALID_ARGUMENT` for a NULL collector and a NULL or whitespace-only folder;
-  `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed.
-  Every refusal is logged through the error channel ("The log folder was not reported: ...", the logger and
-  `.module/Collector errors`) and keeps the folder reported before. The folder itself is sent as given.
-- **When it is sent.** The last folder accepted is kept. Every Start sends it, after the Start's registration
-  batch; a call while the collector is starting or running is sent at once; a call while it is stopped (or
-  stopping) is sent by the next Start. It goes on a thread of its own, started by the first report, so the
-  registrations and the values never wait for the answer to it; registrations that wait go first, for 15 s at
-  most, and on the session transport it waits for a session. A stop cuts an attempt in flight and does not wait
+  `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed. The
+  module is checked first, as in the managed collector. Every refusal is logged through the error channel
+  ("The log folder was not reported: ...", the logger and `.module/Collector errors`) and keeps the folder
+  reported before. The folder itself is sent as given.
+- **When it is sent.** The last folder accepted is kept. Every Start sends it; a call while the
+  collector is starting or running is sent at once; a call while it is stopped (or stopping) is sent by the next
+  Start. It goes on a thread of its own, started by the first report, so the registrations and the values never
+  wait for the answer to it; registrations that wait go first, for 15 s at most (no strict order: do not count on
+  it), and on the session transport it waits for a session. A stop cuts an attempt in flight and does not wait
   for a retry; its drain sends a report that has had no attempt yet, after the values and within the stop budget.
 - **Wire.** A `LogFolderRequest` (`"Type":1`, `Command.LogFolder`) in `POST /api/sensors/commands`, or the
   session's `commands` frame: `{"Type":1,"ComputerName":"host-a","Module":"Api","Folder":"/var/log/api",
@@ -631,8 +632,10 @@ server side (#2118) comes in a release later than HSMServer 3.46.0; an older ser
   reports does not take them (HSMServer answers 400 to a command it does not know from 3.43.0 on). No answer or
   a 5xx: posted again after 15 s, then twice as long each time, up to 30 min, for as long as the collector runs,
   and logged as an error once per status, not per attempt (HSMServer before 3.43.0 answers 500 for good). Only
-  the latest folder waits (no queue): a newer report replaces it and goes at once. A 200 whose per-path errors name the node: logged as an error, not
-  posted again. In each final case the next Start (or report) sends it again.
+  the latest folder waits (no queue): a newer report replaces it and goes at once. A 200 whose per-path
+  errors name the node: logged as an error with the server's text ("The server refused the log folder report of
+  host-a/Api: ...", the words of the managed collector), not posted again. In each final case the next Start (or
+  report) sends it again.
 - **Recording.** Each report is recorded in the canonical text of the conformance corpus
   (`{"Command":"LogFolder","Path":..,"ComputerName":..|null,"Module":..,"Folder":..}`) when it is due to be
   sent (at Start with a folder; at a call while starting or running), on every build and transport, like the

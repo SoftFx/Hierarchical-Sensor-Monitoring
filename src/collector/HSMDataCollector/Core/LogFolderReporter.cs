@@ -171,6 +171,8 @@ namespace HSMDataCollector.Core
 
             var info = await attempt.ConfigureAwait(false);
 
+            SayPathRefusal(request, info);
+
             if (info.Error != null && !budget.IsCancellationRequested)
                 Say(request, info);
         }
@@ -200,6 +202,8 @@ namespace HSMDataCollector.Core
                     }
 
                     var info = await SendOnceAsync(request, token).ConfigureAwait(false);
+
+                    SayPathRefusal(request, info);
 
                     var taken = info.Error == null;
                     var say = false;
@@ -282,6 +286,14 @@ namespace HSMDataCollector.Core
             {
                 return new PackageSendingInfo(0, null, PackageSendingInfo.DescribeException(ex));
             }
+        }
+
+        // A server that takes the command refuses the report, or a kind of it, in the per-path errors of a 200, which is
+        // final like any answer but a 5xx. Nothing else says it: the sender leaves this one to the reporter.
+        private void SayPathRefusal(LogFolderRequest request, PackageSendingInfo info)
+        {
+            if (info.PathErrors != null && info.PathErrors.TryGetValue(request.Path, out var refusal))
+                _reportError($"The server refused the log folder report of {request.Path}: {refusal}");
         }
 
         private void Say(LogFolderRequest request, PackageSendingInfo info)
