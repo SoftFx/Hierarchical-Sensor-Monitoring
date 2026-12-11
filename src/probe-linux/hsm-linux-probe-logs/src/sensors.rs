@@ -823,8 +823,8 @@ mod tests {
         let mut looping = status(1, true);
         looping.not_read = vec![NotRead {
             source: "src-containers".into(),
-            container: Some("lingua-seq (a864bf6c3b0f)".into()),
-            detail: "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log"
+            container: Some("shop-seq (5d20c97e41ab)".into()),
+            detail: "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log"
                 .into(),
         }];
         assert_eq!(
@@ -833,7 +833,7 @@ mod tests {
                 value: 1,
                 status: SensorStatus::Ok,
                 comment: Some(
-                    "src-containers: container lingua-seq (a864bf6c3b0f) is not read: Docker \
+                    "src-containers: container shop-seq (5d20c97e41ab) is not read: Docker \
                      cannot read its log"
                         .into()
                 )

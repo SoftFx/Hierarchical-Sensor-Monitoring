@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn read_errors_since_the_last_pass_mark_their_source_not_read() {
         use crate::metrics::ReadErrorKey;
-        let id = "a864bf6c3b0f21e2d8a0e71bd0a5fd7c0e0d2c6b5a4f3e2d1c0b9a8f7e6d5c4b";
+        let id = "5d20c97e41ab84f6103be7295cda0b8e6f1347d2a95c80fe61b23d7a4c95e018";
         let key = |source: &str, kind: &str, container: Option<&str>| ReadErrorKey {
             source: source.into(),
             kind: kind.into(),
@@ -752,7 +752,7 @@ mod tests {
                     source: "src-containers".into(),
                     container: None,
                     detail: "Vector reported 1980 read errors for it recently \
-                             (parser_failed (container a864bf6c3b0f) x1980); its own log names \
+                             (parser_failed (container 5d20c97e41ab) x1980); its own log names \
                              the file or the reason"
                         .into(),
                 },

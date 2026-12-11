@@ -834,7 +834,7 @@ Modules:
     counter above the old one (Codex re-review). At most 4 096 series have a baseline. The metric filter
     already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
     fake Docker API (`tests/vector_host.rs`):
-    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="a864bf6c3b0f…",error_type="parser_failed",stage="processing"}`.
+    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="5d20c97e41ab…",error_type="parser_failed",stage="processing"}`.
   - *State* (`report::NotReadJudge`). A source is one Vector does not read when a series of its
     read errors (source, kind, container) grew by 10 or more in one pass, or grew in two passes in
     a row (PR #2113 review). A single routine error — one `parser_failed` on a json-file rotation,

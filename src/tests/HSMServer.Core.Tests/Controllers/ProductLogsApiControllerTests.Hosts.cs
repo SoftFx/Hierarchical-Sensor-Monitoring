@@ -44,7 +44,7 @@ namespace HSMServer.Core.Tests.Controllers
                 LocalBroken);
             await AddReportAsync(keyB, b, "old-1/.module/Product logs/Configuration", "0123456789abcdef applied");
             // #2101: a source Vector does not read is reported error with the container named; an ok one is not listed.
-            const string NotRead = "container lingua-seq (a864bf6c3b0f) is not read: Docker cannot read its log and answers with an error line";
+            const string NotRead = "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log and answers with an error line";
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-containers", "error", NotRead);
             await AddReportAsync(keyA, a, "lin-1/.module/Product logs/Sources/src-app", "ok");
             // A source the host no longer reports (removed or renamed; the server keeps its sensor) is not listed.
