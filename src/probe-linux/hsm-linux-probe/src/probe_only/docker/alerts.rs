@@ -11,6 +11,7 @@
 //! | `Health` | value = unhealthy for 5 min → notification, repeated hourly |
 //! | `Restart count` | value changed → notification |
 //! | `OOM killed` | value = true → sensor Error + notification, repeated hourly |
+//! | `Containers without log size limit` (one per host) | value > 0 → warning notification (the sensor posts only on change, so once per change) |
 //!
 //! HSM alerts cannot raise a sensor to Warning (the server offers "set Error" only), so "Warning"
 //! is the warning icon on the notification, exactly like the managed Total CPU / Free RAM alerts.
@@ -33,6 +34,7 @@ pub enum Target<'a, 'c> {
     Health(&'a EnumSensor<'c>),
     RestartCount(&'a IntSensor<'c>),
     OomKilled(&'a BoolSensor<'c>),
+    LogLimit(&'a IntSensor<'c>),
 }
 
 /// Attach the contract alert to a newly registered sensor. Before Start it rides the Start
@@ -46,6 +48,7 @@ pub fn attach(collector: &Collector, target: Target<'_, '_>) -> Result<()> {
         Target::Health(sensor) => sensor.attach_alert(&health_alert(collector)?),
         Target::RestartCount(sensor) => sensor.attach_alert(&restart_count(collector)?),
         Target::OomKilled(sensor) => sensor.attach_alert(&oom_killed(collector)?),
+        Target::LogLimit(sensor) => sensor.attach_alert(&log_limit(collector)?),
     }
 }
 
@@ -161,4 +164,27 @@ fn oom_killed(collector: &Collector) -> Result<Alert<'_>> {
             .sensor_error()?
             .build(),
     )
+}
+
+/// The notification of `Containers without log size limit`, naming the containers (the value's
+/// comment).
+pub const LOG_LIMIT_TEMPLATE: &str =
+    "[$product]$path: $value container(s) without a log size limit: $comment";
+
+/// Containers without log size limit: more than none → a warning notification, like the managed
+/// Total CPU / Free RAM alerts (the sensor itself stays Ok). The sensor posts only when the set
+/// changes, so this notifies once per change, not hourly: a missing limit is a configuration to fix,
+/// not an incident to repeat.
+fn log_limit(collector: &Collector) -> Result<Alert<'_>> {
+    Ok(collector
+        .alert(AlertKind::Instant)?
+        .condition(
+            AlertCombination::And,
+            AlertProperty::Value,
+            AlertOperation::GreaterThan,
+            AlertTarget::Const("0".to_string()),
+        )?
+        .notification(LOG_LIMIT_TEMPLATE, AlertDestination::FromParent)?
+        .icon(AlertIcon::Warning)?
+        .build())
 }
