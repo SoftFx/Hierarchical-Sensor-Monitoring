@@ -20,8 +20,10 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.TestHost;
@@ -105,6 +107,44 @@ namespace HSMServer.Core.Tests.Mcp
             "update_sensor_policy",
             "update_sensor_ttl_policy",
             "update_telegram_bot",
+
+            // Product logs (#2037).
+            "add_product_log_name",
+            "create_log_product_type",
+            "delete_log_product_type",
+            "get_folder_log_tenant",
+            "get_log_masking_rules",
+            "get_log_product_type",
+            "get_product_log_host_rules",
+            "get_product_log_hosts",
+            "get_product_logs",
+            "list_log_names",
+            "list_log_product_types",
+            "list_store_log_names",
+            "release_orphaned_log_names",
+            "remove_product_log_name",
+            "set_folder_log_tenant",
+            "set_log_masking_rules",
+            "set_log_product_type_rules",
+            "set_log_product_type_sources",
+            "set_product_log_sources",
+            "set_product_log_type",
+            "update_log_product_type",
+
+            // The module-folder path (#2118).
+            "get_product_log_modules",
+            "remove_reported_product_log_module",
+            "set_log_product_type_modules",
+            "set_product_log_modules",
+
+            // Sensors from logs (#2041).
+            "get_product_log_sensors",
+
+            // The admin page's seams (#2043).
+            "get_log_store",
+
+            // The Hosts tab (#2043, step 8.6).
+            "list_log_hosts",
         ];
 
 
@@ -391,6 +431,11 @@ namespace HSMServer.Core.Tests.Mcp
             Assert.Contains("Must match the bot Telegram reports for the effective token", updateBot);
             Assert.Contains("write-only: never returned, never logged", updateBot);
 
+            // Releasing a log name (#2034): who takes the name next reads what the old product stored, and an agent must
+            // know it before its first call: HSM cannot delete those lines.
+            Assert.Contains("The next product that takes a name can read the old product's log lines until their retention ends",
+                tools["release_orphaned_log_names"].Description);
+
             // The chat setup (#1831): the guide's own description says what it answers and that it
             // is the web modals' text, and its parameter names every channel.
             Assert.Contains("The web UI's help modals' own text", tools["get_chat_setup_guide"].Description);
@@ -519,6 +564,64 @@ namespace HSMServer.Core.Tests.Mcp
             // update/delete tools.
             var policies = Descriptions(tools["list_sensor_policies"]);
             Assert.Contains("template-owned ones included, with their template linkage", policies);
+        }
+
+
+        /// <summary>
+        /// The SDK writes a whole JSON-RPC message (a tool's arguments, #2043) through its
+        /// "...Sensitive" log variants when its logger is enabled at Trace. The server sets the minimum level to Trace for every
+        /// category, so AddHsmMcpServer keeps the SDK's categories at Information: nothing it logs holds an argument.
+        /// </summary>
+        /// <remarks>
+        /// The floor is not a filter: configuration cannot lower it, neither by a more specific category nor for one
+        /// provider (the second case turns both on, as an appsettings.json or an environment variable could).
+        /// </remarks>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Wire_NoLogOfTheSdk_HoldsAToolsArguments_UnderTheServersTraceLevel(bool configurationAsksForTrace)
+        {
+            const string Marker = "argument-7f1e2d9c-never-logged";
+            var logs = new CapturingLoggerProvider();
+
+            using var host = BuildHost(logs, configurationAsksForTrace);
+            host.Start();
+
+            await using (var client = await ConnectAsync(host))
+            {
+                await client.CallToolAsync("get_log_product_type", new Dictionary<string, object> { ["name"] = Marker });
+            }
+
+            // The capture works (the pipeline logs at Trace), and nothing it took holds the argument.
+            Assert.Contains(logs.Lines, l => l.Category.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal));
+            Assert.DoesNotContain(logs.Lines, l => l.Text.Contains(Marker, StringComparison.Ordinal));
+            Assert.DoesNotContain(logs.Lines, l => l.Category.StartsWith(HsmMcpServiceCollectionExtensions.McpLogCategory, StringComparison.Ordinal)
+                                                   && l.Level < Microsoft.Extensions.Logging.LogLevel.Information);
+        }
+
+
+        private sealed class CapturingLoggerProvider : Microsoft.Extensions.Logging.ILoggerProvider
+        {
+            private readonly System.Collections.Concurrent.ConcurrentQueue<(string Category, Microsoft.Extensions.Logging.LogLevel Level, string Text)> _lines = new();
+
+            public IReadOnlyList<(string Category, Microsoft.Extensions.Logging.LogLevel Level, string Text)> Lines => [.. _lines];
+
+            public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => new Logger(categoryName, _lines);
+
+            public void Dispose() { }
+
+
+            private sealed class Logger(string category, System.Collections.Concurrent.ConcurrentQueue<(string, Microsoft.Extensions.Logging.LogLevel, string)> lines)
+                : Microsoft.Extensions.Logging.ILogger
+            {
+                public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+
+                public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+                public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+                    Exception exception, Func<TState, Exception, string> formatter) =>
+                    lines.Enqueue((category, logLevel, $"{formatter(state, exception)} {state} {exception}"));
+            }
         }
 
 
@@ -687,7 +790,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(50, tools.Count);
+                Assert.Equal(78, tools.Count);
 
                 foreach (var tool in tools)
                 {
@@ -973,9 +1076,33 @@ namespace HSMServer.Core.Tests.Mcp
         }
 
 
-        private IHost BuildHost()
+        private IHost BuildHost(Microsoft.Extensions.Logging.ILoggerProvider logs = null, bool configurationAsksForTrace = false)
         {
+            const string SdkServer = "ModelContextProtocol.Server.McpServer";
+
             return Host.CreateDefaultBuilder()
+                // Configuration that asks for the SDK's server at Trace: for every provider, and for the capturing one.
+                .ConfigureAppConfiguration(configuration =>
+                {
+                    if (configurationAsksForTrace)
+                        configuration.AddInMemoryCollection(new Dictionary<string, string>
+                        {
+                            [$"Logging:LogLevel:{SdkServer}"] = "Trace",
+                            [$"Logging:{nameof(CapturingLoggerProvider)}:LogLevel:{HsmMcpServiceCollectionExtensions.McpLogCategory}"] = "Trace",
+                        });
+                })
+                // The server's own setting (Program.cs): every level is passed on, the filters decide.
+                .ConfigureLogging(logging =>
+                {
+                    if (logs is null)
+                        return;
+
+                    logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Trace);
+                    logging.AddProvider(logs);
+
+                    if (configurationAsksForTrace)
+                        logging.AddFilter(SdkServer, Microsoft.Extensions.Logging.LogLevel.Trace);
+                })
                 // Development turns on ValidateScopes + ValidateOnBuild: a
                 // root-scope resolution of the scoped SensorTreeReadService (or
                 // any missing registration) fails the host instead of silently
@@ -1032,6 +1159,13 @@ namespace HSMServer.Core.Tests.Mcp
                         services.AddSingleton(new Mock<HSMServer.Notifications.Chats.IChatSensorUsageCalculator>().Object);
                         services.AddSingleton(new ApiTokensConfig { Enabled = true });
                         services.AddSingleton<ApiTokenInvalidAttemptLimiter>();
+                        // #2043: the product-logs tools over a model with no stored rows, without a store.
+                        services.AddSingleton(_ => new HSMServer.Core.ProductLogs.ProductLogsService(EmptyLogsDatabase(), _cache.Object,
+                            _journalServiceMock.Object, null));
+                        services.AddScoped(sp => new HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService(
+                            sp.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(), new HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames(),
+                            new HSMServer.Core.ProductLogs.UnconfiguredLogStore(), new HSMServer.Core.ProductLogs.UnconfiguredLogStore(), _foldersManager.Object,
+                            _authorization.Object, _users.Object));
                     });
                     web.Configure(app =>
                     {
@@ -1047,6 +1181,21 @@ namespace HSMServer.Core.Tests.Mcp
                     });
                 })
                 .Build();
+        }
+
+
+        private static HSMServer.Core.DataLayer.IDatabaseCore EmptyLogsDatabase()
+        {
+            var database = new Mock<HSMServer.Core.DataLayer.IDatabaseCore>();
+
+            database.Setup(d => d.GetAllProductLogs()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
+                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsEntity>([], []));
+            database.Setup(d => d.GetAllLogProductTypes()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
+                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.LogProductTypeEntity>([], []));
+            database.Setup(d => d.GetAllFolderLogTenants()).Returns(new HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.ProductLogsRows<
+                HSMDatabase.AccessManager.DatabaseEntities.ProductLogs.FolderLogTenantEntity>([], []));
+
+            return database.Object;
         }
 
 

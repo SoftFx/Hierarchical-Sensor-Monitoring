@@ -10443,6 +10443,113 @@ namespace
         Require(received() == expected, "the host must get the two directives, split and in order, and nothing for the blank lines");
     }
 
+    // #2040: hsm_collector_server_get fetches what a directive names over the collector's own server
+    // address, with the access key, the client name and the extra headers; it hands the host any HTTP
+    // status with its body, refuses a body past the limit and a path that is not one, and ends when
+    // the host's cancel check says so.
+    void NativeHttpServerGetFetchesWithTheCollectorsHeaders()
+    {
+        struct Answer
+        {
+            int calls = 0;
+            int32_t status = 0;
+            std::string body;
+        };
+        const auto on_response = [](int32_t status, const char* body, size_t length, void* user_data) {
+            auto* answer = static_cast<Answer*>(user_data);
+            ++answer->calls;
+            answer->status = status;
+            answer->body.assign(body, length);
+        };
+        const auto make = [](int port) {
+            hsm_collector_options_t options{};
+            options.access_key = "get-key";
+            options.server_address = "http://127.0.0.1";
+            options.port = port;
+            options.client_name = "get-client";
+            options.allow_plaintext_transport = true;
+            options.request_timeout_ms = 30000;
+            CollectorHandle collector = CreateCollector(options);
+            Require(hsm_collector_set_extra_request_header(collector.value, "X-Agent-Version", "9.9.9") == HSM_RESULT_OK, "extra header");
+            return collector;
+        };
+        const char* path = "/api/agent/log-configuration?platform=linux";
+
+        {
+            hsm::test::HttpCaptureServer server(200, {}, {}, "{\"version\":\"v1\"}");
+            CollectorHandle collector = make(server.Port());
+            Answer answer;
+            Require(hsm_collector_server_get(collector.value, path, 1024, on_response, nullptr, &answer) == HSM_RESULT_OK, "a 200 is an answer");
+            Require(answer.calls == 1 && answer.status == 200 && answer.body == "{\"version\":\"v1\"}", "the host gets the status and the body once");
+            Require(WaitUntilFor([&] { return server.Request().received.load(std::memory_order_acquire); }, 5000), "the server got the GET");
+            const auto& request = server.Request();
+            Require(request.method == "GET" && request.path == path, ("the GET goes to the path as given, got " + request.method + " " + request.path).c_str());
+            // The captured block ends without the line break of its last header.
+            const std::string headers = "\r\n" + request.headers + "\r\n";
+            Require(headers.find("\r\nKey: get-key\r\n") != std::string::npos, "the access key travels in the Key header");
+            Require(headers.find("\r\nClientName: get-client\r\n") != std::string::npos, "the client name travels too");
+            Require(headers.find("\r\nX-Agent-Version: 9.9.9\r\n") != std::string::npos, ("and the extra request headers, got: " + request.headers).c_str());
+        }
+        {
+            hsm::test::HttpCaptureServer server(503, {}, {}, "the configuration is refused");
+            CollectorHandle collector = make(server.Port());
+            Answer answer;
+            Require(hsm_collector_server_get(collector.value, path, 1024, on_response, nullptr, &answer) == HSM_RESULT_OK, "a 503 is an answer too");
+            Require(answer.calls == 1 && answer.status == 503 && answer.body == "the configuration is refused", "the host gets the 503 and its reason");
+        }
+        {
+            hsm::test::HttpCaptureServer server(200, {}, {}, std::string(100, 'x'));
+            CollectorHandle collector = make(server.Port());
+            Answer answer;
+            Require(hsm_collector_server_get(collector.value, path, 16, on_response, nullptr, &answer) == HSM_RESULT_LIMIT_EXCEEDED, "a body past the limit is refused");
+            Require(answer.calls == 0, "and never reaches the host");
+            Require(std::string(hsm_collector_last_error(collector.value)).find("larger than 16 bytes") != std::string::npos, "the error says why");
+        }
+        {
+            CollectorHandle collector = make(1);
+            Answer answer;
+            for (const char* bad : { "api/agent/x", "/api/a b", "//evil.example/x", "", "/api/\r\nX-Injected: 1" })
+                Require(hsm_collector_server_get(collector.value, bad, 1024, on_response, nullptr, &answer) == HSM_RESULT_INVALID_ARGUMENT, (std::string("refused path: ") + bad).c_str());
+            Require(hsm_collector_server_get(collector.value, path, 0, on_response, nullptr, &answer) == HSM_RESULT_INVALID_ARGUMENT, "a body limit is required");
+            Require(hsm_collector_server_get(collector.value, path, 1024, nullptr, nullptr, &answer) == HSM_RESULT_INVALID_ARGUMENT, "a callback is required");
+            Require(answer.calls == 0, "nothing was answered");
+        }
+        {
+            // A server that takes the request and never answers: only the host's check ends the wait.
+            hsm::test::HttpRecordingServer server("/api/agent/");
+            CollectorHandle collector = make(server.Port());
+            struct CancelAfter
+            {
+                Answer answer;
+                std::atomic<bool> cancel{ false };
+            } state;
+            std::thread canceller([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                state.cancel.store(true);
+            });
+            const auto started = std::chrono::steady_clock::now();
+            const auto result = hsm_collector_server_get(
+                collector.value, path, 1024,
+                [](int32_t, const char*, size_t, void* user_data) { ++static_cast<CancelAfter*>(user_data)->answer.calls; },
+                [](void* user_data) -> bool { return static_cast<CancelAfter*>(user_data)->cancel.load(); },
+                &state);
+            canceller.join();
+            const auto took = std::chrono::steady_clock::now() - started;
+            Require(result == HSM_RESULT_INTERNAL_ERROR, "a cancelled GET is a failed transfer");
+            Require(state.answer.calls == 0, "with no answer");
+            Require(took < std::chrono::seconds(5), "and it ends within about a second of the check, not at the 30 s timeout");
+        }
+        {
+            // Nothing listens on port 1.
+            CollectorHandle collector = make(1);
+            Answer answer;
+            Require(hsm_collector_server_get(collector.value, path, 1024, on_response, nullptr, &answer) == HSM_RESULT_INTERNAL_ERROR, "no server is a failed transfer");
+            const std::string error = hsm_collector_last_error(collector.value);
+            Require(error.find("GET /api/agent/log-configuration failed") != std::string::npos && error.find("platform") == std::string::npos,
+                    ("the error names the path without its query, got: " + error).c_str());
+        }
+    }
+
     // #1165: a sensor created BEFORE Start is registered on the server — the collector POSTs a wire
     // AddOrUpdate batch to /commands at Start (the server discriminates on "Type":0 == Command
     // .AddOrUpdateSensor). Without this the server never learns the sensor exists.
@@ -13349,6 +13456,7 @@ namespace
             { "native_http_live_send_posts_to_capture_server", [](const std::string&) { NativeHttpLiveSendPostsToCaptureServer(); } },
             { "native_http_posts_file_values_in_the_wire_format", [](const std::string&) { NativeHttpPostsFileValuesInTheWireFormat(); } },
             { "native_http_hands_header_directives_to_the_host", [](const std::string&) { NativeHttpHandsHeaderDirectivesToTheHost(); } },
+            { "native_http_server_get_fetches_with_the_collectors_headers", [](const std::string&) { NativeHttpServerGetFetchesWithTheCollectorsHeaders(); } },
             { "native_http_registers_sensors_on_start", [](const std::string&) { NativeHttpRegistersSensorsOnStart(); } },
             { "native_http_registration_failure_logs_status", [](const std::string&) { NativeHttpRegistrationFailureLogsStatus(); } },
             { "native_http_stop_drain_delivers_to_healthy_server", [](const std::string&) { NativeHttpStopDrainDeliversToHealthyServer(); } },

@@ -1,0 +1,529 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Claims;
+using HSMServer.Authentication;
+using HSMServer.Core.LogSensors;
+using HSMServer.Core.LogStore;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.ProductLogs.Vrl;
+using HSMServer.Folders;
+using HSMServer.Model.ManagementApi.Alerts;
+using HSMServer.Model.ManagementApi.ChangeSets;
+
+namespace HSMServer.Model.ManagementApi.ProductLogs
+{
+    /// <summary>
+    /// The product-logs surface of the management API (#2037): log names, sources and product type of a product, product
+    /// types with their rules, the masking rules of all types, folder tenants, the names found in the store, and the
+    /// transforms a product's rules make for its hosts. Administrators only, reads included: the server-settings rule
+    /// (a read-only token of an administrator may read). Transport-agnostic: the REST controller and the MCP tools both
+    /// call it and get the area's envelopes back; the admin page (#2043) passes its cookie seam
+    /// (<see cref="IProductLogsAccess"/>, <see cref="CookieAdminAccess"/>). Every change is journaled by
+    /// <see cref="ProductLogsService"/>.
+    /// </summary>
+    public sealed class ProductLogsAdministrationService
+    {
+        internal const string NotAdminMessage = "Product logs are administered by administrators only.";
+
+        private readonly ProductLogsService _model;
+        private readonly ProductLogsStoreNames _storeNames;
+        private readonly ILogStoreSettings _store;
+        private readonly ILogStoreNameSource _storeSource;
+        private readonly IFolderManager _folders;
+        private readonly IApiTokenAuthorizationService _authorization;
+        private readonly IUserManager _users;
+        private readonly HostLogConfigurationService _hosts;
+        private readonly LogSensorScheduler _scheduler;
+        private readonly LogStoreOptions _storeOptions;
+        private readonly ILogQueryAddresses _queryAddresses;
+
+
+        public ProductLogsAdministrationService(ProductLogsService model, ProductLogsStoreNames storeNames, ILogStoreSettings store,
+            ILogStoreNameSource storeSource, IFolderManager folders, IApiTokenAuthorizationService authorization, IUserManager users,
+            HostLogConfigurationService hosts = null, LogSensorScheduler scheduler = null,
+            LogStoreOptions storeOptions = null, ILogQueryAddresses queryAddresses = null)
+        {
+            _storeOptions = storeOptions ?? LogStoreOptions.Off;
+            _queryAddresses = queryAddresses ?? new StoreQueryAddresses(_storeOptions);
+            _scheduler = scheduler;
+            _hosts = hosts;
+            _model = model;
+            _storeNames = storeNames;
+            _store = store;
+            _storeSource = storeSource;
+            _folders = folders;
+            _authorization = authorization;
+            _users = users;
+        }
+
+
+        // === A product ===
+
+        /// <summary>Every root product with its folder, type and whether its logs are in use (the admin page's picker, #2043).</summary>
+        public ManagementReadResult<IReadOnlyList<ProductLogsListItemDto>> GetProducts(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<ProductLogsListItemDto>>(caller, access, () =>
+                ManagementReadResult<IReadOnlyList<ProductLogsListItemDto>>.Ok([.. _model.GetProducts().Select(p => new ProductLogsListItemDto
+                {
+                    ProductId = p.ProductId,
+                    ProductName = p.ProductName,
+                    FolderId = p.FolderId,
+                    FolderName = p.FolderId is Guid folderId && _folders.TryGetValue(folderId, out var folder) ? folder?.Name : null,
+                    ProductType = p.ProductType,
+                    LogsInUse = p.HasLogs,
+                    Unreadable = p.Unreadable,
+                })]));
+
+        public ManagementReadResult<ProductLogsDto> GetProduct(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), ProductLogsDtoMapper.ToDto));
+
+        public PolicyWriteResult<ProductLogsDto> SetProductType(Guid productId, SetProductLogTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.SetProductType(productId, request?.ProductType, initiator), ProductLogsDtoMapper.ToDto));
+
+        public PolicyWriteResult<ProductLogsDto> AddLogName(Guid productId, AddLogNameRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                if (!ProductLogsDtoMapper.TryParseTenant(request?.Tenant, out var tenant))
+                    return Invalid<ProductLogsDto>("tenant", ProductLogsDtoMapper.TenantMessage);
+
+                return ToWrite(_model.AddLogName(productId, request?.Name, tenant, initiator), ProductLogsDtoMapper.ToDto);
+            });
+
+        public PolicyWriteResult<ProductLogsDto> RemoveLogName(Guid productId, string name, string tenantText, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                if (string.IsNullOrEmpty(name))
+                    return Invalid<ProductLogsDto>("name", "The name to remove is required.");
+
+                if (!ProductLogsDtoMapper.TryParseTenant(tenantText, out var tenant))
+                    return Invalid<ProductLogsDto>("tenant", ProductLogsDtoMapper.TenantMessage);
+
+                return ToWrite(_model.RemoveLogName(productId, name, tenant, initiator), ProductLogsDtoMapper.ToDto);
+            });
+
+        public PolicyWriteResult<ProductLogsDto> SetProductSources(Guid productId, SetProductLogSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                var errors = new ProductLogsValidator.Errors();
+                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, errors);
+
+                if (errors.Any)
+                    return PolicyWriteResult<ProductLogsDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+                return ToWrite(_model.SetProductSources(productId, sources, request?.DisabledTypeSourceIds, initiator, request?.ExpectedRevision,
+                    request?.ExpectedTypeRevision),
+                    ProductLogsDtoMapper.ToDto);
+            });
+
+        /// <summary>Replaces the product's module table (#2118): module to log folder, rows an administrator enters.</summary>
+        public PolicyWriteResult<ProductLogsDto> SetProductModules(Guid productId, SetProductLogModulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.SetModuleFolders(productId, ProductLogsDtoMapper.ToModel(request?.Modules), initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+
+        /// <summary>
+        /// Removes a row a module's collector reported (#2118): the module's row from that host, or with no host its row for
+        /// every host. The row comes back if the module reports its folder again. A row that does not exist is a not-found
+        /// whose message names it.
+        /// </summary>
+        public PolicyWriteResult<ProductLogsDto> RemoveReportedModuleFolder(Guid productId, RemoveReportedModuleFolderRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.RemoveReportedModuleFolder(productId, request?.Module, request?.Host, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+
+        /// <summary>
+        /// The product's logs page (#2118): each row of its module table with the state of its module, from the kinds the
+        /// product's type names for it, the host configuration composed for the folder's platform and what the hosts report.
+        /// </summary>
+        public ManagementReadResult<ProductModuleLogsDto> GetProductModules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), view =>
+            {
+                // No value: the product has no type, or its type's row cannot be read.
+                var type = _model.GetProductType(view.Model.ProductType).Value;
+                var hosts = _hosts?.GetStates(productId);
+                var states = ModuleLogStates.Of(view.Model, type, hosts, hosts is null ? null : _hosts.GetProductHosts(hosts, view.Model.ModuleFolders));
+
+                return new ProductModuleLogsDto
+                {
+                    ProductId = view.ProductId,
+                    ProductName = view.ProductName,
+                    ProductType = view.Model.ProductType,
+                    Revision = view.Model.Revision,
+                    Modules = [.. states.Select(s => new ProductModuleLogDto
+                    {
+                        Module = s.Row.Module,
+                        Folder = s.Row.Folder,
+                        Origin = ProductLogsDtoMapper.ToDto(s.Row).Origin,
+                        Host = s.Row.Host,
+                        State = ProductLogsDtoMapper.ModuleStateName(s.State),
+                        Detail = s.Detail,
+                        Kinds = [.. s.Kinds.Select(k => new ProductModuleKindDto
+                        {
+                            Kind = k.Kind,
+                            SourceId = k.SourceId,
+                            ComponentId = k.ComponentId,
+                            Skipped = k.Skipped,
+                            Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
+                            Origin = k.Declared ? "application" : "type",
+                            State = ProductLogsDtoMapper.ModuleStateName(k.State),
+                            Detail = k.Detail,
+                        })],
+                        DeclaredKinds = [.. s.Row.DeclaredKinds.Select(k => new DeclaredLogKindDto
+                        {
+                            Name = k.Name,
+                            Mask = k.Mask,
+                            StartPattern = k.StartPattern,
+                            Vrl = k.Vrl,
+                            OverriddenByType = ProductLogsService.IsDeclaredKindOverridden(type, s.Row.Module, k.Name),
+                            SwitchedOffByType = ProductLogsService.IsDeclaredKindSwitchedOff(type, s.Row.Module, k.Name),
+                        })],
+                    })],
+                };
+            }));
+
+        /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
+        public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetRuleSet(productId), rules =>
+            {
+                var stage = LogVrlGenerator.All(rules, "source", new LogVrlOptions { DefaultClass = _store.DefaultClass });
+
+                return new ProductLogHostRulesDto
+                {
+                    ProductId = productId,
+                    Revision = LogVrlGenerator.Revision(stage),
+                    Transforms = LogVrlGenerator.ToTransforms(stage),
+                };
+            }));
+
+        /// <summary>The host configuration of the product's agents (#2038), the keys that fetched it and what the hosts report.</summary>
+        public ManagementReadResult<ProductLogHostsDto> GetHosts(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                if (_hosts is null)
+                    return ManagementReadResult<ProductLogHostsDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
+
+                return ToRead(_model.GetProduct(productId), view =>
+                {
+                    var states = _hosts.GetStates(productId);
+
+                    return ProductLogsDtoMapper.ToDto(states) with
+                    {
+                        ShippingHosts = [.. _hosts.GetProductHosts(states, view.Model.ModuleFolders).Select(ProductLogsDtoMapper.ToDto)],
+                    };
+                });
+            });
+
+
+        // === Names of all products ===
+
+        public ManagementReadResult<IReadOnlyList<LogNameListItemDto>> GetLogNames(bool orphanedOnly, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<LogNameListItemDto>>(caller, access, () =>
+                ManagementReadResult<IReadOnlyList<LogNameListItemDto>>.Ok([.. _model.GetLogNames(orphanedOnly).Select(ProductLogsDtoMapper.ToDto)]));
+
+        public PolicyWriteResult<ReleasedLogNamesDto> ReleaseOrphanedNames(Guid deletedProductId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.ReleaseOrphanedNames(deletedProductId, initiator),
+                released => new ReleasedLogNamesDto { ProductId = deletedProductId, Released = released }));
+
+        public ManagementReadResult<StoreLogNamesDto> GetStoreNames(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                var last = _storeNames.Last;
+
+                return ManagementReadResult<StoreLogNamesDto>.Ok(new StoreLogNamesDto
+                {
+                    IsConfigured = _storeSource.IsConfigured,
+                    ListedAt = last.ListedAt,
+                    Names = [.. last.Names.Select(n => new StoreLogNameDto
+                    {
+                        Tenant = n.Tenant.ToString(),
+                        Name = n.Name,
+                        Lines = n.Lines,
+                        ProductId = n.ProductId,
+                    })],
+                });
+            });
+
+
+        /// <summary>
+        /// The store as the server is set up for it (#2043): mode, read path, default class, and each class's retention, disk
+        /// cap, tenants, name and stream fields. Never an address, a login or a secret.
+        /// </summary>
+        public ManagementReadResult<LogStoreDto> GetStore(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ManagementReadResult<LogStoreDto>.Ok(LogStoreDtoMapper.ToDto(_storeOptions, _queryAddresses.ReadPath)));
+
+
+        // === Hosts of all products (#2043, step 8.6, D6) ===
+
+        public const int MaxHostsPage = 500;
+
+        public const int DefaultHostsPage = 100;
+
+        // A source sensor last posted this long before the host's last report is one the host no longer runs (removed or
+        // renamed; the server keeps its sensor): the agents post every source with the configuration, every minute (#2113).
+        public static readonly TimeSpan StaleSourceReport = TimeSpan.FromMinutes(5);
+
+        // The values of ?state= and ?platform= of the hosts list.
+        public static readonly IReadOnlyList<string> HostStates = ["current", "behind", "notApplied", "unknown"];
+
+        public static readonly IReadOnlyList<string> HostPlatformFilters = ["linux", "windows", "unknown"];
+
+        /// <summary>
+        /// Every product's hosts that report their host configuration, in one list ordered by product and host: the version
+        /// each reports against the one composed now for its platform, whether it applied it and why not, the sources its
+        /// platform's configuration leaves out, the sources it reports in another state than ok (#2101: error when Vector does
+        /// not read the source or one of its containers) with its text, and when it last reported. Filtered by product, platform (unknown: the host's
+        /// version is no platform's) and state, and paged (at most <see cref="MaxHostsPage"/> rows); Total counts the rows the
+        /// filters match.
+        /// </summary>
+        public ManagementReadResult<LogHostsListDto> GetLogHosts(Guid? productId, string platform, string state, int? offset, int? limit,
+            ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () =>
+            {
+                var errors = new Dictionary<string, string[]>();
+
+                if (!string.IsNullOrEmpty(platform) && !HostPlatformFilters.Contains(platform, StringComparer.Ordinal))
+                    errors["platform"] = [$"One of {string.Join(", ", HostPlatformFilters)}."];
+
+                if (!string.IsNullOrEmpty(state) && !HostStates.Contains(state, StringComparer.Ordinal))
+                    errors["state"] = [$"One of {string.Join(", ", HostStates)}."];
+
+                if (offset is < 0)
+                    errors["offset"] = ["Zero or more."];
+
+                if (limit is < 1 or > MaxHostsPage)
+                    errors["limit"] = [$"From 1 to {MaxHostsPage}."];
+
+                if (errors.Count > 0)
+                    return ManagementReadResult<LogHostsListDto>.Fail(ManagementReadOutcome.ValidationFailed, errors);
+
+                if (_hosts is null)
+                    return ManagementReadResult<LogHostsListDto>.Fail(ManagementReadOutcome.Unavailable, message: "The host configuration is not served by this server.");
+
+                var rows = new List<LogHostsListItemDto>();
+
+                foreach (var product in _model.GetProducts().Where(p => productId is null || p.ProductId == productId))
+                {
+                    var states = _hosts.GetStates(product.ProductId);
+
+                    foreach (var host in states.Hosts)
+                    {
+                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
+                        // Either version of the configuration (with or without knownSources, #2102) is the current one.
+                        var current = states.IsCurrent(host);
+
+                        rows.Add(new LogHostsListItemDto
+                        {
+                            ProductId = product.ProductId,
+                            ProductName = product.ProductName,
+                            Host = host.Host,
+                            Platform = host.Platform?.Name(),
+                            Version = host.Version,
+                            CurrentVersion = current ? host.Version : composition?.Version,
+                            Applied = host.Applied,
+                            State = host.Version is null ? "unknown" : !host.Applied ? "notApplied" : current ? "current" : "behind",
+                            Configuration = composition is null ? null : ProductLogsDtoMapper.CompositionStates[composition.Outcome],
+                            Problem = host.Problem,
+                            Status = host.Status.ToString(),
+                            SkippedSources = composition is null ? [] : [.. composition.Sources.Where(s => s.Skipped is not null)
+                                .Select(s => new LogHostSkippedSourceDto { SourceId = s.SourceId, Reason = s.Skipped })],
+                            SourceProblems = [.. host.Sources.Where(s => s.State is not null && s.State != "ok" && s.At >= host.At - StaleSourceReport)
+                                .Select(s => new LogHostSourceProblemDto { ComponentId = s.ComponentId, SourceId = s.SourceId, State = s.State, Detail = s.Detail })],
+                            LocalConfig = host.Local?.Text,
+                            LocalConfigValid = host.Local?.Valid,
+                            LastSeen = host.At,
+                        });
+                    }
+                }
+
+                var matched = rows.Where(r => string.IsNullOrEmpty(platform) || (r.Platform ?? "unknown") == platform)
+                                  .Where(r => string.IsNullOrEmpty(state) || r.State == state)
+                                  .ToList();
+                var skip = offset ?? 0;
+                var take = limit ?? DefaultHostsPage;
+
+                return ManagementReadResult<LogHostsListDto>.Ok(new LogHostsListDto
+                {
+                    Total = matched.Count,
+                    Offset = skip,
+                    Limit = take,
+                    Hosts = [.. matched.Skip(skip).Take(take)],
+                });
+            });
+
+
+        // === Product types ===
+
+        public ManagementReadResult<IReadOnlyList<LogProductTypeDto>> GetProductTypes(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read<IReadOnlyList<LogProductTypeDto>>(caller, access, () =>
+                ManagementReadResult<IReadOnlyList<LogProductTypeDto>>.Ok([.. _model.GetProductTypes().Select(TypeDto)]));
+
+        public ManagementReadResult<LogProductTypeDto> GetProductType(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProductType(name), TypeDto));
+
+        public PolicyWriteResult<LogProductTypeDto> CreateProductType(CreateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.CreateType(request?.Name, request?.Description, initiator), TypeDto));
+
+        public PolicyWriteResult<LogProductTypeDto> UpdateProductType(string name, UpdateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.UpdateTypeDescription(name, request?.Description, initiator), TypeDto));
+
+        public PolicyWriteResult<LogProductTypeDto> DeleteProductType(string name, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator => ToWrite(_model.DeleteType(name, initiator), type => ProductLogsDtoMapper.ToDto(type, [])));
+
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeSources(string name, SetLogProductTypeSourcesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                var errors = new ProductLogsValidator.Errors();
+                var sources = ProductLogsDtoMapper.ToModel(request?.Sources, errors);
+
+                if (errors.Any)
+                    return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+                return ToWrite(_model.SetTypeSources(name, sources, initiator, request?.ExpectedRevision), TypeDto);
+            });
+
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeRules(string name, SetLogProductTypeRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                request ??= new();
+
+                var errors = new ProductLogsValidator.Errors();
+                var rules = ProductLogsDtoMapper.ToModel(request, errors);
+
+                if (errors.Any)
+                    return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+                return ToWrite(_model.SetTypeRules(name, rules, request.ExpectedRevision, initiator), TypeDto);
+            });
+
+        /// <summary>
+        /// Replaces the tree of a type (#2118): modules, their kinds and the parsings the kinds choose, and, when the request
+        /// carries them, the declared kinds switched off on the type (part 5e; left out: kept as they are).
+        /// </summary>
+        public PolicyWriteResult<LogProductTypeDto> SetProductTypeModules(string name, SetLogProductTypeModulesRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.SetTypeModules(name, ProductLogsDtoMapper.ToModel(request?.Modules), ProductLogsDtoMapper.ToModel(request?.Parsings),
+                    request?.ExpectedRevision, initiator, ProductLogsDtoMapper.ToModel(request?.SwitchedOffKinds)), TypeDto));
+
+
+        // === Sensors from logs (#2041) ===
+
+        /// <summary>The sensors from logs of a product: its streams and the jobs that read its logs.</summary>
+        public ManagementReadResult<ProductLogSensorsDto> GetProductSensors(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ToRead(_model.GetProduct(productId), _ => new ProductLogSensorsDto
+            {
+                ProductId = productId,
+                Running = _scheduler is not null,
+                Streams = [.. (_scheduler?.StreamsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+                Jobs = [.. (_scheduler?.JobsOf(productId) ?? []).Select(LogSensorsDtoMapper.ToDto)],
+            }));
+
+
+        // === The masking rules of all types ===
+
+        public ManagementReadResult<LogMaskingRulesDto> GetMaskingRules(ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => ManagementReadResult<LogMaskingRulesDto>.Ok(MaskingDto()));
+
+        public PolicyWriteResult<LogMaskingRulesDto> SetMaskingRules(SetLogMaskingRulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                var errors = new ProductLogsValidator.Errors();
+                var rules = ProductLogsDtoMapper.ToMaskingRules(request?.Rules, "rules", errors);
+
+                if (errors.Any)
+                    return PolicyWriteResult<LogMaskingRulesDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+                return ToWrite(_model.SetGlobalMasking(rules, initiator, request?.ExpectedRevision), _ => MaskingDto());
+            });
+
+        private LogMaskingRulesDto MaskingDto()
+        {
+            var (rules, revision) = _model.GetGlobalMasking();
+
+            return new LogMaskingRulesDto
+            {
+                Rules = [.. rules.Select(ProductLogsDtoMapper.ToDto)],
+                Revision = revision,
+                UnreadableRows = _model.IsRowUnreadable(ProductLogsService.LogSettingsRowKey) ? [ProductLogsService.LogSettingsRowKey] : null,
+            };
+        }
+
+
+        // === Folder tenants ===
+
+        public ManagementReadResult<FolderLogTenantDto> GetFolderTenant(Guid folderId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Read(caller, access, () => _folders.TryGetValue(folderId, out _)
+                ? ManagementReadResult<FolderLogTenantDto>.Ok(FolderTenantDto(folderId, _model.GetFolderTenant(folderId)))
+                : ManagementReadResult<FolderLogTenantDto>.Fail(ManagementReadOutcome.NotFound));
+
+        public PolicyWriteResult<FolderLogTenantDto> SetFolderTenant(Guid folderId, SetFolderLogTenantRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+            {
+                if (!_folders.TryGetValue(folderId, out _))
+                    return PolicyWriteResult<FolderLogTenantDto>.Fail(PolicyWriteOutcome.NotFound);
+
+                if (!ProductLogsDtoMapper.TryParseTenant(request?.Tenant, out var tenant))
+                    return Invalid<FolderLogTenantDto>("tenant", ProductLogsDtoMapper.TenantMessage);
+
+                return ToWrite(_model.SetFolderTenant(folderId, tenant, initiator), set => FolderTenantDto(folderId, set));
+            });
+
+
+        // === Admission and the envelopes ===
+
+        // The token rule unless the caller supplies its own (the admin page's cookie twin, #2043).
+        private IProductLogsAccess AccessOf(ClaimsPrincipal caller, IProductLogsAccess access) =>
+            access ?? new TokenProductLogsAccess(_authorization, caller);
+
+        private ManagementReadResult<T> Read<T>(ClaimsPrincipal caller, IProductLogsAccess access, Func<ManagementReadResult<T>> read) =>
+            AccessOf(caller, access).CanRead
+                ? read()
+                : ManagementReadResult<T>.Fail(ManagementReadOutcome.Forbidden, message: NotAdminMessage);
+
+        // Admission first, before the body is looked at (the area's rule). The initiator names the token's owner or the
+        // web user (ChangeSetRecorder.InitiatorOf reads both).
+        private PolicyWriteResult<T> Write<T>(ClaimsPrincipal caller, IProductLogsAccess access, Func<HSMServer.Core.TableOfChanges.InitiatorInfo,PolicyWriteResult<T>> write) =>
+            AccessOf(caller, access).CanWrite
+                ? write(ChangeSetRecorder.InitiatorOf(caller, _users))
+                : PolicyWriteResult<T>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
+
+        private static ManagementReadResult<TDto> ToRead<T, TDto>(ProductLogsResult<T> result, Func<T, TDto> map) =>
+            result.Outcome switch
+            {
+                ProductLogsOutcome.Ok => ManagementReadResult<TDto>.Ok(map(result.Value)),
+                ProductLogsOutcome.NotFound => ManagementReadResult<TDto>.Fail(ManagementReadOutcome.NotFound),
+                ProductLogsOutcome.Invalid => ManagementReadResult<TDto>.Fail(ManagementReadOutcome.ValidationFailed, result.Errors),
+                _ => ManagementReadResult<TDto>.Fail(ManagementReadOutcome.Unavailable, message: result.Message),
+            };
+
+        private static PolicyWriteResult<TDto> ToWrite<T, TDto>(ProductLogsResult<T> result, Func<T, TDto> map) =>
+            result.Outcome switch
+            {
+                ProductLogsOutcome.Ok => PolicyWriteResult<TDto>.Ok(map(result.Value)),
+                ProductLogsOutcome.NotFound => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.NotFound, message: result.Message),
+                ProductLogsOutcome.Invalid => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Invalid, result.Errors),
+                _ => PolicyWriteResult<TDto>.Fail(PolicyWriteOutcome.Conflict, message: result.Message),
+            };
+
+        private static PolicyWriteResult<T> Invalid<T>(string key, string message) =>
+            PolicyWriteResult<T>.Fail(PolicyWriteOutcome.Invalid, new Dictionary<string, string[]> { [key] = [message] });
+
+        private LogProductTypeDto TypeDto(LogProductType type) => ProductLogsDtoMapper.ToDto(type, _model.ProductsOfType(type.Name));
+
+        // A folder whose stored tenant cannot be read shows no tenant, never the default it would read as.
+        private FolderLogTenantDto FolderTenantDto(Guid folderId, LogTenant? tenant)
+        {
+            var key = ProductLogsService.FolderTenantRowKey(folderId);
+
+            if (_model.IsRowUnreadable(key))
+                return new FolderLogTenantDto { FolderId = folderId, UnreadableRows = [key] };
+
+            return new FolderLogTenantDto
+            {
+                FolderId = folderId,
+                Tenant = (tenant ?? _store.DefaultTenant).ToString(),
+                IsDefault = tenant is null,
+            };
+        }
+    }
+}

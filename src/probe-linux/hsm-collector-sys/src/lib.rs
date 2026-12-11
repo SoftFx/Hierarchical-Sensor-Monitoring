@@ -264,6 +264,27 @@ pub type hsm_log_callback_t = Option<
 pub type hsm_lifecycle_callback_t =
     Option<unsafe extern "C" fn(status: hsm_collector_status_t, user_data: *mut c_void)>;
 
+/// Server-directive callback (#1198): on the send thread (HTTP) or the session thread. Must not
+/// block and must not unwind.
+pub type hsm_server_directive_callback_t = Option<
+    unsafe extern "C" fn(verb: *const c_char, payload: *const c_char, user_data: *mut c_void),
+>;
+
+/// The answer of [`hsm_collector_server_get`]: called once, on the calling thread; `body` is valid
+/// for the call only.
+pub type hsm_server_get_response_callback_t = Option<
+    unsafe extern "C" fn(
+        status: i32,
+        body: *const c_char,
+        body_length: usize,
+        user_data: *mut c_void,
+    ),
+>;
+
+/// Polled during a [`hsm_collector_server_get`] transfer; `true` ends it.
+pub type hsm_server_get_cancel_callback_t =
+    Option<unsafe extern "C" fn(user_data: *mut c_void) -> bool>;
+
 extern "C" {
     /// Packed `MAJOR*10000 + MINOR*100 + PATCH` of the linked library.
     pub fn hsm_collector_version() -> i32;
@@ -295,6 +316,31 @@ extern "C" {
     pub fn hsm_collector_add_lifecycle_listener(
         collector: *mut hsm_collector_t,
         callback: hsm_lifecycle_callback_t,
+        user_data: *mut c_void,
+    ) -> hsm_result_t;
+
+    /// A header added to every request to the server (e.g. `X-Agent-Version`, which makes the
+    /// server send directives). Call before Start.
+    pub fn hsm_collector_set_extra_request_header(
+        collector: *mut hsm_collector_t,
+        name: *const c_char,
+        value: *const c_char,
+    ) -> hsm_result_t;
+    /// The host's receiver of the server's directives. `user_data` must outlive the collector.
+    /// Set before Start.
+    pub fn hsm_collector_set_server_directive_handler(
+        collector: *mut hsm_collector_t,
+        callback: hsm_server_directive_callback_t,
+        user_data: *mut c_void,
+    ) -> hsm_result_t;
+    /// One GET of `path` on the collector's server, with its address, TLS settings, key and
+    /// headers (#2040). Blocks for up to the request timeout. Since the native collector 0.20.0.
+    pub fn hsm_collector_server_get(
+        collector: *mut hsm_collector_t,
+        path: *const c_char,
+        max_body_bytes: usize,
+        on_response: hsm_server_get_response_callback_t,
+        should_cancel: hsm_server_get_cancel_callback_t,
         user_data: *mut c_void,
     ) -> hsm_result_t;
 

@@ -99,6 +99,10 @@ namespace HSMServer.ServerConfiguration
 
         public OidcConfig Oidc { get; }
 
+        // HSM's own log files (nlog.config): how long their archives are kept. The environment variable wins over the
+        // file (LogsConfig.Bind); applied to every NLog file target at startup (Logging.LogArchiveRetention).
+        public LogsConfig Logs { get; }
+
         // A client secret found in the settings file (#1782): ignored, dropped by the resave,
         // reported once at startup without its value.
         [JsonIgnore]
@@ -107,6 +111,16 @@ namespace HSMServer.ServerConfiguration
         // Why the Oidc section is not used (empty when it is off and well-formed, or complete).
         [JsonIgnore]
         public IReadOnlyList<string> OidcErrors { get; }
+
+        // Where product logs are stored (#2036). Off without the section; a section with errors keeps logs off and is
+        // reported at startup (LogStoreConfig.Errors), never stopping the server.
+        [JsonIgnore]
+        public LogStoreConfig LogStore { get; }
+
+        // What the resave writes for the section: the bound settings, or the section as the file held it when it could
+        // not be bound, so a typo is not replaced by the defaults.
+        [JsonPropertyName(LogStoreConfig.SectionName)]
+        public object LogStoreSection => (object)LogStore.UnboundSection ?? LogStore;
 
 
         static ServerConfig()
@@ -149,6 +163,7 @@ namespace HSMServer.ServerConfiguration
             LargeFileArchives = Register<LargeFileArchivesConfig>(nameof(LargeFileArchives));
             LargeFiles = Register<LargeFilesConfig>(nameof(LargeFiles));
             Oidc = OidcConfig.Bind(configuration.GetSection(OidcConfig.SectionName));
+            Logs = LogsConfig.Bind(configuration, new ConfigurationBuilder().AddEnvironmentVariables().Build());
 
             // Deployment-owned, environment only (#1427): a copy in the settings file is ignored.
             Kestrel.TrustedProxies = KestrelConfig.ReadTrustedProxies(new ConfigurationBuilder().AddEnvironmentVariables().Build());
@@ -175,6 +190,9 @@ namespace HSMServer.ServerConfiguration
             LargeFileArchives.Validate();
             LargeFiles.Validate();
             OidcErrors = Oidc.Validate();
+
+            LogStore = LogStoreConfig.Bind(configuration.GetSection(LogStoreConfig.SectionName));
+            LogStore.Resolve(Environment.GetEnvironmentVariable(LogStoreConfig.DomainVariable), Environment.GetEnvironmentVariable);
 
             ResaveSettings();
 

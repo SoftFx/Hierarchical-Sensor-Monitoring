@@ -46,20 +46,33 @@
 #     -t hsmonitoring/hierarchical_sensor_monitoring:latest \
 #     -f docker_scripts/HSMserver/Dockerfile.healthcheck docker_scripts/HSMserver
 #
+# PRODUCT LOGS (optional, ADR-0026): the bundled log store runs only with the product-logs
+# profile; without it this file starts exactly app and caddy. See .env.example.
+
+# Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
+# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs, not this output.
+x-hsm-logging: &hsm-logging
+  driver: json-file
+  options:
+    max-size: '50m'
+    max-file: '3'
+
+# The bundled log store's instances (below) differ only in their class, retention and disk cap.
+x-hsm-log-store: &hsm-log-store
+  image: 'victoriametrics/victoria-logs:v1.55.0'
+  restart: unless-stopped
+  profiles: ['product-logs']
+  # The image has no shell, so there is no healthcheck; HSM reads /health of each class.
+  mem_limit: '${HSM_LOGS_MEMORY_LIMIT:-2g}'
+  logging: *hsm-logging
+
 services:
   app:
     image: 'hsmonitoring/hierarchical_sensor_monitoring:latest'
     container_name: hsm-server
     restart: unless-stopped
     user: '0'
-    # Cap what Docker keeps of the container's stdout/stderr (`docker logs`). The json-file
-    # driver has no size limit by default, so that file grows for as long as the container
-    # lives. HSM's own logs under Logs/ (nlog.config) are separate and are capped there.
-    logging:
-      driver: json-file
-      options:
-        max-size: '50m'
-        max-file: '3'
+    logging: *hsm-logging
     # No ports: HSM is reachable only through caddy.
     healthcheck:
       # Byte-identical to the one the image itself now carries (#1465, see
@@ -97,6 +110,15 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
+      # Product logs, bundled store (#2036): the switch (LogStore.Mode = Bundled in Config/appsettings.json takes
+      # effect only with HSM_LOGS_MODE=bundled), and the retention and disk cap of each class, the same values its
+      # store runs with. HSM tells agents to keep an uploaded log file at least that long; the disk cap is only shown
+      # (the admin page, #2043).
+      HSM_LOGS_MODE: '${HSM_LOGS_MODE:-}'
+      HSM_LOGS_SHORT_RETENTION: '${HSM_LOGS_SHORT_RETENTION:-60d}'
+      HSM_LOGS_LONG_RETENTION: '${HSM_LOGS_LONG_RETENTION:-365d}'
+      HSM_LOGS_SHORT_MAX_DISK: '${HSM_LOGS_SHORT_MAX_DISK:-50GiB}'
+      HSM_LOGS_LONG_MAX_DISK: '${HSM_LOGS_LONG_MAX_DISK:-50GiB}'
     volumes:
       - ./Logs:/app/Logs
       - ./Config:/app/Config
@@ -108,15 +130,10 @@ services:
       - '${HSM_LARGE_FILES:-./LargeFiles}:/app/LargeFiles'
 
   caddy:
-    image: 'hsmonitoring/hsm-caddy:2.11.4-9'
+    image: 'hsmonitoring/hsm-caddy:2.11.4-12'
     container_name: hsm-caddy
     restart: unless-stopped
-    # Same cap as app: without it Caddy's log grows for as long as the container lives.
-    logging:
-      driver: json-file
-      options:
-        max-size: '50m'
-        max-file: '3'
+    logging: *hsm-logging
     depends_on:
       app:
         condition: service_healthy
@@ -131,6 +148,9 @@ services:
       # Optional (#1585): stub-zone alias for the DNS-01 TXT record; empty = write it at
       # _acme-challenge.<HSM_DOMAIN> as before.
       HSM_DNS_CHALLENGE_OVERRIDE_DOMAIN: '${HSM_DNS_CHALLENGE_OVERRIDE_DOMAIN:-}'
+      # Product logs (#2036): the write routes of the bundled store open only with bundled; the
+      # logins in Config/LogStoreSecrets alone open nothing.
+      HSM_LOGS_MODE: '${HSM_LOGS_MODE:-}'
     ports:
       - '80:80'
       - '443:443'
@@ -140,3 +160,45 @@ services:
       # Finished large file archives, read-only: Caddy serves one only when HSM answers a
       # checked download with an instruction naming it (#1885).
       - '${HSM_LARGE_FILES:-./LargeFiles}/archives:/srv/hsm-archives:ro'
+      # Product logs, bundled store (#2036): the write logins HSM keeps, read-only. Caddy opens the
+      # write route of a class only with HSM_LOGS_MODE=bundled and logins for it in this folder.
+      - ./Config/LogStoreSecrets:/run/hsm-log-secrets:ro
+
+  # Product logs, bundled store (ADR-0026, #2036): one VictoriaLogs per storage class, started only
+  # with COMPOSE_PROFILES=product-logs in .env; HSM_LOGS_MODE=bundled in .env and LogStore.Mode =
+  # Bundled in Config/appsettings.json switch HSM and Caddy to it.
+  # Not published: hosts write through Caddy (/logs/<class>/insert/jsonline, a write login per
+  # class and tenant), HSM reads inside this network.
+  # Retention and disk cap are read at start:
+  # change them in .env and run `docker compose up -d`, which recreates the instance.
+  logs-short:
+    <<: *hsm-log-store
+    container_name: hsm-logs-short
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/short'
+      - '-retentionPeriod=${HSM_LOGS_SHORT_RETENTION:-60d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_SHORT_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/short:/vl'
+
+  logs-long:
+    <<: *hsm-log-store
+    container_name: hsm-logs-long
+    command:
+      - '-storageDataPath=/vl'
+      - '-http.pathPrefix=/logs/long'
+      - '-retentionPeriod=${HSM_LOGS_LONG_RETENTION:-365d}'
+      - '-retention.maxDiskSpaceUsageBytes=${HSM_LOGS_LONG_MAX_DISK:-50GiB}'
+      - '-inmemoryDataFlushInterval=1s'
+      - '-search.maxQueryLen=${HSM_LOGS_MAX_QUERY_LEN:-256KiB}'
+      - '-search.maxQueryDuration=${HSM_LOGS_MAX_QUERY_DURATION:-30s}'
+      - '-search.maxConcurrentRequests=${HSM_LOGS_MAX_CONCURRENT_QUERIES:-4}'
+      - '-search.maxQueueDuration=10s'
+    volumes:
+      - '${HSM_LOGS_DATA:-./LogStore}/long:/vl'

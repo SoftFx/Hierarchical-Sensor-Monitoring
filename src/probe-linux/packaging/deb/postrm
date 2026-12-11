@@ -14,16 +14,55 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # Its last snapshot, kept across stops (RuntimeDirectoryPreserve=yes): every process's pid, name
     # and I/O counters must not outlive the package until the next reboot.
     rm -rf /run/hsm-linux-probe-io
+    # The log shipper (#2040). Its enablement link, when prerm could not disable it (no running
+    # systemd). Its configuration and the log store's write logins in secrets.json go with the
+    # package; its data directory (read positions, container buffer) stays until purge, so a
+    # reinstall does not send every file still on the host again.
+    rm -f /etc/systemd/system/multi-user.target.wants/hsm-vector.service
+    rm -f /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service
+    # Their drop-ins: Vector's Docker socket access and its view of the host, the helper's
+    # writable deletion folders.
+    rm -f /etc/systemd/system/hsm-vector.service.d/docker.conf
+    rm -f /etc/systemd/system/hsm-vector.service.d/policy.conf
+    rmdir /etc/systemd/system/hsm-vector.service.d 2>/dev/null || true
+    rm -f /etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
+    rmdir /etc/systemd/system/hsm-linux-probe-logs.service.d 2>/dev/null || true
+    rm -rf /var/lib/hsm-vector/config /var/lib/hsm-vector/incoming /var/lib/hsm-vector/staging \
+        /run/hsm-linux-probe-logs
+    # applied.json records the configuration just removed; shared/ holds the write logins and the
+    # helper's metrics socket (before 0.16.0 both were in /var/lib/hsm-vector itself).
+    rm -f /var/lib/hsm-vector/applied.json /var/lib/hsm-vector/shared/secrets.json \
+        /var/lib/hsm-vector/shared/metrics.sock /var/lib/hsm-vector/secrets.json \
+        /var/lib/hsm-vector/metrics.sock
+    rmdir /var/lib/hsm-vector/shared 2>/dev/null || true
+    # The local folder (#2118 part 8) is the administrator's: it stays until purge.
+    # The views prerm cleared: only folders, only empty ones, never across a mount. If anything is
+    # still mounted there (a log folder of the host), it is left alone: rm -r would reach into it.
+    if [ -d /run/hsm-linux-probe-view ]; then
+        if grep -q ' /run/hsm-linux-probe-view/' /proc/self/mounts 2>/dev/null; then
+            echo "hsm-linux-probe: folders are still mounted under /run/hsm-linux-probe-view; left in place" >&2
+        else
+            find /run/hsm-linux-probe-view -xdev -depth -type d -empty -delete 2>/dev/null || true
+        fi
+    fi
+    # deleting.json (files hidden for a delete the helper did not finish) stays: a reinstall
+    # puts them back under their names.
+    # The host configuration the probe handed to the helper carries the write logins too.
+    rm -rf /var/lib/hsm-linux-probe/product-logs
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/hsm-linux-probe /var/log/hsm-linux-probe
+    # Vector's state as well: removing the agent leaves no Vector behind.
+    rm -rf /var/lib/hsm-vector
     # The config postinst seeded (no longer a conffile, so dpkg does not purge it) and any
     # leftovers of the conffile era; the access key placed by install.sh is the operator's.
     rm -f /etc/hsm-linux-probe/config.json /etc/hsm-linux-probe/config.json.dpkg-dist \
         /etc/hsm-linux-probe/config.json.dpkg-old /etc/hsm-linux-probe/config.json.dpkg-new
+    # The product logs policy postinst seeded.
+    rm -f /etc/hsm-linux-probe/logs-policy.json
     rmdir /etc/hsm-linux-probe 2>/dev/null || true
 fi
 exit 0

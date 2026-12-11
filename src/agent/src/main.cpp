@@ -5,6 +5,9 @@
 //   --console               run AgentRuntime in the foreground (Ctrl-C to stop) for debugging
 //   --install / --uninstall register/remove the auto-start service (requires elevation); --install
 //                           also creates the data dir with its admin-only DACL (#1279)
+//   --vector-from <dir>     with --install: the bundle's vector folder; install or update the
+//                           agent's Vector (service HsmVector, #2040) from it. --install registers
+//                           HsmVector for a Vector already beside the exe; --uninstall removes it
 //   --check-update         print the installed version and the one the server offers; changes
 //                           nothing (#2026)
 //   --update [--allow-downgrade] [--allow-untrusted]
@@ -16,6 +19,13 @@
 //   --restart-service       detached helper: waits for service to stop, then restarts it (no swap) —
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
+//   --allow-logs-folder <folder>
+//                           allow the agent's Vector to read <folder> (#2118 part 7, requires elevation):
+//                           adds it to readRoots of %ProgramData%\HSM\logs-policy.json and grants
+//                           NT SERVICE\HsmVector read of it, in one action
+//   --add-product-key       add the access key of another product this agent may serve (#2118 part 6a,
+//                           requires elevation) to %ProgramData%\HSM Agent\product-keys.txt; the key is
+//                           read from stdin (typed without echo on a console), never from the command line
 //
 // One mode per command: two different mode flags are refused (exit 1). The last one used to win,
 // which let a mistyped --check-update --update update where an inventory was meant (#2033).
@@ -26,17 +36,23 @@
 namespace hsm { namespace agent { const char* BuildTimestamp(); } }
 
 #include "agent/agent_runtime.hpp"
+#include "agent/allow_logs_folder.hpp"
 #include "agent/apply_update.hpp"
 #include "agent/update_command.hpp"
 #include "agent/config.hpp"
 #include "agent/event_log.hpp"
+#include "agent/exit_codes.hpp"
 #include "agent/file_logger.hpp"
 #include "agent/logging.hpp"
 #include "agent/paths.hpp"
+#include "agent/product_keys.hpp"
 #include "agent/service_install.hpp"
+#include "agent/vector_service.hpp"
+#include "agent/vector_state_acl.hpp"
 #include "agent/windows_service.hpp"
 
 #include <atomic>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -76,14 +92,176 @@ namespace
                      "  (no mode)      run as a Windows service (used by the SCM)\n"
                      "  --console      run in the foreground for debugging (Ctrl-C to stop)\n"
                      "  --install      register the auto-start service (requires elevation)\n"
-                     "  --uninstall    remove the service (requires elevation)\n"
+                     "  --uninstall    remove the service and the agent's Vector (requires elevation)\n"
+                     "  --vector-from <dir>  with --install: install or update the agent's Vector from <dir>\n"
                      "  --check-update print the installed version and the one the server offers (changes nothing)\n"
                      "  --update       install the version the server offers when it is newer; with\n"
                      "                 --allow-downgrade also an older one (stops and restarts the service);\n"
                      "                 the server's certificate is verified unless --allow-untrusted is given\n"
                      "  --restart-service  bounce the service to apply a config change (spawned automatically)\n"
                      "  --config <p>   use config file <p> (default: %ProgramData%\\HSM Agent\\config.json)\n"
+                     "  --allow-logs-folder <folder>  allow the agent's Vector to read <folder> (product logs;\n"
+                     "                 requires elevation): adds it to readRoots of the host's policy file and\n"
+                     "                 grants NT SERVICE\\HsmVector read of it\n"
+                     "  --add-product-key  add the access key of another product this agent may serve\n"
+                     "                 (requires elevation) to %ProgramData%\\HSM Agent\\product-keys.txt;\n"
+                     "                 the key is read from stdin, never from the command line\n"
                      "  --version      print version and exit\n";
+    }
+
+    // The agent's Vector (#2040), after the agent's own service step. A failure is reported and gives
+    // the command its own exit code (exit_codes.hpp); the agent's service stays as installed.
+    bool RunVectorStep(bool install, const std::wstring& vector_from)
+    {
+        namespace vec = hsm::agent::vector;
+        const std::wstring exe = hsm::agent::CurrentExePath();
+        if (exe.empty())
+        {
+            std::cerr << "hsm-agent: cannot resolve the executable path for Vector\n";
+            return false;
+        }
+        const vec::VectorLayout layout = vec::DefaultVectorLayout(exe);
+        auto scm = vec::MakeWindowsServiceManager();
+        // %ProgramData%\HSM\vector holds the configuration Vector runs and the log store's write logins;
+        // any user may create folders in %ProgramData%. PrepareVectorState creates or takes over
+        // %ProgramData%\HSM and the state dir, refusing reparse points and anything a non-admin owns,
+        // grants NT SERVICE\HsmVector its folders, and sets up HSM\logs and the policy file
+        // (vector_state_acl.hpp, vector_acl.hpp). ReleaseVectorState takes the grants back.
+        vec::VectorHost host{ *scm,
+            [&layout](const std::filesystem::path& path, std::string& e) {
+                return vec::PrepareVectorState(path, layout.service_name, e);
+            },
+            [&layout](const std::filesystem::path& path, std::vector<std::string>& notes, std::string& e) {
+                return vec::ReleaseVectorState(path, layout.service_name, notes, e);
+            } };
+        std::vector<std::string> log;
+        std::string error;
+        const std::filesystem::path source(vector_from);
+        const bool ok = install
+            ? vec::InstallVector(host, layout, vector_from.empty() ? nullptr : &source, log, error)
+            : vec::UninstallVector(host, layout, log, error);
+        for (const auto& line : log)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+            std::cerr << "hsm-agent: Vector: " << error << '\n';
+        return ok;
+    }
+
+    // --allow-logs-folder (#2118 part 7): the host's administrator allows a folder of product logs.
+    int RunAllowLogsFolder(const std::wstring& folder)
+    {
+        using namespace hsm::agent;
+        if (!IsElevated())
+        {
+            std::cerr << "hsm-agent: --allow-logs-folder changes %ProgramData%\\HSM\\logs-policy.json and the folder's "
+                         "permissions: run it from an elevated prompt (Run as administrator); nothing was changed\n";
+            return 1;
+        }
+        vector::AllowLogsFolderOptions options;
+        options.program_data = ProgramDataDir();
+        std::vector<std::string> out;
+        std::string error;
+        const bool ok = vector::AllowLogsFolder(folder, options, out, error);
+        for (const auto& line : out)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+        {
+            std::cerr << "hsm-agent: " << error << '\n';
+            return 1;
+        }
+        return 0;
+    }
+
+    // The key of --add-product-key: one line of stdin, typed without echo on a console. Never argv: a
+    // command line is seen by every process on the host and kept in shell histories.
+    bool ReadKeyFromStdin(std::string& key)
+    {
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD mode = 0;
+        const bool console = in != nullptr && in != INVALID_HANDLE_VALUE && GetConsoleMode(in, &mode) != 0;
+        if (console)
+        {
+            std::cerr << "Access key of the other product (not shown): " << std::flush;
+            SetConsoleMode(in, mode & ~static_cast<DWORD>(ENABLE_ECHO_INPUT));
+        }
+        const bool read = static_cast<bool>(std::getline(std::cin, key));
+        if (console)
+        {
+            SetConsoleMode(in, mode);
+            std::cerr << '\n';
+        }
+        if (!read)
+            return false;
+        while (!key.empty() && (key.back() == '\r' || key.back() == ' ' || key.back() == '\t'))
+            key.pop_back();
+        const auto first = key.find_first_not_of(" \t");
+        key.erase(0, first == std::string::npos ? key.size() : first);
+        return true;
+    }
+
+    // --add-product-key (#2118 part 6a): the host's administrator adds the key of another product.
+    int RunAddProductKey(const std::wstring& config_path)
+    {
+        using namespace hsm::agent;
+        if (!IsElevated())
+        {
+            std::cerr << "hsm-agent: --add-product-key writes %ProgramData%\\HSM Agent\\product-keys.txt, which only "
+                         "the Administrators may open: run it from an elevated prompt (Run as administrator); "
+                         "nothing was changed\n";
+            return 1;
+        }
+        // The file is protected by its folder: the folder's DACL is applied first, and a folder whose DACL
+        // cannot be applied gets no key.
+        std::vector<std::string> acl_errors;
+        EnsureDirectories(&acl_errors);
+        if (!acl_errors.empty())
+        {
+            for (const auto& acl_error : acl_errors)
+                std::cerr << "hsm-agent: " << acl_error << '\n';
+            std::cerr << "hsm-agent: the agent's folder is not protected; nothing was changed\n";
+            return 1;
+        }
+        // The agent's own key, which the file must not hold. Without a config the key is still added.
+        std::string own_key;
+        bool product_logs_on = false;
+        {
+            std::string text;
+            AgentConfig config;
+            std::string error;
+            if (ReadTextFileWide(config_path, text) && ParseAgentConfig(text, config, error))
+            {
+                own_key = config.access_key;
+                product_logs_on = config.product_logs_enabled;
+                logs::WipeSecret(config.access_key);
+            }
+            else
+                std::wcerr << L"hsm-agent: warning: cannot read " << config_path
+                           << L"; the key is not compared with the agent's own\n";
+            logs::WipeSecret(text);
+        }
+        std::string key;
+        if (!ReadKeyFromStdin(key) || key.empty())
+        {
+            logs::WipeSecret(own_key);
+            std::cerr << "hsm-agent: no key was given on stdin; nothing was changed\n";
+            return 1;
+        }
+        std::vector<std::string> out;
+        std::string error;
+        const bool ok = logs::AddProductKeyToFile(logs::ProductKeysFile(), key, own_key, out, error);
+        logs::WipeSecret(key);
+        logs::WipeSecret(own_key);
+        for (const auto& line : out)
+            std::cout << "hsm-agent: " << line << '\n';
+        if (!ok)
+        {
+            std::cerr << "hsm-agent: " << error << '\n';
+            return 1;
+        }
+        if (!product_logs_on)
+            std::cout << "hsm-agent: productLogs.enabled is false in the config: the keys are checked once product "
+                         "logs are on\n";
+        return 0;
     }
 
     int RunConsole(const std::wstring& config_path)
@@ -131,7 +309,7 @@ namespace
     bool IsModeFlag(const std::wstring& arg)
     {
         return arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" ||
-               arg == L"--check-update" || arg == L"--restart-service";
+               arg == L"--check-update" || arg == L"--restart-service" || arg == L"--add-product-key";
     }
 } // namespace
 
@@ -141,6 +319,8 @@ int wmain(int argc, wchar_t** argv)
 
     std::wstring mode;
     std::wstring config_path = DefaultConfigPath();
+    std::wstring vector_from;
+    std::wstring allow_folder;
     bool allow_downgrade = false; // qualifies --update only
     bool allow_untrusted = false; // qualifies --update only
 
@@ -178,6 +358,22 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--config" && i + 1 < argc)
         {
             config_path = argv[++i];
+        }
+        else if (arg == L"--allow-logs-folder" && i + 1 < argc)
+        {
+            // A mode with an argument: the same one-mode rule as above.
+            if (!mode.empty() && mode != arg)
+            {
+                std::wcerr << L"hsm-agent: two modes in one command: " << mode << L" and " << arg << L"\n";
+                PrintUsage();
+                return 1;
+            }
+            mode = arg;
+            allow_folder = argv[++i];
+        }
+        else if (arg == L"--vector-from" && i + 1 < argc)
+        {
+            vector_from = argv[++i];
         }
         else if (arg == L"--version" || arg == L"-v")
         {
@@ -217,10 +413,27 @@ int wmain(int argc, wchar_t** argv)
         EnsureDirectories(&acl_errors);
         for (const auto& acl_error : acl_errors)
             std::cerr << "hsm-agent: warning: " << acl_error << '\n';
-        return InstallService();
+        const int rc = InstallService();
+        return AgentAndVectorExitCode(rc, rc != 0 || RunVectorStep(/*install=*/true, vector_from));
+    }
+    if (!vector_from.empty())
+    {
+        std::cerr << "hsm-agent: --vector-from is used only with --install\n";
+        return update_asked ? 1 : 2; // see update_asked above
     }
     if (mode == L"--uninstall")
-        return UninstallService();
+    {
+        // Vector first, so removing the agent leaves no Vector behind. The agent's own service is
+        // removed even when that fails (the uninstall script deletes the exe afterwards); the error
+        // and the exit code say what is left.
+        const bool vector_ok = !IsElevated() || RunVectorStep(/*install=*/false, L"");
+        const int rc = UninstallService();
+        return AgentAndVectorExitCode(rc, vector_ok);
+    }
+    if (mode == L"--allow-logs-folder")
+        return RunAllowLogsFolder(allow_folder);
+    if (mode == L"--add-product-key")
+        return RunAddProductKey(config_path);
     if (mode == L"--update")
         return RunUpdate(config_path, allow_downgrade, allow_untrusted);
     if (mode == L"--check-update")

@@ -120,6 +120,31 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
         }
 
 
+        [Fact]
+        public void TheLogReadGate_IsMapped_ByProgram_OnlyForTheBundledStore_AndOutOfTheApiDocument()
+        {
+            // #2039: the forward_auth target of Caddy. Its own tests build the pipeline
+            // with LogStoreStartup.MapLogReadGate; this pins that Program.cs calls it,
+            // and that the mapping stays conditional, anonymous at the routing level
+            // (the gate answers who reads) and out of the OpenAPI document.
+            var program = ReadSource("src/server/HSMServer/Program.cs");
+            var startup = ReadSource("src/server/HSMServer/LogStore/LogStoreStartup.cs");
+
+            Assert.Contains("LogStoreStartup.MapLogReadGate(app)", program);
+            Assert.True(program.IndexOf("MapLogReadGate", System.StringComparison.Ordinal) < program.IndexOf("app.Run()", System.StringComparison.Ordinal));
+
+            var mapping = startup[startup.IndexOf("public static IEndpointRouteBuilder MapLogReadGate", System.StringComparison.Ordinal)..];
+
+            AssertInOrder(mapping,
+            [
+                "Mode: LogStoreMode.Bundled",
+                "MapGet(LogReadGateService.EndpointPath",
+                ".AllowAnonymous()",
+                ".ExcludeFromDescription()",
+            ]);
+        }
+
+
         private static void AssertInOrder(string body, string[] markers)
         {
             var lastIndex = -1;

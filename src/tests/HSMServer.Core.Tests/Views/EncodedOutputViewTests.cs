@@ -195,6 +195,94 @@ namespace HSMServer.Core.Tests.Views
         }
 
 
+        [Fact]
+        public async Task ProductLogsPage_CarriesNamesInItsJsonBlock_AsEscapedText()
+        {
+            // A log name or a store name can be any text a write-login holder sends (#2043): the page carries the products
+            // and types as JSON in a script block of type application/json, where < and > are \u escapes, so no value can
+            // close the block or open an element; the scripts then write it with textContent only.
+            var model = new HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel("names", _product.Id,
+            [
+                new HSMServer.Model.ManagementApi.ProductLogs.ProductLogsListItemDto
+                {
+                    ProductId = _product.Id,
+                    ProductName = Markup + "</script><script>alert(2)</script>",
+                    FolderName = Markup,
+                    ProductType = Markup,
+                    LogsInUse = true,
+                },
+            ], [Markup], typeName: Markup, section: "masking");
+
+            var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
+
+            Assert.DoesNotContain("<img src=x", html);
+            Assert.DoesNotContain("alert(2)</script>", html);
+            Assert.Contains("\\u003Cimg src=x onerror=alert(1)\\u003E", html);
+            Assert.Single(System.Text.RegularExpressions.Regex.Matches(html, "</script>"));
+            Assert.Contains("name=\"__RequestVerificationToken\"", html);
+
+            var start = html.IndexOf("<script id=\"productLogsData\" type=\"application/json\">", StringComparison.Ordinal);
+            Assert.True(start >= 0);
+            var json = html[(html.IndexOf('>', start) + 1)..html.IndexOf("</script>", start, StringComparison.Ordinal)];
+
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            Assert.Equal(Markup + "</script><script>alert(2)</script>", document.RootElement.GetProperty("products")[0].GetProperty("productName").GetString());
+            Assert.Equal("names", document.RootElement.GetProperty("tab").GetString());
+
+            // The type to open on the Product types tab (step 8.4) is in the block the same way.
+            Assert.Equal(Markup, document.RootElement.GetProperty("typeName").GetString());
+            Assert.Equal("masking", document.RootElement.GetProperty("section").GetString());
+
+            // The types tab is markup of the view only: its data arrives from the JSON actions.
+            Assert.Contains("id=\"pl-pane-types\"", html);
+            Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)]);
+
+            // So is the Hosts tab (step 8.6): hosts arrive from the JSON actions.
+            Assert.Contains("<option value=\"notApplied\">", html[html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)..]);
+
+            // The Store and Deletion tabs left the page (#2034), their buttons with them.
+            Assert.DoesNotContain("pl-pane-store", html);
+            Assert.DoesNotContain("pl-tab-store", html);
+            Assert.DoesNotContain("pl-pane-deletion", html);
+            Assert.DoesNotContain("pl-tab-deletion", html);
+
+            // No tab is a placeholder any more.
+            Assert.DoesNotContain("coming in a later step", html);
+        }
+
+        [Fact]
+        public async Task ProductLogsPage_CarriesTheHostsFiltersOfItsLink_InItsJsonBlock()
+        {
+            var model = new HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel("hosts", null, [], [], hostPlatform: "windows", hostState: Markup);
+
+            var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
+            var start = html.IndexOf("<script id=\"productLogsData\" type=\"application/json\">", StringComparison.Ordinal);
+            var json = html[(html.IndexOf('>', start) + 1)..html.IndexOf("</script>", start, StringComparison.Ordinal)];
+
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            Assert.Equal("hosts", document.RootElement.GetProperty("tab").GetString());
+            Assert.Equal("windows", document.RootElement.GetProperty("hostPlatform").GetString());
+            Assert.Equal(System.Text.Json.JsonValueKind.Null, document.RootElement.GetProperty("hostState").ValueKind);
+            Assert.DoesNotContain("<img src=x", html);
+
+            // The scripts find their elements by id: a tab that reused another's id would write into the other tab.
+            var ids = System.Text.RegularExpressions.Regex.Matches(html, " id=\"([^\"]+)\"").Select(m => m.Groups[1].Value).ToList();
+            Assert.Empty(ids.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key));
+            Assert.Contains("plAllHosts", ids);
+            Assert.Contains("plHosts", ids);
+            Assert.Contains("pl-pane-hosts", ids);
+        }
+
+        [Fact]
+        public async Task ProductPage_LinksAnAdministratorToItsLogAdministration_AndNotAViewer()
+        {
+            var model = new ProductInfoViewModel(_tree.Nodes[_product.Id]);
+
+            Assert.Contains($"id=\"administerLogs_{model.EncodedId}\"", await Render("~/Views/Home/_MetaInfo.cshtml", model));
+            Assert.DoesNotContain("administerLogs_", await Render("~/Views/Home/_MetaInfo.cshtml", model, new User("viewer") { IsAdmin = false }));
+        }
+
+
         private static void AssertEncoded(string html)
         {
             Assert.Contains(Encoded, html);
@@ -204,14 +292,16 @@ namespace HSMServer.Core.Tests.Views
             Assert.DoesNotContain("&amp;lt;img", html);
         }
 
-        private Task<string> Render(string view, object model) =>
-            ViewRenderer.RenderAsync(view, model, _admin, services =>
+        private Task<string> Render(string view, object model, User user = null) =>
+            ViewRenderer.RenderAsync(view, model, user ?? _admin, services =>
             {
                 services.AddSingleton(_users.Object);
                 var chats = new Mock<IChatsManager>();
 
                 chats.Setup(c => c.GetValues()).Returns([]);
                 services.AddSingleton(chats.Object);
+                // The vmui links of the sensor and product pages (#2039): none without the bundled log store.
+                services.AddSingleton(new HSMServer.LogStore.LogsUiLinks(HSMServer.Core.LogStore.LogStoreOptions.Off, null));
             });
 
         private NodeShallowModel BuildNode()

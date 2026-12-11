@@ -29,6 +29,8 @@
 
         OidcConfig Oidc { get; }
 
+        LogStoreConfig LogStore { get; }
+
 
         void ResaveSettings();
     }

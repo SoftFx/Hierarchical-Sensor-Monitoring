@@ -12,6 +12,7 @@
  - [Table Sensors](Table-Sensors)
  - [Large Files](Large-Files)
  - [Sealed Sensor History](Sealed-Sensor-History)
+ - [Product Logs](Product-Logs)
 
 **🔔 Alerts**
  - [Alerts Overview](Alerts-Overview)

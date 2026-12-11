@@ -10,7 +10,7 @@ Prerelease for testing. New since 5.0.2-preview: a module reports its log folder
 * Windows: the `Process CPU` sensor of the collector's own process no longer reports a `NullReferenceException` when its process is stopped or restarted: a counter that could not be rebound completely is bound again at the next read, and a read in progress while the sensor stops finishes on the counters it took (#2154).
 
 ## Server
-* No released server stores the folder yet (up to 3.46.0): the report is refused and logged as an error, and nothing else is lost. Servers before 3.43.0 answer 500, so there the report is repeated, at most every 30 min once the pauses have grown.
+* HSMServer 3.46.8 and later stores the folder and reads it. An older server refuses the report: it is logged as an error, and nothing else is lost. Servers before 3.43.0 answer 500, so there the report is repeated, at most every 30 min once the pauses have grown.
 
 # HSM DataCollector 5.0.2-preview
 

@@ -25,9 +25,10 @@ namespace HSMServer.Attributes
                 result = context.ObjectInstance switch
                 {
                     EditFolderViewModel folder => !folder.IsNameChanged || folderManager[name] == null,
-                    AddProductViewModel => cache.GetProductByName(name) == null,
+                    // One namespace for product names and log names (#2037).
+                    AddProductViewModel => cache.GetNameHolder(name) == null,
                     EditAccessKeyViewModel model => AccessKeyNameCheck(model, cache),
-                    ProductGeneralInfoViewModel product => !product.IsNameChanged || cache.GetProductByName(name) == null,
+                    ProductGeneralInfoViewModel product => !product.IsNameChanged || cache.GetNameHolder(name) is not { } holder || holder == product.Id,
                     _ => false
                 };
             }

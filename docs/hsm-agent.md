@@ -47,17 +47,51 @@ at `%ProgramData%\HSM Agent\config.json` (the default location). The bundled `in
 ```
 hsm-agent --console            run in the foreground (Ctrl-C to stop) — debugging
 hsm-agent --install            register the auto-start service (Administrator)
-hsm-agent --uninstall          stop + remove the service (Administrator)
+hsm-agent --install --vector-from <dir>  also install or update the agent's Vector from <dir> (Administrator)
+hsm-agent --uninstall          stop + remove the service and the agent's Vector (Administrator)
 hsm-agent --check-update       print the installed version and the server's (Administrator; see "Update")
 hsm-agent --update             install the version the server offers (Administrator; see "Update")
+hsm-agent --allow-logs-folder <folder>  allow the agent's Vector to read <folder> for product logs (Administrator)
+hsm-agent --add-product-key    add the access key of another product this agent may serve, read from stdin (Administrator)
 hsm-agent --config <path>      use a config file other than the default
 (no arguments)                 service mode — used by the Windows SCM
 ```
 
+## Keys of other products (product logs)
+
+An agent sends its own product's logs. The host's administrator may also list the access keys of other
+products whose logs this agent is to serve; the server can never add one. From an **Administrator** prompt:
+
+```
+hsm-agent --add-product-key
+Access key of the other product (not shown): ********-****-****-****-************
+hsm-agent: added the key on line 1 of C:\ProgramData\HSM Agent\product-keys.txt; the agent checks it within a minute, nothing to restart
+```
+
+- The key is read from stdin (typed without echo, or piped: `Get-Content key.txt | hsm-agent --add-product-key`),
+  never from the command line, which other processes on the host can see and shells keep.
+- The keys live in `%ProgramData%\HSM Agent\product-keys.txt`, one per line (`#` starts a comment),
+  beside `config.json`: only SYSTEM and the Administrators can open the folder. At most 20 keys.
+- With product logs on (`productLogs.enabled`), the agent checks each key against the server at start,
+  hourly and when the file changes, and posts the sensor `Product logs/Other products`: `serves also:
+  A, B`, or a problem by line number (`a key in <file> line 2: the server does not know this key`). No
+  key is ever shown, logged or posted. To remove a key, delete its line in the file (as Administrator).
+- Each product the check finds with `canSendLogs` is shipped through this agent's Vector (since 0.9.14):
+  right after every check and about once a minute the agent fetches that product's log configuration
+  with that product's own key (never its own) and applies it beside its own. The sensor then says what
+  became of each product: `; Billing: applied <version>`, or why not (`not fetched: ...; <version> stays
+  in effect`, `the server refuses the key (403): ...; not shipped`, `nothing to send`). A product Vector
+  will not run with is refused alone; the agent's own product and the others go on. A key removed from
+  the file removes its product, with its logins and read positions, at the next check.
+- Two products cannot read the same Windows Event Log channel through one Vector: the second one's
+  event source is refused ("claimed by multiple components"), and the agent's own product always keeps
+  the channel.
+
 ## Uninstall
 
-Run **`uninstall.cmd`** (self-elevating), or `hsm-agent.exe --uninstall`. This stops and deletes the
-`HSMAgent` service and removes the Event Log source. The `%ProgramData%\HSM Agent` data/log folder is
+Run **`uninstall.cmd`** (self-elevating), or `hsm-agent.exe --uninstall`. This first removes the agent's
+Vector (the `HsmVector` service), then stops and deletes the `HSMAgent` service and removes the Event
+Log source; the agent's service is removed even when removing Vector fails, and the exit code says so. The `%ProgramData%\HSM Agent` data/log folder is
 left in place.
 
 ## Update

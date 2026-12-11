@@ -306,12 +306,15 @@ namespace HSMServer.Core.Tests.SensorApi
 
 
         // `largeFiles` is the store the history read describes large file values from (#1885).
+        // `moduleFolders` takes the log folder reports of the modules (#2118); none: the server
+        // answers them as a command it does not take.
         // `tables` and `tableSensors` are for the table connection (#1845): the block service its
         // blocks are put into, and the section with MaxConcurrentPuts and the block limits. The
         // ingestion checks a table registration against those limits, as in production (one
         // source); the defaults when none is given.
         public static async Task<SensorApiTestHost> StartAsync(ITreeValuesCache cache, CollectorSessionsConfig sessions,
-            ITableBlockService tables = null, TableSensorsConfig tableSensors = null, ILargeFileArchiveStore largeFiles = null, IFileUploadStore files = null)
+            ITableBlockService tables = null, TableSensorsConfig tableSensors = null, ILargeFileArchiveStore largeFiles = null, IFileUploadStore files = null,
+            HSMServer.Core.ProductLogs.IModuleFolderReports moduleFolders = null)
         {
             var telemetry = new RecordingTelemetry();
 
@@ -329,7 +332,7 @@ namespace HSMServer.Core.Tests.SensorApi
             builder.Services.AddSingleton(config.Object);
             builder.Services.AddSingleton<TelemetryCollector>();
             builder.Services.AddSingleton(provider => new SensorIngestionService(provider.GetRequiredService<ITreeValuesCache>(),
-                provider.GetRequiredService<ISensorApiTelemetry>(), config.Object.TableSensors.ToOptions().Limits));
+                provider.GetRequiredService<ISensorApiTelemetry>(), config.Object.TableSensors.ToOptions().Limits, moduleFolders));
             builder.Services.AddSingleton<AgentDirectives>();
             builder.Services.AddSingleton<TableReadService>();
             builder.Services.AddSingleton<CollectorSessionRegistry>();

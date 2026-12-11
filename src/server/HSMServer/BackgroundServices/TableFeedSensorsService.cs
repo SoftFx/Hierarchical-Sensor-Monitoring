@@ -55,8 +55,7 @@ namespace HSMServer.BackgroundServices
         private readonly object _stateLock = new();
         private readonly Dictionary<(Guid Product, string Path), FailureState> _failures = [];
 
-        private readonly object _lanesLock = new();
-        private readonly Dictionary<Guid, Lane> _lanes = [];
+        private readonly ServerValueLanes _lanes;
 
         // Paths a failure or a clamp was logged for: once per product and path; guarded by themselves.
         private readonly HashSet<string> _warned = [];
@@ -80,6 +79,7 @@ namespace HSMServer.BackgroundServices
             _productPeriod = TimeSpan.FromMinutes(config.FeedProductPeriodMinutes);
             _tablePeriod = TimeSpan.FromMinutes(config.FeedTablePeriodMinutes);
             _tableSensors = config.FeedTableSensors;
+            _lanes = new ServerValueLanes(values, "Table feed sensors", MaxPendingPeriods, _logger);
         }
 
 
@@ -137,11 +137,7 @@ namespace HSMServer.BackgroundServices
         }
 
         /// <summary>The posts of a product's lane: done when it holds nothing. For tests.</summary>
-        internal Task WhenPosted(Guid productId)
-        {
-            lock (_lanesLock)
-                return _lanes.TryGetValue(productId, out var lane) ? lane.Running : Task.CompletedTask;
-        }
+        internal Task WhenPosted(Guid productId) => _lanes.WhenPosted(productId);
 
         /// <summary>For tests: a tick, then the wait for every lane to post what it holds.</summary>
         internal Task TickAsync(DateTime utcNow, CancellationToken token = default)
@@ -151,18 +147,10 @@ namespace HSMServer.BackgroundServices
         }
 
         /// <summary>The posts of every lane: done when they hold nothing. For tests.</summary>
-        internal Task WhenIdle()
-        {
-            lock (_lanesLock)
-                return Task.WhenAll(_lanes.Values.Select(l => l.Running).ToList());
-        }
+        internal Task WhenIdle() => _lanes.WhenIdle();
 
         /// <summary>The periods a product's lane holds: the one being posted and those waiting behind it. For tests.</summary>
-        internal int HeldPeriods(Guid productId)
-        {
-            lock (_lanesLock)
-                return _lanes.TryGetValue(productId, out var lane) ? lane.Pending.Count + (lane.Active ? 1 : 0) : 0;
-        }
+        internal int HeldPeriods(Guid productId) => _lanes.Held(productId);
 
         // A 0 owed before a restart is owed after it: at the first tick, each failure sensor whose last value is not 0
         // gets its 0 pending (the counts of the period before the stop are lost with the process; the 0 is not). Products
@@ -293,98 +281,21 @@ namespace HSMServer.BackgroundServices
             return true;
         }
 
-        // === Lanes: one per product with values to post, alive while it holds any ===
+        // === Lanes: one per product with values to post (ServerValueLanes) ===
 
-        private void Enqueue(Guid productId, List<FeedValue> values, DateTime time, CancellationToken token)
+        private void Enqueue(Guid productId, List<FeedValue> values, DateTime time, CancellationToken token) =>
+            _lanes.Enqueue(productId, new ServerValuesBatch(time, [.. values.Select(v => v.Value)], outcome => Posted(productId, values, outcome)), token);
+
+        // A batch that reached the queue warns about each value it did not add; a failure of the whole batch (a throw, a
+        // drop, a stop) was logged by the lanes. A pending 0 stays pending unless its write was accepted.
+        private void Posted(Guid productId, List<FeedValue> values, ServerValuesOutcome outcome)
         {
-            List<FeedValue> dropped = null;
-            Lane lane;
-
-            lock (_lanesLock)
-            {
-                if (!_lanes.TryGetValue(productId, out lane))
-                    _lanes[productId] = lane = new Lane();
-
-                lane.Pending.Enqueue(new Period(time, values));
-
-                // A lane that is not running starts with its first period taken out: the bound below counts only the
-                // periods waiting behind the one being posted.
-                if (!lane.Active)
-                {
-                    var first = lane.Pending.Dequeue();
-                    lane.Active = true;
-                    lane.Running = Task.Run(() => RunLaneAsync(productId, lane, first, token));
-                }
-
-                if (lane.Pending.Count > MaxPendingPeriods)
-                {
-                    var oldest = lane.Pending.Dequeue();
-                    dropped = oldest.Values;
-
-                    if (!lane.OverflowLogged)
-                    {
-                        lane.OverflowLogged = true;
-                        _logger.Error($"Table feed sensors: the queue of product {productId} has not taken the values of {MaxPendingPeriods} periods; " +
-                                      $"the oldest are dropped, first the period ending {oldest.Time:O} (logged once until the queue answers again)");
-                    }
-                }
-            }
-
-            if (dropped is not null)
-                foreach (var item in dropped)
-                    if (item.Tag is not null)
-                        Settle(item.Tag, accepted: false);
-        }
-
-        // One loop over the lane's own bounded queue; it ends when the queue is empty.
-        private async Task RunLaneAsync(Guid productId, Lane lane, Period period, CancellationToken token)
-        {
-            while (true)
-            {
-                try
-                {
-                    await PostAsync(productId, period, token);
-
-                    lock (_lanesLock)
-                        lane.OverflowLogged = false;
-                }
-                catch (Exception ex)
-                {
-                    foreach (var item in period.Values)
-                        if (item.Tag is not null)
-                            Settle(item.Tag, accepted: false);
-
-                    if (!token.IsCancellationRequested)
-                        _logger.Error(ex, $"Table feed sensors: the values of product {productId} for the period ending {period.Time:O} were not posted");
-                }
-
-                lock (_lanesLock)
-                {
-                    if (lane.Pending.Count == 0 || token.IsCancellationRequested)
-                    {
-                        // Periods left at a stop are not posted (the server stops).
-                        lane.Active = false;
-                        lane.Pending.Clear();
-                        _lanes.Remove(productId);
-                        return;
-                    }
-
-                    period = lane.Pending.Dequeue();
-                }
-            }
-        }
-
-        private async Task PostAsync(Guid productId, Period period, CancellationToken token)
-        {
-            var answer = await _values.AddServerValuesAsync(productId, period.Values.Select(v => v.Value).ToList(), token);
-            var productError = answer.GetValueOrDefault(productId.ToString());
-
-            foreach (var item in period.Values)
+            foreach (var item in values)
             {
                 var path = item.Value.Value.Path;
-                var error = answer.GetValueOrDefault(path) ?? productError;
+                var error = outcome.ErrorOf(path);
 
-                if (error is not null)
+                if (error is not null && outcome.NotAdded is not null)
                     Warn(productId, path, $"not posted: {error}");
 
                 if (item.Tag is not null)
@@ -432,20 +343,10 @@ namespace HSMServer.BackgroundServices
 
         private sealed record ZeroTag((Guid Product, string Path) Key, long Version);
 
-        private sealed record Period(DateTime Time, List<FeedValue> Values);
-
         private sealed class FailureState
         {
             public long Version;
             public bool ZeroInFlight;
-        }
-
-        private sealed class Lane
-        {
-            public readonly Queue<Period> Pending = new();
-            public Task Running = Task.CompletedTask;
-            public bool Active;
-            public bool OverflowLogged;
         }
     }
 }

@@ -6,7 +6,9 @@
 #include "agent/apply_update.hpp"
 #include "agent/config.hpp"
 #include "agent/paths.hpp"
+#include "agent/product_logs.hpp"
 #include "agent/server_http.hpp"
+#include "agent/service_install.hpp"
 #endif
 
 #include <chrono>
@@ -276,15 +278,30 @@ namespace hsm::agent
             hc::CollectorOptions opts = BuildOptions();
 
 #ifdef _WIN32
+            // Product logs (#2040, part W2 step 5): made after the collector (it fetches and posts through
+            // it) and before Start, so it is in place when the first directive arrives; it outlives the
+            // collector, whose threads call its directive handler until Stop. Null while
+            // productLogs.enabled is false: then nothing of it runs.
+            std::unique_ptr<logs::ProductLogsWorker> product_logs;
+
             // X-Agent-Version: how the server tells an agent that acts on directives from an ordinary
             // collector (#1198); only the former is sent any.
             opts.extra_request_headers.push_back({"X-Agent-Version", HSM_AGENT_VERSION});
+            // X-Agent-Platform: the server composes the host log configuration per platform; without
+            // it a Windows agent would be offered the Linux one (#2040, part W2).
+            opts.extra_request_headers.push_back({"X-Agent-Platform", logs::kPlatform});
 
             // Handle server directives delivered via data-POST response headers (#1198), or pushed
             // on the collector session when server.transport is "session" (#1660 step 5).
-            opts.on_server_directive = [this](const std::string& verb, const std::string& payload)
+            opts.on_server_directive = [this, &product_logs](const std::string& verb, const std::string& payload)
             {
-                if (verb == "sensor-disable" || verb == "sensor-enable")
+                if (verb == logs::kDirective)
+                {
+                    // Recorded only (no I/O on the collector's thread); the worker acts on it.
+                    if (product_logs)
+                        product_logs->OnDirective(verb, payload);
+                }
+                else if (verb == "sensor-disable" || verb == "sensor-enable")
                 {
                     const bool enable = (verb == "sensor-enable");
                     const std::string& group = payload;
@@ -358,6 +375,22 @@ namespace hsm::agent
             // Install the log sink first so configuration/transport diagnostics are captured.
             if (log_)
                 collector.SetLogger(log_);
+
+#ifdef _WIN32
+            product_logs = logs::MakeAgentProductLogs(config_.product_logs_enabled, collector.handle(),
+                                                      std::filesystem::path(CurrentExePath()), log_, &opts);
+            // Its thread fetches and posts through the collector: stopped before the collector goes,
+            // on every way out of this scope.
+            struct StopProductLogs
+            {
+                logs::ProductLogsWorker* worker;
+                ~StopProductLogs()
+                {
+                    if (worker != nullptr)
+                        worker->Stop();
+                }
+            } stop_product_logs{ product_logs.get() };
+#endif
 
             // Real server transport (#1165) + the Windows PDH/Win32 live readers (#1164). Both must be
             // installed before Start. `server.transport` picks requests or the collector session
@@ -479,11 +512,19 @@ namespace hsm::agent
             // process runs, which is the image it runs under, the delete fails anyway. A leftover is
             // removed at the next start, or by the next update before its swap.
             RemoveUpdateFile(OldExePath());
+            if (product_logs)
+                product_logs->Start();
 #endif
             if (retired_port)
                 WaitForStopWatchingRetiredPort();
             else
                 WaitForStop();
+
+#ifdef _WIN32
+            // A pass under way finishes first (it may be stopping or starting HsmVector).
+            if (product_logs)
+                product_logs->Stop();
+#endif
 
             Log(hc::LogLevel::Info, "HSM Agent stopping...");
             collector.Stop(); // bounded graceful drain (capped internally)

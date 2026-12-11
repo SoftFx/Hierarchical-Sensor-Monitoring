@@ -1,6 +1,6 @@
 # Logging And Diagnostics
 
-> Owner: shared | Last reviewed: 2026-12-03 | Canonical: yes
+> Owner: shared | Last reviewed: 2026-12-07 | Canonical: yes
 
 ## Goals
 
@@ -66,8 +66,56 @@ Do not log raw:
 
 Prefer redaction, hashes, counts, and short summaries.
 
+The MCP SDK writes whole JSON-RPC messages (tool arguments and results) at
+Trace and Debug. `AddHsmMcpServer` floors every `ModelContextProtocol`
+category at Information by wrapping the application's `ILoggerFactory`
+(`src/server/HSMServer/Mcp/McpLogFloor.cs`, #2043), so no `Logging:LogLevel`
+entry or provider level in configuration can turn that logging back on.
+
 ## Anti-Spam
 
 - Avoid unbounded logs inside polling, retry, queue, and per-sensor loops.
 - Group repeated identical failures when they can occur at high volume.
 - Keep one representative exception and a count/period summary.
+
+## Server Log Files And Retention
+
+The server's own logs are the File targets of `src/server/HSMServer/nlog.config`
+(`errorfile`, `allfile`, `aspfile`). Their names and layout are fixed, because
+log shippers read `Logs/HSM-all-log.txt` and `Logs/Archives/HSM-all-log*.zip`:
+each target writes a static file and rotates it daily and at 100 MB into
+`Logs/Archives/`, where NLog 6 names the archive `<name>_yyyy-MM-dd_NN.zip`
+(the legacy `{#}` of `archiveFileName` is replaced by that suffix; the content
+is plain text). See `aicontext/architecture/docker.md` and ADR-0011 for the
+static-name contract.
+
+Two limits bound the archives of each target, and NLog applies both itself
+whenever it opens the target's file (the first write after a start and every
+rotation), removing only that target's archives:
+
+- the count: `maxArchiveFiles="60"` in `nlog.config`, the cap for a log storm
+  together with the 100 MB split;
+- the age: `Logs:RetentionDays` (environment `Logs__RetentionDays`), default
+  7, `0` = no limit by days. `LogsConfig` (`ServerConfiguration/Sections`)
+  binds the settings file's value and the environment's separately: the
+  environment wins, and the resave of `appsettings.json` keeps the file's own
+  value. A negative value or one that is not a whole number throws at startup,
+  like the other settings. `Program` sets it on every File target as NLog's
+  `MaxArchiveDays` right after loading `nlog.config`, before the first write,
+  and again on every configuration NLog activates later (`autoReload`) —
+  `src/server/HSMServer/Logging/LogArchiveRetention.cs`. The start log line
+  names the value, its source and the targets.
+
+NLog ages an archive by the calendar day of its creation time (on Linux,
+without a birth time, .NET reports the older of the change and modification
+times) and removes it when it is more than `RetentionDays` days old. A target
+that is not written for a while (the error log on a quiet server) keeps its
+archives until its next write. Files of other names in `Logs/` — the dated
+`HSM-*-log-YYYY-MM-DD.txt` files of the pre-ADR-0011 scheme — are never
+removed by the server.
+
+Under the delivery principle of ADR-0026, set `Logs:RetentionDays` equal to
+the retention of the log store HSM's logs are shipped to; keep 7 when none is
+set up. `NlogConfigTests.FileTargetsApplyBothTheAgeAndTheCountLimitToTheirArchives`
+drives the real targets in a test folder and shows that NLog applies both
+limits to these names; `LogsConfigTests` covers the setting.

@@ -1,0 +1,659 @@
+using HSMCommon.Model;
+using HSMServer.Core.Cache;
+using HSMServer.Core.LogStore;
+using HSMServer.Core.Model;
+using NLog;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace HSMServer.Core.ProductLogs.Host
+{
+    public enum HostConfigurationAnswerStatus : byte
+    {
+        Ok = 0,
+
+        // No valid access key.
+        Unauthorized = 1,
+
+        // The key may not receive logs: blocked, expired, or without canSendLogs.
+        Forbidden = 2,
+
+        // Nothing to send: the store is off or the product's logs are not in use.
+        NotFound = 3,
+
+        // The configuration is refused now (a row or login cannot be read); the agent keeps the one it has.
+        Unavailable = 4,
+    }
+
+
+    /// <summary>What the agent's request for its host configuration gets.</summary>
+    /// <summary>The answer to an agent's fetch; <see cref="KnownSources"/>: the body has <c>knownSources</c> (#2102).</summary>
+    public sealed record HostConfigurationAnswer(HostConfigurationAnswerStatus Status, HostConfiguration Configuration, string Message, bool KnownSources = false);
+
+
+    public enum ProductKeyCheckStatus : byte
+    {
+        Ok = 0,
+
+        // No valid product access key: not a key, unknown, the master key, or its product is gone.
+        Unauthorized = 1,
+
+        // A known key that is blocked or expired.
+        Forbidden = 2,
+    }
+
+    /// <summary>
+    /// The check of a key an agent was given for another product on its host (#2118 part 6a): the product it belongs to
+    /// and whether it may receive the log configuration. <see cref="Product"/> only for <see cref="ProductKeyCheckStatus.Ok"/>.
+    /// </summary>
+    public sealed record ProductKeyCheck(ProductKeyCheckStatus Status, string Product, bool CanSendLogs, string Message);
+
+
+    /// <summary>
+    /// The last time a key fetched the host configuration of a platform (the version sent). One key may serve a Linux and
+    /// a Windows agent, and be the own key of one host and another product's key on a second (#2118 part 6b), so a
+    /// delivery is kept per key, platform and <see cref="Variant"/>. In memory: gone after a restart.
+    /// </summary>
+    public sealed record HostConfigurationDelivery(Guid KeyId, string KeyName, Guid ProductId, HostPlatform Platform, string Version, DateTime At, string From,
+        HostConfigurationVariant Variant = HostConfigurationVariant.Own);
+
+
+    /// <summary>
+    /// What an agent reports through its sensors (<c>Product logs/Configuration</c>, <c>Product logs/Sources/&lt;id&gt;</c>).
+    /// <see cref="Platform"/>: the platform whose configuration has the version reported (the one composed now, else the
+    /// one last delivered with that version); null when no platform's has it. <see cref="Local"/>: the host's line about
+    /// its <c>local</c> Vector folder (#2118 part 8), the comment of <c>Configuration</c>; null when the agent sends none.
+    /// <see cref="Name"/>: the host's name (<see cref="Host"/> is the agent's path); null when the agent does not say it.
+    /// </summary>
+    public sealed record HostReportedState(string Host, string Version, bool Applied, string Problem, string Text, SensorStatus Status, DateTime At,
+        IReadOnlyList<HostReportedSource> Sources, HostPlatform? Platform = null, HostLocalConfig Local = null, string Name = null);
+
+    /// <summary>
+    /// The <c>local</c> folder beside the one HSM writes on a host (#2118 part 8): a Vector configuration made by hand on
+    /// the host, which HSM does not manage. <see cref="Text"/>: the agent's line, shown as it is; <see cref="Valid"/>:
+    /// whether it validates with HSM's configuration (while it does not, the host keeps its last good configuration and
+    /// HSM's changes wait).
+    /// </summary>
+    public sealed record HostLocalConfig(string Text, bool Valid)
+    {
+        // The agents' line (status.rs, LocalStatus::line): "<Prefix> N files, valid. ..." or "<Prefix> N files, invalid: ...".
+        public const string Prefix = "Local Vector config on this host:";
+
+        /// <summary>The line of a <c>Configuration</c> comment; null for any other comment (or none).</summary>
+        public static HostLocalConfig Parse(string comment) =>
+            comment is not null && comment.StartsWith(Prefix, StringComparison.Ordinal)
+                ? new HostLocalConfig(comment, !comment.Contains(", invalid: ", StringComparison.Ordinal))
+                : null;
+    }
+
+    public sealed record HostReportedSource(string ComponentId, string SourceId, string State, string Detail, DateTime At);
+
+
+    /// <summary>The host configuration of a product for each platform, and what its hosts report about it.</summary>
+    public sealed record HostLogStates(Guid ProductId, IReadOnlyDictionary<HostPlatform, HostComposition> Compositions,
+        IReadOnlyList<HostConfigurationDelivery> Deliveries, IReadOnlyList<HostReportedState> Hosts)
+    {
+        /// <summary>Whether the host applied the configuration composed now for its platform, with or without <c>knownSources</c>.</summary>
+        public bool IsCurrent(HostReportedState host) =>
+            host.Platform is { } platform && Compositions.TryGetValue(platform, out var composition) && composition.Configuration?.IsVersion(host.Version) == true;
+    }
+
+
+    /// <summary>
+    /// The host configurations of the products' agents (#2038): composed on demand per product and kept for a short time,
+    /// recomposed at once after a rule, type or source change and at the latest after <see cref="MaxAge"/> (which is how a
+    /// rotated write login, read from its file, reaches the agents).
+    ///
+    /// Delivery uses the existing server-to-agent channel: the directive <c>log-configuration:&lt;version&gt;</c> (pushed
+    /// over the collector session and sent on every HTTP data answer, like <c>sensor-enable</c> / <c>sensor-disable</c>) tells a directive-aware
+    /// agent which version is current; the agent fetches it with its access key from <c>GET /api/agent/log-configuration</c>,
+    /// as <c>--update</c> fetches a staged binary from <c>/api/agent/exe</c>. Only a key with <see cref="KeyPermissions.CanSendLogs"/>
+    /// gets a version or the configuration; the write logins travel only in that answer. <c>log-configuration:none</c>
+    /// tells an agent that it has nothing to ship (no permission, or the product's logs are not in use); no directive at
+    /// all (the store is off, or the configuration is refused) leaves the agent with what it has.
+    ///
+    /// Each platform has its own composition (<see cref="HostPlatform"/>, #2040 part W2): the cache, the directive's version
+    /// and the deliveries are kept per product and platform.
+    ///
+    /// An agent that runs other products of its host beside its own (#2118 part 6b) fetches each one's configuration with
+    /// that product's key and <c>?as=additional</c>: the same composition with every name tagged with the product
+    /// (<see cref="HostNaming"/>), so the products' files load into one Vector. The cache and the deliveries are kept per
+    /// <see cref="HostConfigurationVariant"/> too; the directive names the own answer's version only.
+    /// </summary>
+    public sealed class HostLogConfigurationService : IDisposable
+    {
+        public const string Directive = "log-configuration";
+        public const string NoConfiguration = "none";
+
+        public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(15);
+
+        // Where the Linux agent posts its state (its product_logs.rs): <host path>/Product logs/Configuration and .../Sources/<id>.
+        public const string ReportFolder = "Product logs";
+        public const string ReportConfiguration = ReportFolder + "/Configuration";
+        public const string ReportSources = ReportFolder + "/Sources/";
+
+        // Where an agent posts what it ships of other products (#2118 parts 6a and 6c), in its own product's tree only.
+        public const string ReportOtherProducts = "Other products";
+
+        // Where the Linux agent posts its host's name (#2118, its product_logs.rs): it has no computer name in its path by default.
+        public const string ReportHost = "Host";
+
+        // The secret (in the store's secret folder) that keeps the version key across restarts; Caddy loads only logs-* files.
+        public const string VersionKeySecret = "host-configuration-version-key";
+
+        public const string CompositionFailed = "The host configuration could not be composed (the server log has the error); the agents keep the one they have.";
+
+        private static readonly Logger _logger = LogManager.GetCurrentClassLogger();
+
+        private readonly ProductLogsService _logs;
+        private readonly ITreeValuesCache _cache;
+        private readonly LogStoreOptions _store;
+        private readonly ILogStoreSecrets _secrets;
+        private readonly TimeProvider _time;
+        private readonly byte[] _versionKey;
+
+        private readonly ConcurrentDictionary<Slot, (HostComposition Composition, long At)> _compositions = new();
+        private readonly ConcurrentDictionary<Slot, object> _composing = new();
+        private readonly ConcurrentDictionary<(Guid Key, HostPlatform Platform, HostConfigurationVariant Variant), HostConfigurationDelivery> _deliveries = new();
+
+        // The reason of each product's refusal per platform and variant as last logged: a refusal is logged when it starts
+        // and when its reason changes, not on every recomposition. Written under the slot's _composing lock.
+        private readonly ConcurrentDictionary<Slot, string> _refusals = new();
+
+        // Bumped by every invalidation, under _invalidation: a composition that started before one is not cached.
+        private readonly object _invalidation = new();
+        private long _generation;
+
+
+        /// <param name="versionKey">The key of the version's hash (<see cref="HostConfigurationComposer.Compose"/>), at least
+        /// 16 bytes; null: a random key for this process (every version changes once after a restart).</param>
+        public HostLogConfigurationService(ProductLogsService logs, ITreeValuesCache cache, LogStoreOptions store, ILogStoreSecrets secrets, TimeProvider time = null,
+            byte[] versionKey = null)
+        {
+            _logs = logs ?? throw new ArgumentNullException(nameof(logs));
+            _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+            _store = store ?? LogStoreOptions.Off;
+            _secrets = secrets ?? throw new ArgumentNullException(nameof(secrets));
+            _time = time ?? TimeProvider.System;
+            _versionKey = versionKey is { Length: >= 16 } ? versionKey : RandomNumberGenerator.GetBytes(32);
+
+            _logs.RulesChanged += InvalidateAll;
+            _logs.SourcesChanged += Invalidate;
+            _cache.ChangeProductEvent += ProductChanged;
+            _cache.ChangeAccessKeyEvent += AccessKeyChanged;
+        }
+
+        public void Dispose()
+        {
+            _logs.RulesChanged -= InvalidateAll;
+            _logs.SourcesChanged -= Invalidate;
+            _cache.ChangeProductEvent -= ProductChanged;
+            _cache.ChangeAccessKeyEvent -= AccessKeyChanged;
+        }
+
+        /// <summary>
+        /// The version key kept in the folder (<see cref="VersionKeySecret"/>, created with a random value when missing), so a
+        /// restart does not change every version; null when it cannot be created or read.
+        /// </summary>
+        public static byte[] ReadOrCreateVersionKey(LogStoreSecretFolder folder)
+        {
+            ArgumentNullException.ThrowIfNull(folder);
+
+            try
+            {
+                folder.EnsureGenerated(VersionKeySecret);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Warn($"Product logs: the version key could not be created in {folder.Folder} ({ex.Message}); the host configuration versions change after a restart.");
+            }
+
+            return folder.TryRead(VersionKeySecret, out var value) && Encoding.UTF8.GetBytes(value) is { Length: >= 16 } key ? key : null;
+        }
+
+
+        /// <summary>
+        /// The product's host configuration for the platform now (from the short-lived cache), as its own agents take it or,
+        /// with <see cref="HostConfigurationVariant.Additional"/>, as an agent of another product runs it beside its own.
+        /// Composed once at a time per product, platform and variant; a failure is a refusal (<see cref="CompositionFailed"/>),
+        /// cached like any answer, so a data answer never fails because of it.
+        /// </summary>
+        public HostComposition Get(Guid productId, HostPlatform platform, HostConfigurationVariant variant = HostConfigurationVariant.Own)
+        {
+            var slot = new Slot(productId, platform, variant);
+
+            if (Fresh(slot) is { } cached)
+                return cached;
+
+            lock (_composing.GetOrAdd(slot, _ => new object()))
+            {
+                // Composed by another caller while this one waited.
+                if (Fresh(slot) is { } composed)
+                    return composed;
+
+                var now = _time.GetTimestamp();
+                var generation = Interlocked.Read(ref _generation);
+                HostComposition composition;
+                var failed = false;
+
+                try
+                {
+                    composition = Compose(productId, platform, variant);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(ex, $"Product logs: the {slot.Describe()} of the product {productId} could not be composed.");
+                    composition = HostComposition.Refuse(CompositionFailed);
+                    failed = true;
+                }
+
+                NoteRefusal(slot, composition, failed);
+
+                // A rule, source or product change that came while composing may not be in it: it is not cached.
+                lock (_invalidation)
+                    if (_generation == generation)
+                        _compositions[slot] = (composition, now);
+
+                return composition;
+            }
+        }
+
+        // A refusal leaves the product's agents with what they have (no directive), so it is logged at Warn: when it starts
+        // and when its reason changes. The reasons name rows, classes and password files, never a value. A composition
+        // that threw is logged at Error where it is caught.
+        private void NoteRefusal(Slot slot, HostComposition composition, bool loggedAlready)
+        {
+            if (composition.Outcome != HostCompositionOutcome.Refused)
+            {
+                _refusals.TryRemove(slot, out _);
+                return;
+            }
+
+            if (_refusals.TryGetValue(slot, out var last) && last == composition.Reason)
+                return;
+
+            _refusals[slot] = composition.Reason;
+
+            if (!loggedAlready)
+                _logger.Warn($"Product logs: the {slot.Describe()} of the product '{_cache.GetProduct(slot.Product)?.DisplayName}' ({slot.Product}) " +
+                             $"is refused, its agents keep the one they have: {composition.Reason}");
+        }
+
+        private HostComposition Fresh(Slot slot) =>
+            _compositions.TryGetValue(slot, out var cached) && _time.GetElapsedTime(cached.At, _time.GetTimestamp()) < MaxAge ? cached.Composition : null;
+
+        /// <summary>
+        /// The argument of the <see cref="Directive"/> for an agent of the platform with this key: the current version of
+        /// that platform's configuration, <see cref="NoConfiguration"/>, or null (no directive: the store is off, the key is
+        /// unknown, or the configuration is refused now).
+        /// </summary>
+        public string DirectiveFor(AccessKeyModel key, HostPlatform platform, string agentVersion = null)
+        {
+            if (!_store.IsOn || key is null || key.IsMaster)
+                return null;
+
+            if (!key.IsValid(KeyPermissions.CanSendLogs, out _))
+                return NoConfiguration;
+
+            var composition = Get(key.ProductId, platform);
+
+            return composition.Outcome switch
+            {
+                // The version of the body the agent would be served (#2102): with knownSources only for one that takes it.
+                HostCompositionOutcome.Composed => composition.Configuration.VersionFor(HostConfiguration.TakesKnownSources(platform, agentVersion)),
+                HostCompositionOutcome.NothingToSend => NoConfiguration,
+                _ => null,
+            };
+        }
+
+        /// <summary>
+        /// The request of an agent of the platform for its configuration, authenticated by its access key (the Key header);
+        /// with <see cref="HostConfigurationVariant.Additional"/>, the request for the configuration of another product of its
+        /// host, authenticated by that product's key (#2118 part 6b).
+        /// </summary>
+        public HostConfigurationAnswer Serve(string keyHeader, string from, HostPlatform platform, string agentVersion = null,
+            HostConfigurationVariant variant = HostConfigurationVariant.Own)
+        {
+            const string keyRequired = "A valid product access key is required in the 'Key' header.";
+
+            if (!Guid.TryParse(keyHeader, out var keyId))
+                return new(HostConfigurationAnswerStatus.Unauthorized, null, keyRequired);
+
+            // A known key that is blocked or expired is a key that may not receive it; an unknown one (InvalidKey) or the master key is no key.
+            _cache.TryGetKey(keyId, out var key, out _);
+
+            if (key is null or InvalidAccessKey || key.IsMaster)
+                return new(HostConfigurationAnswerStatus.Unauthorized, null, keyRequired);
+
+            if (!key.IsValid(KeyPermissions.CanSendLogs, out var message))
+                return new(HostConfigurationAnswerStatus.Forbidden, null, $"The key may not receive the log configuration: {message}");
+
+            if (!_store.IsOn)
+                return new(HostConfigurationAnswerStatus.NotFound, null, HostComposition.StoreOff.Reason);
+
+            var composition = Get(key.ProductId, platform, variant);
+
+            switch (composition.Outcome)
+            {
+                case HostCompositionOutcome.Composed:
+                    // knownSources (#2102) only for an agent that parses it; the delivery records the version of that body.
+                    var knownSources = HostConfiguration.TakesKnownSources(platform, agentVersion);
+
+                    _deliveries[(key.Id, platform, variant)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform,
+                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from, variant);
+                    return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null, knownSources);
+
+                case HostCompositionOutcome.Refused:
+                    return new(HostConfigurationAnswerStatus.Unavailable, null, composition.Reason);
+
+                default:
+                    return new(HostConfigurationAnswerStatus.NotFound, null, composition.Reason);
+            }
+        }
+
+        /// <summary>
+        /// What a key an agent holds for another product is (#2118 part 6a): its product and whether it has canSendLogs.
+        /// Records nothing (no delivery, no last use): the agent checks its keys at start and every hour. A key that is
+        /// not one, unknown, the master key or of a product that is gone is Unauthorized; a blocked or expired one is
+        /// Forbidden with why, and names no product.
+        /// </summary>
+        public ProductKeyCheck CheckKey(string keyHeader)
+        {
+            const string keyRequired = "A valid product access key is required in the 'Key' header.";
+
+            if (!Guid.TryParse(keyHeader, out var keyId))
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            _cache.TryGetKey(keyId, out var key, out _);
+
+            if (key is null or InvalidAccessKey || key.IsMaster)
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            if (!key.IsValidState(out var message))
+                return new(ProductKeyCheckStatus.Forbidden, null, false, message);
+
+            if (!_cache.TryGetRootProduct(key.ProductId, out var product, out _))
+                return new(ProductKeyCheckStatus.Unauthorized, null, false, keyRequired);
+
+            return new(ProductKeyCheckStatus.Ok, product.DisplayName, key.Permissions.HasFlag(KeyPermissions.CanSendLogs), null);
+        }
+
+        /// <summary>The product's configuration for each platform, the versions its keys fetched, and what its hosts report.</summary>
+        public HostLogStates GetStates(Guid productId)
+        {
+            var compositions = HostPlatforms.All.ToDictionary(p => p, p => Get(productId, p));
+            var deliveries = _deliveries.Values.Where(d => d.ProductId == productId).OrderBy(d => d.KeyId).ThenBy(d => d.Platform).ThenBy(d => d.Variant).ToList();
+
+            var hosts = new List<HostReportedState>();
+            var product = _cache.GetProduct(productId);
+
+            if (product is not null)
+            {
+                // A component id names the same source on every platform (it is made from the source's id).
+                var components = compositions.Values.SelectMany(c => c.Sources).Where(s => s.ComponentId is not null)
+                    .GroupBy(s => s.ComponentId).ToDictionary(g => g.Key, g => g.First().SourceId);
+                var sensors = product.GetAllSensors().ToList();
+
+                foreach (var report in sensors.Where(s => IsReport(s.Path, ReportConfiguration)))
+                {
+                    var host = HostOf(report.Path, ReportConfiguration);
+                    var value = report.LastValue;
+                    var text = (value as StringValue)?.Value ?? value?.ShortInfo ?? string.Empty;
+                    var (version, applied, problem) = ParseReport(text);
+                    var prefix = string.IsNullOrEmpty(host) ? ReportSources : $"{host}/{ReportSources}";
+
+                    var sources = sensors
+                        .Where(s => s.Path.StartsWith(prefix, StringComparison.Ordinal) && s.Path.Length > prefix.Length && !s.Path[prefix.Length..].Contains('/'))
+                        .Select(s =>
+                        {
+                            var component = s.Path[prefix.Length..];
+                            return new HostReportedSource(component, components.GetValueOrDefault(component), (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
+                                s.LastValue?.LastUpdateTime ?? DateTime.MinValue);
+                        })
+                        .OrderBy(s => s.ComponentId, StringComparer.Ordinal)
+                        .ToList();
+
+                    hosts.Add(new HostReportedState(host, version, applied, problem, text, value?.Status ?? SensorStatus.Ok, value?.LastUpdateTime ?? DateTime.MinValue, sources,
+                        PlatformOf(version, compositions, deliveries), HostLocalConfig.Parse(value?.Comment), HostNameOf(report.Parent)));
+                }
+            }
+
+            return new HostLogStates(productId, compositions, deliveries, [.. hosts.OrderBy(h => h.Host, StringComparer.Ordinal)]);
+        }
+
+        /// <summary>
+        /// The hosts that ship the product's logs in plain words (#2118 part 6d), one row per host by name: those of
+        /// <paramref name="states"/> (the product's own agents) and those whose agent belongs to another product and ships
+        /// this one too, which say so in their own product's tree only (<see cref="OtherProductsReport"/>). Of two agents
+        /// on one host the one that still reports is shown, then the one in the worse state. <paramref name="modules"/>:
+        /// the product's module table, for the folders a row may name.
+        /// </summary>
+        public IReadOnlyList<ProductLogHost> GetProductHosts(HostLogStates states, IReadOnlyList<LogModuleFolder> modules)
+        {
+            if (_cache.GetProduct(states.ProductId) is not { } product)
+                return [];
+
+            var now = _time.GetUtcNow().UtcDateTime;
+
+            ProductLogHost Row(string host, AgentLogReport report, IReadOnlyDictionary<HostPlatform, HostComposition> compositions, bool shared, DateTime at)
+            {
+                var platform = PlatformOf(report.Version, compositions, states.Deliveries);
+
+                return ProductLogHosts.Of(host, report, platform is { } known ? [compositions[known]] : [.. compositions.Values], platform, shared, modules, at, now);
+            }
+
+            var rows = states.Hosts.Select(h => Row(h.Name, h.Applied ? new(AgentLogReportKind.Applied, h.Version)
+                : string.IsNullOrEmpty(h.Problem) ? new(AgentLogReportKind.Unreadable)
+                : new(AgentLogReportKind.NotApplied, h.Version is { Length: 16 } ? h.Version : null, $"not fully applied: {h.Problem}"), states.Compositions, false, h.At)).ToList();
+
+            var others = _cache.GetProducts().Where(p => p.Id != product.Id).ToList();
+            var names = others.ConvertAll(p => p.DisplayName);
+            // Composed only when an agent somewhere ships another product.
+            var additional = new Lazy<Dictionary<HostPlatform, HostComposition>>(() =>
+                HostPlatforms.All.ToDictionary(p => p, p => Get(product.Id, p, HostConfigurationVariant.Additional)));
+
+            foreach (var folder in others.SelectMany(ReportFolders))
+            {
+                var sensors = folder.Sensors.Values;
+
+                if (sensors.FirstOrDefault(s => s.DisplayName == ReportOtherProducts)?.LastValue is not StringValue said)
+                    continue;
+
+                var report = OtherProductsReport.Find(said.Value, product.DisplayName, names,
+                    v => additional.Value.Values.Any(c => c.Configuration?.IsVersion(v) == true) || states.Deliveries.Any(d => d.Version == v),
+                    v => _deliveries.Values.Any(d => d.Version == v && d.ProductId != product.Id));
+
+                if (report is null)
+                    continue;
+
+                // Posted on a change and after the hourly key check; the agent's own configuration every minute.
+                var own = sensors.FirstOrDefault(s => $"{ReportFolder}/{s.DisplayName}" == ReportConfiguration)?.LastValue?.LastUpdateTime ?? DateTime.MinValue;
+
+                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime));
+            }
+
+            return [.. rows.GroupBy(r => r.Host ?? Guid.NewGuid().ToString(), StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderBy(r => r.Silent).ThenBy(r => r.State).First())
+                .OrderBy(r => r.Host is null).ThenBy(r => r.Host, StringComparer.OrdinalIgnoreCase)];
+        }
+
+        // The agents' report folders of a product. Walks the folders only: a product may have a hundred thousand sensors.
+        private static IEnumerable<ProductModel> ReportFolders(ProductModel node)
+        {
+            foreach (var (_, child) in node.SubProducts)
+                if (child.DisplayName == ReportFolder)
+                    yield return child;
+                else
+                    foreach (var found in ReportFolders(child))
+                        yield return found;
+        }
+
+        // The name of the host of an agent's report folder: the computer name of its path "<computer>/<module>". For
+        // "<module>" alone (a Linux agent by default; a module's name is the agent's, not the host's) what the agent says in
+        // that same folder, which is untrusted text: only a host name is taken. Null: not known.
+        private static string HostNameOf(ProductModel folder)
+        {
+            var path = folder.Parent.Path;
+
+            if (path.IndexOf('/') is var slash and > 0)
+                return path[..slash];
+
+            var said = (folder.Sensors.Values.FirstOrDefault(s => s.DisplayName == ReportHost)?.LastValue as StringValue)?.Value;
+
+            return ProductLogsValidator.IsHostName(said) ? said : null;
+        }
+
+        // The platform whose configuration has the version a host reports: the one composed now, else the last one delivered
+        // with it (a host that has not applied the newest one yet).
+        private static HostPlatform? PlatformOf(string version, IReadOnlyDictionary<HostPlatform, HostComposition> compositions,
+            IReadOnlyList<HostConfigurationDelivery> deliveries)
+        {
+            if (string.IsNullOrEmpty(version))
+                return null;
+
+            foreach (var (platform, composition) in compositions)
+                if (composition.Configuration?.IsVersion(version) == true)
+                    return platform;
+
+            return deliveries.Where(d => d.Version == version).OrderByDescending(d => d.At).Select(d => (HostPlatform?)d.Platform).FirstOrDefault();
+        }
+
+
+        /// <summary>"&lt;version&gt; applied" or "&lt;version&gt; not fully applied: &lt;problem&gt;", as the Linux agent posts it.</summary>
+        public static (string Version, bool Applied, string Problem) ParseReport(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return (null, false, null);
+
+            var space = text.IndexOf(' ');
+            var version = space < 0 ? text : text[..space];
+            var rest = space < 0 ? string.Empty : text[(space + 1)..];
+
+            if (rest == "applied")
+                return (version, true, null);
+
+            const string notApplied = "not fully applied: ";
+
+            return (version, false, rest.StartsWith(notApplied, StringComparison.Ordinal) ? rest[notApplied.Length..] : rest);
+        }
+
+
+        private HostComposition Compose(Guid productId, HostPlatform platform, HostConfigurationVariant variant)
+        {
+            if (!_store.IsOn)
+                return HostComposition.StoreOff;
+
+            var input = _logs.GetHostInput(productId);
+
+            if (input.Outcome == ProductLogsOutcome.Ok && input.Value is not null && variant == HostConfigurationVariant.Additional &&
+                OlderProductWithTheTag(productId) is { } tag)
+                return HostComposition.Refuse($"An older product on this server has the same tag {tag} (the first 8 hex digits of the product id), " +
+                                              "which names everything of an additional product's configuration: two products' configurations would share " +
+                                              "names on a host, so this product's configuration is not served as an additional one.");
+
+            return input.Outcome switch
+            {
+                ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The product's logs are not in use: it has no product type, log name or source of its own."),
+                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets, _versionKey, platform, HostNaming.For(variant, productId)),
+                ProductLogsOutcome.NotFound => HostComposition.Nothing("The product is unknown."),
+                _ => HostComposition.Refuse(input.Message),
+            };
+        }
+
+        // The product's tag when an older product has it (HostNaming.IsTakenByAnOlderProduct), null otherwise.
+        private string OlderProductWithTheTag(Guid productId)
+        {
+            var product = _cache.GetProduct(productId);
+
+            return product is not null && HostNaming.IsTakenByAnOlderProduct(productId, product.CreationDate, _cache.GetProducts().Select(p => (p.Id, p.CreationDate)))
+                ? HostNaming.TagOf(productId)
+                : null;
+        }
+
+        private static bool IsReport(string path, string suffix) =>
+            path == suffix || path.EndsWith("/" + suffix, StringComparison.Ordinal);
+
+        private static string HostOf(string path, string suffix) =>
+            path == suffix ? string.Empty : path[..^(suffix.Length + 1)];
+
+        private void InvalidateAll()
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+                _compositions.Clear();
+            }
+        }
+
+        private void Invalidate(Guid productId)
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+
+                foreach (var slot in Slot.AllOf(productId))
+                    _compositions.TryRemove(slot, out _);
+            }
+        }
+
+        // A product added or deleted may take or free a tag (OlderProductWithTheTag): every additional answer is composed again.
+        private void InvalidateAdditional()
+        {
+            lock (_invalidation)
+            {
+                _generation++;
+
+                foreach (var slot in _compositions.Keys.Where(s => s.Variant == HostConfigurationVariant.Additional))
+                    _compositions.TryRemove(slot, out _);
+            }
+        }
+
+        private void ProductChanged(ProductModel product, ActionType action)
+        {
+            Invalidate(product.Id);
+
+            if (action is ActionType.Add or ActionType.Delete)
+                InvalidateAdditional();
+
+            if (action == ActionType.Delete)
+            {
+                foreach (var slot in Slot.AllOf(product.Id))
+                {
+                    _composing.TryRemove(slot, out _);
+                    _refusals.TryRemove(slot, out _);
+                }
+
+                foreach (var delivery in _deliveries.Values.Where(d => d.ProductId == product.Id))
+                    _deliveries.TryRemove((delivery.KeyId, delivery.Platform, delivery.Variant), out _);
+            }
+        }
+
+        // A deleted key's last fetches are not kept.
+        private void AccessKeyChanged(AccessKeyModel key, ActionType action)
+        {
+            if (action == ActionType.Delete)
+                foreach (var platform in HostPlatforms.All)
+                    foreach (var variant in HostConfigurationVariants.All)
+                        _deliveries.TryRemove((key.Id, platform, variant), out _);
+        }
+
+
+        // One composition of the cache: a product's configuration for a platform, as its own agents or another product's
+        // agents (#2118 part 6b) take it.
+        private readonly record struct Slot(Guid Product, HostPlatform Platform, HostConfigurationVariant Variant)
+        {
+            public static IEnumerable<Slot> AllOf(Guid product) =>
+                HostPlatforms.All.SelectMany(p => HostConfigurationVariants.All.Select(v => new Slot(product, p, v)));
+
+            public string Describe() => Variant == HostConfigurationVariant.Own
+                ? $"{Platform.Name()} host configuration"
+                : $"{Platform.Name()} host configuration as an additional product";
+        }
+    }
+}

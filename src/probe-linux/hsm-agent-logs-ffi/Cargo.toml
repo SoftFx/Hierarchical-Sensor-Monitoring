@@ -1,0 +1,24 @@
+[package]
+name = "hsm-agent-logs-ffi"
+description = "Product logs on Windows (#2040, part W2): the C ABI the HSM agent (hsm-agent.exe) links to run the shared product logs crate (include/hsm_agent_logs.h)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+# The agent links the static library; the tests build the crate as usual.
+crate-type = ["staticlib"]
+
+# The layer is Windows only; elsewhere the crate is empty and only its header is checked.
+[target.'cfg(windows)'.dependencies]
+hsm-linux-probe-logs = { workspace = true, features = ["helper"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[build-dependencies]
+# Finds the C++ compiler (MSVC included) for the header's layout check.
+cc = "1"

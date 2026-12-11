@@ -101,6 +101,87 @@ unsafe extern "C" fn log_trampoline(
     }));
 }
 
+type DirectiveHandler = Box<dyn Fn(&str, &str) + Send + Sync + 'static>;
+
+struct DirectiveState {
+    handler: DirectiveHandler,
+}
+
+/// The C ABI's directive callback. Nothing may unwind out of it.
+unsafe extern "C" fn directive_trampoline(
+    verb: *const c_char,
+    payload: *const c_char,
+    user_data: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() || verb.is_null() {
+            return;
+        }
+        // SAFETY: user_data is the `&DirectiveState` we registered, alive until after destroy.
+        let state = &*(user_data as *const DirectiveState);
+        // SAFETY: the collector passes NUL-terminated strings valid for the call.
+        let verb = CStr::from_ptr(verb).to_string_lossy();
+        let payload = if payload.is_null() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            CStr::from_ptr(payload).to_string_lossy()
+        };
+        (state.handler)(&verb, &payload);
+    }));
+}
+
+/// The answer of [`Collector::server_get`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAnswer {
+    /// The HTTP status.
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+struct GetCall<'a> {
+    should_cancel: &'a (dyn Fn() -> bool + Sync),
+    answer: Option<ServerAnswer>,
+}
+
+unsafe extern "C" fn get_response_trampoline(
+    status: i32,
+    body: *const c_char,
+    body_length: usize,
+    user_data: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return;
+        }
+        // SAFETY: user_data is the `GetCall` of the server_get frame that is waiting for this
+        // call on the same thread.
+        let call = &mut *(user_data as *mut GetCall<'_>);
+        let body = if body.is_null() || body_length == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: the collector passes `body_length` readable bytes, valid for the call.
+            std::slice::from_raw_parts(body as *const u8, body_length).to_vec()
+        };
+        call.answer = Some(ServerAnswer {
+            status: u16::try_from(status).unwrap_or(0),
+            body,
+        });
+    }));
+}
+
+unsafe extern "C" fn get_cancel_trampoline(user_data: *mut c_void) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return true;
+        }
+        // SAFETY: as in get_response_trampoline; only read here.
+        let call = &*(user_data as *const GetCall<'_>);
+        (call.should_cancel)()
+    }))
+    // A panicking check ends the transfer.
+    .unwrap_or(true)
+}
+
 /// A native HSM collector instance.
 ///
 /// Owns the underlying `hsm_collector_t` and disposes it on drop. Lifecycle and registration calls
@@ -119,6 +200,9 @@ pub struct Collector {
     /// holds the address of each state, so the elements must never be relocated by a `Vec` regrow.
     #[allow(clippy::vec_box)]
     loggers: Mutex<Vec<Box<LoggerState>>>,
+    /// The directive receivers, kept for the same reason and in the same way as `loggers`.
+    #[allow(clippy::vec_box)]
+    directive_handlers: Mutex<Vec<Box<DirectiveState>>>,
 }
 
 // SAFETY: every method takes `&self` and either (a) calls an entry point hsm_collector.h documents
@@ -185,6 +269,7 @@ impl Collector {
             handle,
             lifecycle: Mutex::new(()),
             loggers: Mutex::new(Vec::new()),
+            directive_handlers: Mutex::new(Vec::new()),
         })
     }
 
@@ -349,8 +434,8 @@ impl Collector {
 
     /// The value payloads the in-memory sender recorded (tests only: with no transport installed
     /// nothing leaves the process, and the collector keeps what it would have sent).
-    #[cfg(test)]
-    pub(crate) fn sent_payloads(&self) -> Vec<String> {
+    #[doc(hidden)]
+    pub fn sent_payloads(&self) -> Vec<String> {
         let _guard = self.lock();
         // SAFETY: valid handle; every returned pointer is collector-owned text copied out under
         // the lock.
@@ -608,6 +693,84 @@ impl Collector {
     pub fn status(&self) -> CollectorStatus {
         // SAFETY: hsm_collector.h documents status as safe from any thread and any state.
         CollectorStatus::from_raw(unsafe { sys::hsm_collector_status(self.handle) })
+    }
+
+    /// Add a header to every request this collector makes to the server (`X-Agent-Version` makes
+    /// the server send directives). Must be called before [`Collector::start`].
+    pub fn set_extra_request_header(&self, name: &str, value: &str) -> Result<()> {
+        let name = cstring("header name", name)?;
+        let value = cstring("header value", value)?;
+        let _guard = self.lock();
+        // SAFETY: valid handle; the collector copies both strings.
+        self.check("set extra request header", unsafe {
+            sys::hsm_collector_set_extra_request_header(self.handle, name.as_ptr(), value.as_ptr())
+        })
+    }
+
+    /// Install the receiver of the server's directives (`verb`, `payload`): called on the
+    /// collector's send or session thread, so it must return at once. A panicking receiver is
+    /// contained. Must be called before [`Collector::start`].
+    pub fn set_directive_handler<F>(&self, handler: F) -> Result<()>
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        let state = Box::new(DirectiveState {
+            handler: Box::new(handler),
+        });
+        let user_data = (&*state as *const DirectiveState) as *mut c_void;
+        // Kept until Drop: the collector may call it until it is destroyed.
+        self.directive_handlers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(state);
+        let _guard = self.lock();
+        // SAFETY: `user_data` points at a box this collector owns until Drop.
+        self.check("set directive handler", unsafe {
+            sys::hsm_collector_set_server_directive_handler(
+                self.handle,
+                Some(directive_trampoline),
+                user_data,
+            )
+        })
+    }
+
+    /// One GET of `path` (`/api/...`, with its query) on this collector's server, with the same
+    /// address, TLS settings, request timeout, access key and headers as its data path (#2040).
+    /// Blocks the calling thread for up to the request timeout, so never call it from a collector
+    /// callback; `should_cancel` is polled about once a second and ends the transfer when it
+    /// answers true. Any HTTP status is an answer; a body over `max_body_bytes` is an error
+    /// ([`Error::code`] `HSM_RESULT_LIMIT_EXCEEDED`), and so is a failed transfer.
+    pub fn server_get(
+        &self,
+        path: &str,
+        max_body_bytes: usize,
+        should_cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ServerAnswer> {
+        let path = cstring("path", path)?;
+        let mut call = GetCall {
+            should_cancel,
+            answer: None,
+        };
+        // SAFETY: valid handle; `call` outlives the call, and the ABI calls both callbacks only
+        // on this thread, before it returns.
+        let code = unsafe {
+            sys::hsm_collector_server_get(
+                self.handle,
+                path.as_ptr(),
+                max_body_bytes,
+                Some(get_response_trampoline),
+                Some(get_cancel_trampoline),
+                (&mut call as *mut GetCall<'_>) as *mut c_void,
+            )
+        };
+        self.check("server get", code)?;
+        call.answer.ok_or_else(|| {
+            Error::from_code(
+                "server get",
+                sys::HSM_RESULT_INTERNAL_ERROR,
+                "no answer was handed over".into(),
+            )
+        })
     }
 
     /// Whether the sender reports the server reachable. Callable in any lifecycle state.

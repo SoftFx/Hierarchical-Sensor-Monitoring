@@ -615,6 +615,94 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
         }
 
         [Fact]
+        public void ListRecords_RecordOfTheRemovedRulesPreview_IsListedAndReadAsStored()
+        {
+            // The product-logs rules preview (#2043, step 8.5) left the server (#2034), and the
+            // records it journaled did not: the same row as it wrote lists and opens as before.
+            var typeId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(typeId, InitiatorInfo.AsUser("preview-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = "product type tts",
+                PropertyName = "Rules preview",
+                OldValue = "",
+                NewValue = "50 line(s) from the store",
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = typeId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal("Rules preview", record.Property);
+            Assert.Equal("50 line(s) from the store", record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
+        [Fact]
+        public void ListRecords_RecordOfTheRemovedSavedQueries_IsListedAndReadAsStored()
+        {
+            // So did the saved queries of a product type (#2043): a save journaled them under this property.
+            const string saved = """[{"Id":"query-1","Name":"Errors","Description":null,"Language":"logsql","Query":"level:error"}]""";
+            var typeId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(typeId, InitiatorInfo.AsUser("queries-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = "product type tts",
+                PropertyName = "Saved queries",
+                OldValue = "[]",
+                NewValue = saved,
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = typeId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal("Saved queries", record.Property);
+            Assert.Equal("[]", record.OldValue);
+            Assert.Equal(saved, record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
+        [Theory]
+        [InlineData("Log deletion", "gateway", "class short tenant 0:0: task 5, 42 line(s) counted at the preview; filter {product in (\"gateway\")} AND _time:[2026-12-01T00:00:00Z,2026-12-02T00:00:00Z)")]
+        [InlineData("Log deletion stopped", "product logs", "class short tenant 0:0: task 5; filter {product in (\"gateway\")}")]
+        [InlineData("Log-based sensors", "product type gateway", "[{\"Id\":\"sensor-1\",\"Name\":\"Errors\",\"Filter\":\"level:error\",\"Stat\":0,\"Group\":0,\"PeriodMinutes\":5,\"WindowMinutes\":5}]")]
+        public void ListRecords_RecordOfARemovedLogFeature_IsListedAndReadAsStored(string property, string path, string value)
+        {
+            // And the deletion of stored lines by filter (#2043, one record per task it started or stopped), and the
+            // log-based sensors of a product type (#2041, one record per save).
+            var entityId = Guid.NewGuid();
+
+            _journalService.AddRecord(new JournalRecordModel(entityId, InitiatorInfo.AsUser("deletion-admin"))
+            {
+                Enviroment = "Product logs",
+                Kind = JournalKinds.ProductLogs,
+                Path = path,
+                PropertyName = property,
+                OldValue = "",
+                NewValue = value,
+            });
+
+            var listed = _journal.ListRecords(TokenUser,
+                new JournalFilter { Kind = JournalKinds.ProductLogs, EntityId = entityId, FromUtc = DateTime.UtcNow.AddMinutes(-5) }).Value;
+
+            var record = Assert.Single(listed);
+
+            Assert.Equal(property, record.Property);
+            Assert.Equal(value, record.NewValue);
+            Assert.False(record.Rollbackable);
+            Assert.Equal(record.Id, _journal.GetRecord(record.Id, TokenUser).Value.Record.Id);
+        }
+
+        [Fact]
         public async Task Rollback_ByRecord_NonAdminTokenOwner_IsForbidden()
         {
             // #1588 breaking change: Manager tokens can no longer roll back —

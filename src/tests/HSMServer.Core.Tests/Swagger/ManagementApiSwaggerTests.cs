@@ -416,6 +416,43 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(TelegramBotApiController), nameof(TelegramBotApiController.GetTelegramBot))] = [401, 403, 500],
             [(typeof(TelegramBotApiController), nameof(TelegramBotApiController.UpdateTelegramBot))] = [400, 401, 403, 409, 422, 500],
 
+            // Product logs (#2037): administrators only on every action, so every action answers
+            // the gate's 403. A write can also be a conflict with the state, or a database
+            // write that did not land, or a write to a stored row that cannot be read (409); a
+            // body the rules refuse is the field-keyed 422. The host rules and a product type
+            // are refused (503) while a row they come from cannot be read.
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogs))] = [401, 403, 404, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogType))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.AddLogName))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RemoveLogName))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogSources))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogHostRules))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogHosts))] = [401, 403, 404, 500, 503],
+            // The module-folder path (#2118).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogModules))] = [401, 403, 404, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogModules))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RemoveReportedProductLogModule))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeModules))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogNames))] = [400, 401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.ReleaseOrphanedLogNames))] = [401, 403, 404, 409, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetStoreLogNames))] = [401, 403, 500],
+            // The store as the server is set up for it (#2043).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogStore))] = [401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogHosts))] = [400, 401, 403, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogMaskingRules))] = [401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogMaskingRules))] = [400, 401, 403, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductTypes))] = [401, 403, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetLogProductType))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.CreateLogProductType))] = [400, 401, 403, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.UpdateLogProductType))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.DeleteLogProductType))] = [401, 403, 404, 409, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeSources))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetLogProductTypeRules))] = [400, 401, 403, 404, 409, 422, 500],
+            // The sensors from logs (#2041).
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogSensors))] = [401, 403, 404, 500, 503],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetFolderLogTenant))] = [401, 403, 404, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetFolderLogTenant))] = [400, 401, 403, 404, 409, 422, 500],
+
             // The folder read surface (the folderId source for template
             // writes): the templates read pattern — no caller-wide gate, the
             // list answers an empty page for an unsighted owner (no 403 path

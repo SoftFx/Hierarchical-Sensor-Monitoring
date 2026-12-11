@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace HSMServer.Core.ProductLogs.Host
+{
+    /// <summary>The state of a row of a product's module table (#2118), worst first.</summary>
+    public enum ModuleLogState : byte
+    {
+        // The product's type names no kind of the module: nothing of it is read.
+        NoKinds = 0,
+
+        // A host refuses its folder: the folder is not under the host's readRoots (allowed on the host by hand).
+        NotAllowed = 1,
+
+        // A host refuses a kind of it for another reason (a mask, a denied VRL function, an older agent), or reports that
+        // Vector does not read it.
+        Problem = 2,
+
+        // The server sends it to no host: the store is off, the configuration is refused, or the kind was left out.
+        NotSent = 3,
+
+        // Sent, and no host reports it yet.
+        Waiting = 4,
+
+        // Every host that reports it reads it.
+        Read = 5,
+    }
+
+
+    public sealed record ModuleKindHostState(string Host, string State, string Detail);
+
+
+    /// <summary>
+    /// A kind a row is read through, with its own state and detail (the worst of what the server and its hosts say of its
+    /// source). <see cref="Declared"/>: the module declared it through its collector (#2118 part 5c); otherwise it is a kind
+    /// of the type's tree.
+    /// </summary>
+    public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts,
+        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null);
+
+
+    public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds);
+
+
+    /// <summary>
+    /// What the product's logs page shows per module (#2118), from what exists already: the kinds a row is read through (the
+    /// type's kinds of the module and, on a reported row, the kinds its module declared that the type does not override or
+    /// switch off, <see cref="ProductLogsService.KindsOfRow"/>), the sources the server composed for the platform of the module's folder (a drive-letter or <c>\\</c> folder is read by
+    /// Windows agents, any other by Linux agents) and the state each host reports per source (<c>Product logs/Sources/&lt;id&gt;</c>).
+    /// A pure function.
+    /// </summary>
+    public static class ModuleLogStates
+    {
+        // The text the agents' refusal of a folder outside the host's list holds (policy.rs: "'<folder>' is not under readRoots of <file>").
+        private const string ReadRootsRefusal = "readRoots";
+
+        // The state a host reports for a source it reads.
+        private const string HostOk = "ok";
+
+
+        /// <summary>
+        /// The command the host's administrator runs on the host to allow <paramref name="folder"/> (#2118 part 7): it adds the
+        /// folder to the host's readRoots and gives Vector's account read of it. Text only: the server never runs it and cannot.
+        /// The command alone, so it can be copied as it is; <see cref="AllowFolderWhere"/> says where it runs.
+        /// On Windows it is PowerShell: in a single-quoted string nothing is expanded (CMD would expand %NAME% even in quotes).
+        /// </summary>
+        public static string AllowFolderCommand(HostPlatform platform, string folder) => platform == HostPlatform.Windows
+            // No trailing '\': PowerShell quotes an argument with a space, and a '\' before that quote would escape it.
+            ? $"& \"$env:ProgramFiles\\HSM Agent\\hsm-agent.exe\" --allow-logs-folder {PowerShellWord(folder.Length > 3 ? folder.TrimEnd('\\', '/') : folder)}"
+            : $"sudo hsm-linux-probe-logs --allow-folder {ShellWord(folder)}";
+
+        /// <summary>Where <see cref="AllowFolderCommand"/> runs on a host of <paramref name="platform"/>.</summary>
+        public static string AllowFolderWhere(HostPlatform platform) =>
+            platform == HostPlatform.Windows ? "in PowerShell run as administrator" : "in a shell";
+
+        // A folder as one word of a POSIX shell: as it is when it holds nothing the shell reads, else in single quotes.
+        private static string ShellWord(string text) =>
+            text.Length > 0 && text.All(c => char.IsAsciiLetterOrDigit(c) || "/._-+@".Contains(c))
+                ? text
+                : $"'{text.Replace("'", "'\\''")}'";
+
+        // A folder as a PowerShell single-quoted string: literal, a quote doubled. PowerShell also reads the curly
+        // single quotes as quotes, so they are doubled too.
+        private static string PowerShellWord(string text)
+        {
+            var quoted = new System.Text.StringBuilder("'");
+
+            foreach (var c in text)
+            {
+                if (c is '\'' or '‘' or '’' or '‚' or '‛')
+                    quoted.Append(c);
+                quoted.Append(c);
+            }
+
+            return quoted.Append('\'').ToString();
+        }
+
+
+        /// <param name="productHosts">The hosts that ship the product (#2118 part 6d). An agent of another product
+        /// (<see cref="ProductLogHost.Shared"/>) reports no state per source, so its whole configuration speaks for each kind:
+        /// applied means every file of the product is in effect and Vector runs with it, as an own source's "ok" does; not
+        /// that the folder exists or that a line was read.</param>
+        public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
+        {
+            var result = new List<ModuleFolderState>();
+            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
+
+            foreach (var row in model?.ModuleFolders ?? [])
+            {
+                var kinds = ProductLogsService.KindsOfRow(model, type, row);
+
+                // Whether a collector's row is read at all comes first: an overridden or set-aside row is not read, whatever its kinds.
+                // A collector's row set aside by an administrator's row of its module (part 4): that row's folder is read,
+                // through the type's kinds only (the kinds this row declared are not read either, part 5c).
+                if (ProductLogsService.IsOverridden(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "An administrator set this module's folder: that folder is read on every host, through the type's kinds, instead of the one reported.", []));
+                    continue;
+                }
+
+                // A collector's row for every host of a module that also reports per host (part 4): those rows are read.
+                if (ProductLogsService.IsSetAsideForHosts(model, row))
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
+                        "Set aside: this module reports per host, so each host reads the folder it reported.", []));
+                    continue;
+                }
+
+                if (kinds.Count == 0)
+                {
+                    result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds, !row.IsReported
+                        ? "The product type names no kind of this module: it is not read."
+                        : (row.DeclaredKinds ?? []).Count > 0
+                            ? "The product type names no kind of this module and switched off the kinds the module declared: it is not read."
+                            : "The product type names no kind of this module and the module declared none: it is not read.", []));
+                    continue;
+                }
+
+                var platform = WindowsPaths.LooksLikeWindows(row.Folder) ? HostPlatform.Windows : HostPlatform.Linux;
+                var composition = hosts?.Compositions.GetValueOrDefault(platform);
+                var states = new List<ModuleKindState>();
+                var worst = ModuleLogState.Read;
+                string detail = null;
+
+                foreach (var kind in kinds)
+                {
+                    var kindWorst = ModuleLogState.Read;
+                    string kindDetail = null;
+
+                    // The kind's own state, and the row's: the worst of its kinds.
+                    void Note(ModuleLogState state, string text)
+                    {
+                        if (state < kindWorst)
+                        {
+                            kindWorst = state;
+                            kindDetail = text;
+                        }
+
+                        if (state < worst)
+                        {
+                            worst = state;
+                            detail = text;
+                        }
+                    }
+
+                    // A folder reported from one host is read by that host alone (part 4): only it reports the source.
+                    var sourceId = LogSource.ModuleSourceId(row.Module, kind.Name, row.Host);
+                    var entry = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == sourceId);
+                    var reports = new List<ModuleKindHostState>();
+
+                    // Stored rows past the product's cap of module sources are not generated (part 4).
+                    if (overCap?.Contains(sourceId) == true)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: not sent, the product has more than {ProductLogsValidator.MaxKinds} module sources (one per module folder and kind).");
+                    else if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
+                        Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
+                    else if (entry is null)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");
+                    else if (entry.Skipped is not null)
+                        Note(ModuleLogState.NotSent, $"{kind.Name}: {entry.Skipped}");
+
+                    void NoteRefusal(string host, string text, bool notAllowed)
+                    {
+                        text = $"{(string.IsNullOrEmpty(host) ? "" : $"{host}: ")}{kind.Name}: {text}";
+
+                        if (notAllowed)
+                            Note(ModuleLogState.NotAllowed,
+                                $"{text.TrimEnd('.')}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host) ? "the host" : host)}: {AllowFolderCommand(platform, row.Folder)}");
+                        else
+                            Note(ModuleLogState.Problem, text);
+                    }
+
+                    if (entry?.ComponentId is { } component)
+                        foreach (var host in hosts.Hosts)
+                            foreach (var source in host.Sources.Where(s => s.ComponentId == component))
+                            {
+                                reports.Add(new ModuleKindHostState(host.Host, source.State, source.Detail));
+
+                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
+                                    NoteRefusal(host.Host, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
+                                        source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
+                            }
+
+                    // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
+                    if (entry is { Included: true })
+                        foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
+                                     (row.Host is null ? h.Platform == platform : IsHost(row.Host, h.Host, platform) && (h.Platform ?? platform) == platform)))
+                        {
+                            var applied = host.State == ProductLogHostState.Applied;
+
+                            // The refusal is of another row's folder: each file is refused alone, so it says nothing of this one.
+                            if (!applied && host.RefusedFolders.Count > 0 && !host.RefusedFolders.Contains(row.Folder))
+                            {
+                                Note(ModuleLogState.Waiting, $"{(host.Host is null ? "" : $"{host.Host}: ")}{kind.Name}: another folder of this product is not allowed there; this one is not confirmed yet.");
+                                continue;
+                            }
+
+                            reports.Add(new ModuleKindHostState(host.Host, applied ? HostOk : "not applied", applied ? null : host.Text));
+
+                            if (!applied)
+                                NoteRefusal(host.Host, host.Text, host.RefusedFolders.Contains(row.Folder));
+                        }
+
+                    if (entry is { Included: true } && reports.Count == 0)
+                        Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
+
+                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, kind.Declared, kindWorst, kindDetail));
+                }
+
+                result.Add(new ModuleFolderState(row, worst, detail, states));
+            }
+
+            return result;
+        }
+
+        // The agents' own comparison (host_config.rs): a Linux host is also its name's first label, which is what a .NET
+        // collector there reports as its computer name.
+        private static bool IsHost(string reported, string host, HostPlatform platform) =>
+            string.Equals(reported, host, StringComparison.OrdinalIgnoreCase) ||
+            platform == HostPlatform.Linux && string.Equals(reported, host?.Split('.')[0], StringComparison.OrdinalIgnoreCase);
+    }
+}

@@ -1,0 +1,228 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
+using HSMDatabase.LevelDB.DatabaseImplementations;
+using Xunit;
+
+namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
+{
+    // #2037: the log model's rows of the configuration database. Each row reads back as written, a row that cannot be
+    // read is reported by its key and never taken for an absent one, and none of them is taken for a sensor.
+    public sealed class ProductLogsRowsTests : IDisposable
+    {
+        private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"hsm-product-logs-rows-{Guid.NewGuid():N}");
+        private readonly LevelDBDatabaseAdapter _adapter;
+        private readonly EnvironmentDatabaseWorker _worker;
+
+
+        public ProductLogsRowsTests()
+        {
+            Directory.CreateDirectory(_dbPath);
+
+            _adapter = new LevelDBDatabaseAdapter(_dbPath);
+            _worker = new EnvironmentDatabaseWorker(_adapter);
+        }
+
+        public void Dispose()
+        {
+            _worker.Dispose();
+
+            try
+            {
+                Directory.Delete(_dbPath, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+
+        [Fact]
+        public void EveryKindOfRow_ReadsBackAsWritten_AndIsRemoved()
+        {
+            var productId = Guid.NewGuid();
+            var folderId = Guid.NewGuid();
+
+            _worker.PutProductLogs(new ProductLogsEntity
+            {
+                ProductId = productId,
+                ProductType = "gateway",
+                LastSeenOwnName = "Alpha",
+                Names = [new LogNameEntity { Name = "alpha-old", Tenant = "0:1", Origin = 1, AddedTicks = 5, AddedBy = "admin" }],
+                Sources = [new LogSourceEntity { Id = "src-1", Kind = 0, Path = @"C:\logs", Module = "web", LogKind = "main", Enabled = true }],
+                Revision = 3,
+            });
+            _worker.PutLogProductType(new LogProductTypeEntity
+            {
+                Name = "gateway",
+                ParsingRules = [new LogParsingRuleEntity { Id = "rule-1", Module = "*", Kind = "*", Steps = [new LogRuleStepEntity { Kind = 1, Field = "module", Value = "api" }] }],
+                MaskingRules = [new LogMaskingRuleEntity { Id = "mask-1", Kind = 0, Tags = [554] }],
+                DefaultClass = "long",
+                Revision = 2,
+            });
+            _worker.PutLogSettings(new LogSettingsEntity { MaskingRules = [new LogMaskingRuleEntity { Id = "mask-1", Kind = 1, Keys = ["apiKey"] }], Revision = 7 });
+            _worker.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = folderId, Tenant = "1:0" });
+
+            var product = Assert.Single(_worker.ReadAllProductLogs().Rows);
+            Assert.Equal("gateway", product.ProductType);
+            Assert.Equal("alpha-old", Assert.Single(product.Names).Name);
+            Assert.Equal(@"C:\logs", Assert.Single(product.Sources).Path);
+            Assert.Equal(3, product.Revision);
+
+            var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Equal("module", Assert.Single(Assert.Single(type.ParsingRules).Steps).Field);
+            Assert.Equal([554], Assert.Single(type.MaskingRules).Tags);
+
+            Assert.Equal(7, _worker.ReadLogSettings().Revision);
+            Assert.Equal("1:0", Assert.Single(_worker.ReadAllFolderLogTenants().Rows).Tenant);
+
+            _worker.RemoveProductLogs(productId);
+            _worker.RemoveLogProductType("gateway");
+            _worker.RemoveFolderLogTenant(folderId);
+
+            Assert.Empty(_worker.ReadAllProductLogs().Rows);
+            Assert.Empty(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Empty(_worker.ReadAllFolderLogTenants().Rows);
+        }
+
+        [Fact]
+        public void TheModuleTableAndTheTypeTree_ReadBackAsWritten_AndARowWithoutThemReadsNull()
+        {
+            // #2118: fields added to the existing rows.
+            var productId = Guid.NewGuid();
+
+            _worker.PutProductLogs(new ProductLogsEntity
+            {
+                ProductId = productId,
+                ModuleFolders =
+                [
+                    new LogModuleFolderEntity { Module = "Api", Folder = @"D:\Logs\Billing\Api" },
+                    // A folder a collector reported from one host (#2118, part 4).
+                    new LogModuleFolderEntity { Module = "Api", Folder = "/var/log/api", Origin = 2, Host = "host-a" },
+                ],
+            });
+            _worker.PutLogProductType(new LogProductTypeEntity
+            {
+                Name = "billing",
+                Modules = [new LogTypeModuleEntity { Name = "Api", Kinds = [new LogTypeKindEntity { Name = "info", Mask = "* Info.log", Parsing = "p" }] }],
+                Parsings = [new LogParsingEntity { Name = "p", StartPattern = @"^\d", Vrl = ".a = 1" }],
+                // The declared kinds switched off on the type (#2118, part 5e).
+                SwitchedOffKinds = [new LogSwitchedOffKindEntity { Module = "Api", Kind = "counters" }],
+            });
+
+            var folders = Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders;
+            Assert.Equal([(@"D:\Logs\Billing\Api", (byte)0, null), ("/var/log/api", (byte)2, "host-a")], folders.Select(f => (f.Folder, f.Origin, f.Host)));
+
+            // A module row an older server wrote has no host.
+            var olderId = Guid.NewGuid();
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{olderId}"), Encoding.UTF8.GetBytes(
+                $$"""{"ProductId":"{{olderId}}","ModuleFolders":[{"Module":"Api","Folder":"/var/log/api","Origin":0}]}"""));
+            Assert.Contains(_worker.ReadAllProductLogs().Rows, r => r.ModuleFolders?.Count == 1 && r.ModuleFolders[0].Folder == "/var/log/api" && r.ModuleFolders[0].Host is null);
+
+            var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Equal(("info", "* Info.log", "p"), (type.Modules[0].Kinds[0].Name, type.Modules[0].Kinds[0].Mask, type.Modules[0].Kinds[0].Parsing));
+            Assert.Equal((@"^\d", ".a = 1"), (type.Parsings[0].StartPattern, type.Parsings[0].Vrl));
+            Assert.Equal(("Api", "counters"), (type.SwitchedOffKinds.Single().Module, type.SwitchedOffKinds.Single().Kind));
+
+            // A row an older server wrote has none.
+            _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_older"), Encoding.UTF8.GetBytes("""{"Name":"older"}"""));
+            var older = _worker.ReadAllLogProductTypes().Rows.Single(t => t.Name == "older");
+            Assert.Null(older.Modules);
+            Assert.Null(older.Parsings);
+            Assert.Null(older.SwitchedOffKinds);
+        }
+
+        [Fact]
+        public void ARowWrittenBeforeTheRename_ReadsItsApplicationAndLog_AsModuleAndKind()
+        {
+            // #2118 renamed the fields to module and kind; the rows keep the first names, so a row of an older server reads.
+            var productId = Guid.NewGuid();
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{productId}"), Encoding.UTF8.GetBytes(
+                $$"""{"ProductId":"{{productId}}","Sources":[{"Id":"src-1","Kind":0,"Application":"web","Log":"main"}]}"""));
+            _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_gateway"), Encoding.UTF8.GetBytes(
+                """{"Name":"gateway","ParsingRules":[{"Id":"r","Application":"api*","Log":"audit"}],"ClassRoutes":[{"Application":"a","Log":"b","Class":"long"}]}"""));
+
+            var source = Assert.Single(Assert.Single(_worker.ReadAllProductLogs().Rows).Sources);
+            Assert.Equal(("web", "main"), (source.Module, source.LogKind));
+
+            var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
+            Assert.Equal(("api*", "audit"), (type.ParsingRules[0].Module, type.ParsingRules[0].Kind));
+            Assert.Equal(("a", "b"), (type.ClassRoutes[0].Module, type.ClassRoutes[0].Kind));
+
+            var written = JsonSerializer.Serialize(new LogSourceEntity { Module = "web", LogKind = "main" });
+            Assert.Contains("\"Application\":\"web\"", written, StringComparison.Ordinal);
+            Assert.Contains("\"Log\":\"main\"", written, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void NoSettingsRow_ReadsAsNull() => Assert.Null(_worker.ReadLogSettings());
+
+        [Fact]
+        public void ARowThatCannotBeRead_OrIsNotTheRowOfItsKey_IsReportedByItsKey()
+        {
+            var readable = Guid.NewGuid();
+            var broken = Guid.NewGuid();
+            var foreign = Guid.NewGuid();
+
+            _worker.PutProductLogs(new ProductLogsEntity { ProductId = readable });
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{broken}"), [0x7B, 0x22, 0xFF, 0x00]);
+            _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{foreign}"), JsonSerializer.SerializeToUtf8Bytes(new ProductLogsEntity { ProductId = Guid.NewGuid() }));
+            _adapter.Put(Encoding.UTF8.GetBytes("LogProductType_gateway"), JsonSerializer.SerializeToUtf8Bytes(new LogProductTypeEntity { Name = "other" }));
+
+            var products = _worker.ReadAllProductLogs();
+
+            Assert.Equal([readable], products.Rows.Select(r => r.ProductId));
+            Assert.Equal(new[] { $"ProductLogs_{broken}", $"ProductLogs_{foreign}" }.Order(), products.UnreadableKeys.Order());
+            Assert.Equal(["LogProductType_gateway"], _worker.ReadAllLogProductTypes().UnreadableKeys);
+        }
+
+        [Fact]
+        public void TheRows_AreNotTakenForSensors()
+        {
+            var before = _worker.GetSensorTypes().Count;
+
+            _worker.PutProductLogs(new ProductLogsEntity { ProductId = Guid.NewGuid(), ProductType = "gateway" });
+            _worker.PutLogProductType(new LogProductTypeEntity { Name = "gateway" });
+            _worker.PutLogSettings(new LogSettingsEntity { Revision = 1 });
+            _worker.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = Guid.NewGuid(), Tenant = "0:1" });
+            _adapter.Put("LogTypeQueries_gateway"u8.ToArray(), """{"TypeName":"gateway","Queries":[],"Revision":1}"""u8.ToArray());
+            _adapter.Put("LogTypeSensors_gateway"u8.ToArray(), """{"TypeName":"gateway","Definitions":[],"Revision":1}"""u8.ToArray());
+            _worker.PutLogSensorState(new LogSensorStateEntity());
+
+            Assert.Equal(before, _worker.GetSensorTypes().Count);
+        }
+
+
+        // === The sensors from logs (#2041) ===
+
+        [Fact]
+        public void TheLogSensorState_ReadsBackAsWritten()
+        {
+            var productId = Guid.NewGuid();
+
+            Assert.Null(_worker.ReadLogSensorState());
+
+            _worker.PutLogSensorState(new LogSensorStateEntity
+            {
+                Cursors = [new LogSensorCursorEntity { Job = "streams|short|0:0", EndTicks = 638_000_000_000_000_000 }],
+                Streams =
+                [
+                    new LogSensorStreamEntity
+                    {
+                        ProductId = productId, Module = "web", Kind = "-", Class = "short", Tenant = "0:0",
+                        SeenTicks = 5, LastLineTicks = 4,
+                    },
+                ],
+            });
+
+            var state = _worker.ReadLogSensorState();
+
+            Assert.Equal(638_000_000_000_000_000, Assert.Single(state.Cursors).EndTicks);
+            var stream = Assert.Single(state.Streams);
+            Assert.Equal(productId, stream.ProductId);
+            Assert.Equal((5L, 4L), (stream.SeenTicks, stream.LastLineTicks));
+        }
+    }
+}

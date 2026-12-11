@@ -55,6 +55,7 @@ import './js/treeCollapse';
 import './js/dashboard.js'
 import './js/alertSchedule.js'
 import './js/journalPage.js'
+import './ts/product-logs/index';
 
 import './css/site.css';
 import './css/accessKey.css';
@@ -62,6 +63,7 @@ import './css/home.css';
 import './css/product.css';
 import './css/dragging.css'
 import './css/dashboards.css'
+import './css/product-logs.css';
 
 import { initAlertScheduleEditor } from './js/alertScheduleEditor';
 window.initAlertScheduleEditor = initAlertScheduleEditor;

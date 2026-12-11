@@ -1,6 +1,7 @@
-﻿using HSMCommon.TaskResult;
+using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager;
 using HSMDatabase.AccessManager.DatabaseEntities;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using NLog;
 using System;
 using System.Collections.Generic;
@@ -1397,6 +1398,125 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         }
 
         public void RemoveDumpPasswords(Guid productId) => _database.DeleteSynced(GetDumpPasswordsKey(productId));
+
+        #endregion
+
+        #region Product logs
+
+        // Key layout (#2037): "ProductLogs_<productId>", "LogProductType_<type name>", "FolderLogTenant_<folderId>" and the
+        // one "LogSettings_" row. Every key has a prefix no other key of this database starts with, and none is a bare guid
+        // (the sensor-type walk takes those for sensors). Like the dump passwords: synced writes that propagate failures,
+        // the parameterless serializer, and an unreadable row reported by its key and kept as it is.
+        // "LogTypeQueries_<type name>" and "LogTypeSensors_<type name>" are taken prefixes: earlier builds kept the saved
+        // queries (#2043) and the log-based sensors (#2041) of a product type there. Nothing here reads, rewrites or deletes
+        // those rows; do not use the prefixes for anything else.
+        private const string ProductLogsPrefix = "ProductLogs_";
+        private const string LogProductTypePrefix = "LogProductType_";
+        private const string FolderLogTenantPrefix = "FolderLogTenant_";
+        private static readonly byte[] LogSettingsKey = "LogSettings_"u8.ToArray();
+
+
+        public ProductLogsRows<ProductLogsEntity> ReadAllProductLogs() =>
+            ReadRows<ProductLogsEntity>(ProductLogsPrefix, (key, row) => row.ProductId != Guid.Empty && row.ProductId.ToString() == key);
+
+        public void PutProductLogs(ProductLogsEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            if (entity.ProductId == Guid.Empty)
+                throw new ArgumentException("A product's log model needs the product id.", nameof(entity));
+
+            _database.PutSynced(Encoding.UTF8.GetBytes(ProductLogsPrefix + entity.ProductId), JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public void RemoveProductLogs(Guid productId) => _database.DeleteSynced(Encoding.UTF8.GetBytes(ProductLogsPrefix + productId));
+
+        public ProductLogsRows<LogProductTypeEntity> ReadAllLogProductTypes() =>
+            ReadRows<LogProductTypeEntity>(LogProductTypePrefix, (key, row) => !string.IsNullOrEmpty(row.Name) && row.Name == key);
+
+        public void PutLogProductType(LogProductTypeEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            if (string.IsNullOrEmpty(entity.Name))
+                throw new ArgumentException("A product type needs a name.", nameof(entity));
+
+            _database.PutSynced(Encoding.UTF8.GetBytes(LogProductTypePrefix + entity.Name), JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public void RemoveLogProductType(string name) => _database.DeleteSynced(Encoding.UTF8.GetBytes(LogProductTypePrefix + name));
+
+        public LogSettingsEntity ReadLogSettings() =>
+            _database.TryRead(LogSettingsKey, out var value) ? JsonSerializer.Deserialize<LogSettingsEntity>(value) : null;
+
+        public void PutLogSettings(LogSettingsEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            _database.PutSynced(LogSettingsKey, JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public ProductLogsRows<FolderLogTenantEntity> ReadAllFolderLogTenants() =>
+            ReadRows<FolderLogTenantEntity>(FolderLogTenantPrefix, (key, row) => row.FolderId != Guid.Empty && row.FolderId.ToString() == key);
+
+        public void PutFolderLogTenant(FolderLogTenantEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            if (entity.FolderId == Guid.Empty)
+                throw new ArgumentException("A folder tenant needs the folder id.", nameof(entity));
+
+            _database.PutSynced(Encoding.UTF8.GetBytes(FolderLogTenantPrefix + entity.FolderId), JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+        public void RemoveFolderLogTenant(Guid folderId) => _database.DeleteSynced(Encoding.UTF8.GetBytes(FolderLogTenantPrefix + folderId));
+
+        // Where the sensors from logs (#2041) stopped: the one "LogSensorState_" row.
+        private static readonly byte[] LogSensorStateKey = "LogSensorState_"u8.ToArray();
+
+        public LogSensorStateEntity ReadLogSensorState() =>
+            _database.TryRead(LogSensorStateKey, out var value) ? JsonSerializer.Deserialize<LogSensorStateEntity>(value) : null;
+
+        public void PutLogSensorState(LogSensorStateEntity entity)
+        {
+            ArgumentNullException.ThrowIfNull(entity);
+
+            _database.PutSynced(LogSensorStateKey, JsonSerializer.SerializeToUtf8Bytes(entity));
+        }
+
+
+        // keyMatches: whether a parsed row is the row of its key (the key without the prefix); a row that is not is
+        // unreadable too, so it is never taken for an absent one and overwritten.
+        private ProductLogsRows<T> ReadRows<T>(string prefix, Func<string, T, bool> keyMatches) where T : class
+        {
+            var rows = new List<T>();
+            var unreadable = new List<string>();
+
+            foreach (var (key, value) in _database.GetAllKeyValuePairsStartingWith(Encoding.UTF8.GetBytes(prefix)))
+            {
+                var keyText = Encoding.UTF8.GetString(key);
+
+                try
+                {
+                    var row = JsonSerializer.Deserialize<T>(value);
+
+                    if (row is not null && keyMatches(keyText[prefix.Length..], row))
+                    {
+                        rows.Add(row);
+                        continue;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Not logged: a parser message may quote a part of the row.
+                }
+
+                _logger.Error($"Failed to read the row {keyText}: the row is kept as it is");
+                unreadable.Add(keyText);
+            }
+
+            return new ProductLogsRows<T>(rows, unreadable);
+        }
 
         #endregion
 

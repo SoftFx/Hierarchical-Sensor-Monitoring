@@ -61,6 +61,38 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         std::path::Path::new(probe_only::top_disk_io::SNAPSHOT),
         &logger,
     ));
+    // Before Start: the directive handler and the agent-version header (#2040 part L3).
+    let delivery = probe_only::log_configuration::register(
+        &collector,
+        &config.product_logs,
+        PROBE_VERSION,
+        &logger,
+    )
+    .map(|(fetcher, delivery)| {
+        probe_only_sources.push(fetcher);
+        delivery
+    });
+    probe_only_sources.extend(probe_only::product_logs::register(
+        &collector,
+        &config.product_logs,
+        std::path::Path::new(probe_only::product_logs::STATUS),
+        delivery,
+        &logger,
+    ));
+    // The keys of other products (#2118 part 6a): each checked with the probe's own options; the
+    // products they serve fetched with each one's key and shipped (part 6c).
+    probe_only_sources.extend(probe_only::product_keys::register(
+        &collector,
+        &config.product_logs,
+        collector_options(config, "-"),
+        secret::resolve_key_path(
+            &config.hsm.access_key_file,
+            std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+        )
+        .ok(),
+        std::path::Path::new(probe_only::product_logs::STATUS),
+        &logger,
+    ));
 
     logger.info(format!(
         "starting: collector {} -> {}:{} (sensors under {})",
@@ -589,8 +621,10 @@ mod tests {
     /// directory, nor mdb, which has no PSI), `Memory limit hits per hour` for the ten with
     /// `memory.events` (all have a memory limit), `Swap used` for hsm/app, the one that swaps.
     /// `lumina-ci/ci-image` — Exited (0) under restart policy `no` — is a completed one-shot job
-    /// and not monitored (owner decision). 101 paths, no empty nodes.
+    /// and not monitored (owner decision). Plus the one host sensor `Containers without log size
+    /// limit` (#2034). 102 paths, no empty nodes.
     const DOCKER_DEMO_SET: &[&str] = &[
+        ".probe/Docker/Containers without log size limit",
         ".probe/Docker/cproxy/cproxy/CPU",
         ".probe/Docker/cproxy/cproxy/Disk written per hour",
         ".probe/Docker/cproxy/cproxy/Memory limit hits per hour",

@@ -407,6 +407,35 @@ fn register_disk_written<'c>(
     collector.double_sensor(path, &options)
 }
 
+/// Register `Docker/Containers without log size limit` (#2034) into `slot` unless it is, with its
+/// alert (value > 0 → warning notification). One per host, posted on change by the source, always
+/// with status Ok; no TTL: a host where nothing changes posts nothing. Returns what went wrong.
+pub fn ensure_log_limit<'c>(
+    slot: &mut Option<IntSensor<'c>>,
+    collector: &'c Collector,
+    path: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if slot.is_none() {
+        keep(
+            slot,
+            register_log_limit(collector, path),
+            path,
+            &mut problems,
+        );
+    }
+    problems
+}
+
+fn register_log_limit<'c>(collector: &'c Collector, path: &str) -> Registered<IntSensor<'c>> {
+    let options = SensorOptions::default()
+        .with_description(LOG_LIMIT_DESCRIPTION)
+        .with_unit(contract::UNIT_COUNT);
+    let sensor = collector.int_sensor(path, &options)?;
+    let alert = alerts::attach(collector, Target::LogLimit(&sensor));
+    Ok((sensor, alert))
+}
+
 /// A 5-minute bar of the stats samples without an alert: the #1818 memory sensors.
 fn register_bar<'c>(
     collector: &'c Collector,
@@ -565,11 +594,43 @@ leaves the container running. Latched for 24 hours by default (docker.oomLatchHo
 container recreates, so a quick restart does not hide it. A kill while the agent was not running \
 is seen only if it ended the container.";
 
+const LOG_LIMIT_DESCRIPTION: &str = "Number of containers of the monitored Compose services whose \
+Docker log has **no size limit**: the `json-file` log driver (Docker's default) without the \
+`max-size` option. Such a log file (`/var/lib/docker/containers/<id>/<id>-json.log`) grows until \
+the container is removed: container logs are bounded only by Docker's own rotation, and nothing \
+in HSM deletes them. The containers are named in the comment (`<container> (<project>/<service>)`), \
+which is empty at 0; the status is always Ok, and the default alert (value > 0) sends a warning \
+notification when the list changes and is not empty. The \
+`local` driver rotates by default (20 MB × 5 files), and `journald`, `syslog`, `fluentd`, `gelf`, \
+`awslogs`, `none` and the other remote drivers write no growing file, so none of them is counted. \
+To fix it set `max-size` (and `max-file`) in the service's compose `logging.options`, or use the \
+`local` driver; a default in `/etc/docker/daemon.json` (`log-opts`) applies only to containers \
+created after the Docker restart, so recreate the container. Read from the container inspect \
+(`HostConfig.LogConfig`) every minute; sent only when the set changes. A container whose log \
+driver could never be read is not counted and is named after `log driver not reported for:` in the \
+comment, so the count is then incomplete. Excluded services \
+(docker.exclude), unlabelled containers (docker.composeOnly) and completed jobs are not counted.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MINUTE: Duration = contract::DEFAULT_SAMPLE_PERIOD;
+
+    #[test]
+    fn the_log_limit_description_states_the_rule_and_the_fix() {
+        let text = LOG_LIMIT_DESCRIPTION;
+        assert!(text.contains("`json-file` log driver"), "{text}");
+        assert!(text.contains("without the `max-size` option"), "{text}");
+        assert!(text.contains("nothing in HSM deletes them"), "{text}");
+        assert!(
+            text.contains("applies only to containers created after"),
+            "{text}"
+        );
+        assert!(text.contains("sent only when the set changes"), "{text}");
+        assert!(text.contains("the status is always Ok"), "{text}");
+        assert!(!text.contains("Warning as Error"), "{text}");
+    }
 
     #[test]
     fn the_memory_used_description_states_the_limit() {

@@ -46,12 +46,41 @@ ctest --test-dir src/agent/build/debug --output-on-failure   # config parser uni
 The portable config parser (`hsm_agent_config`) and its unit tests build on every platform without
 curl; only the `hsm-agent` executable is Windows + HTTP gated.
 
+**Vector (product logs, #2040).** The agent ships the Vector release pinned in
+[`src/vector/vector.pin`](../vector/vector.pin). The agent reads Vector's fingerprint and checkpoints
+through the shared Rust layer linked into the exe (`src/probe-linux/hsm-linux-probe-logs`). Fetch the
+pinned Vector (SHA-256 checked, any other refused) and run that layer's test against that very binary,
+as the CI and release lanes do (ADR-0026 point 13):
+
+```powershell
+pwsh src/agent/packaging/fetch-vector.ps1 $env:TEMP\hsm-vector   # last line: the vector folder
+cd src/probe-linux
+$env:HSM_VECTOR_BIN = "<that folder>\bin\vector.exe"
+cargo test --locked -p hsm-linux-probe-logs --test bundled_vector -- --include-ignored
+```
+
+Copy the fetched folder to `packaging\vector\` (git-ignored) to make `packaging\` a bundle with Vector.
+On a deep checkout path vcpkg's nested build folders can exceed `MAX_PATH`; use a short build folder.
+
 ## Run
 
 ```
 hsm-agent --console               run in the foreground (Ctrl-C to stop) — debugging
 hsm-agent --install               register the auto-start service (Administrator)
-hsm-agent --uninstall             stop + remove the service (Administrator)
+hsm-agent --install --vector-from <dir>
+                                  also install or update the agent's Vector from <dir> (service
+                                  HsmVector, manual start, not started; #2040)
+hsm-agent --uninstall             stop + remove the service and the agent's Vector; Vector's data
+                                  in %ProgramData%\HSM\vector\data stays (Administrator)
+hsm-agent --allow-logs-folder <folder>
+                                  allow the agent's Vector to read <folder> (product logs, #2118;
+                                  Administrator): adds it to readRoots of
+                                  %ProgramData%\HSM\logs-policy.json and grants NT SERVICE\HsmVector
+                                  read of it (and pass-through, not listing, of the
+                                  folders above it); idempotent
+hsm-agent --add-product-key       add the access key of another product this agent may serve to
+                                  %ProgramData%\HSM Agent\product-keys.txt (#2118 part 6a;
+                                  Administrator); the key is read from stdin, never argv
 hsm-agent --check-update          print the installed version and the server's (Administrator)
 hsm-agent --update                install the version the server offers when it is newer
                                   (--allow-downgrade: also an older one; --allow-untrusted: a
@@ -59,6 +88,13 @@ hsm-agent --update                install the version the server offers when it 
 hsm-agent --config <path>         override the config location
 (no arguments)                    service mode — used by the Windows SCM
 ```
+
+`--allow-logs-folder` is the one manual step by which a host's administrator allows a folder of
+product logs (the server never does it, and never sees the list). A folder a listed root already
+covers changes nothing, so allowing a parent folder covers the modules that appear under it later.
+It refuses, changing nothing, a relative or missing folder, a junction or link on the way, an 8.3
+short name and the agent's own folders. The agent reads the policy again within 30 s: nothing to
+restart. Details: `aicontext/features/agent/feature.md` → *Vector's account and the folders' security*.
 
 The agent does not update itself: an administrator runs `--check-update` or `--update` on the machine,
 as the installed exe (a copy is refused) (#2026; both need the installed service; exit codes in

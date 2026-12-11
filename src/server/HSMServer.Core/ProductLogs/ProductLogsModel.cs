@@ -1,0 +1,446 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+
+namespace HSMServer.Core.ProductLogs
+{
+    /// <summary>
+    /// A VictoriaLogs tenant: the pair AccountID:ProjectID, written <c>0:0</c>. A query addresses one tenant; logs cannot
+    /// be moved between tenants after they were written (ADR-0026).
+    /// </summary>
+    public readonly record struct LogTenant(uint AccountId, uint ProjectId)
+    {
+        public static LogTenant Default { get; } = new(0, 0);
+
+
+        public override string ToString() => $"{AccountId.ToString(CultureInfo.InvariantCulture)}:{ProjectId.ToString(CultureInfo.InvariantCulture)}";
+
+        public static bool TryParse(string text, out LogTenant tenant)
+        {
+            tenant = default;
+
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            var colon = text.IndexOf(':');
+
+            if (colon <= 0 || colon == text.Length - 1)
+                return false;
+
+            if (!uint.TryParse(text.AsSpan(0, colon), NumberStyles.None, CultureInfo.InvariantCulture, out var account) ||
+                !uint.TryParse(text.AsSpan(colon + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var project))
+                return false;
+
+            tenant = new LogTenant(account, project);
+            return true;
+        }
+    }
+
+
+    /// <summary>Where a log name of a product beyond its own name came from.</summary>
+    public enum LogNameOrigin : byte
+    {
+        // Added by an administrator.
+        Administrator = 0,
+
+        // A name the product had before a rename: its stored lines still carry it.
+        FormerName = 1,
+
+        // Found in the name field of an existing store, equal to the product's name (attached by itself) or attached by
+        // an administrator from the list of unattached names.
+        Store = 2,
+
+        // The product's own name in a tenant it no longer writes to (its folder moved to another tenant).
+        FormerTenant = 3,
+    }
+
+
+    /// <summary>
+    /// A log name of a product beyond the first one (its own name, which is never stored): the name and the tenant where
+    /// lines carry it; a null tenant is the tenant of the product's folder.
+    /// </summary>
+    public sealed record LogNameEntry(string Name, LogTenant? Tenant, LogNameOrigin Origin, DateTime AddedAt, string AddedBy);
+
+
+    public enum LogSourceKind : byte
+    {
+        Folder = 0,
+        WindowsEventLog = 1,
+        Journal = 2,
+        Containers = 3,
+    }
+
+
+    public enum LogSourceOrigin : byte
+    {
+        // Set by an HSM administrator.
+        Administrator = 0,
+
+        // The conventional root or the output of all containers: present on every host without being listed; a listed
+        // entry with the convention's id changes or switches it off.
+        Convention = 1,
+
+        // Reported by a collector: a module's log folder (#2118, part 4).
+        Collector = 2,
+    }
+
+
+    /// <summary>
+    /// One thing a host reads logs from. The kind decides which of the kind-specific members are set; the others are null.
+    /// <see cref="Module"/> and <see cref="LogKind"/> are the values of the fields <c>module</c> and <c>kind</c> of the lines of a
+    /// source outside the conventional root (the root derives them from the path). The source's own <see cref="Kind"/> says
+    /// what it reads (a folder, containers, ...).
+    /// </summary>
+    public sealed record LogSource
+    {
+        public const string ConventionRootId = "convention:root";
+        public const string ConventionContainersId = "convention:containers";
+
+
+        public string Id { get; init; }
+
+        public LogSourceKind Kind { get; init; }
+
+        public LogSourceOrigin Origin { get; init; }
+
+        public bool Enabled { get; init; } = true;
+
+        public string Module { get; init; }
+
+        public string LogKind { get; init; }
+
+        // Folder.
+        public string Path { get; init; }
+
+        public IReadOnlyList<string> Include { get; init; }
+
+        public IReadOnlyList<string> Exclude { get; init; }
+
+        // Whether the agent may delete an uploaded file (ADR-0026 point 10); off unless switched on (open decision 11).
+        public bool DeleteUploaded { get; init; }
+
+        public int? FingerprintLines { get; init; }
+
+        public int? SkipHeaderLines { get; init; }
+
+        // Windows Event Log: a channel may be in one source only.
+        public IReadOnlyList<string> Channels { get; init; }
+
+        public string EventFilter { get; init; }
+
+        // System journal.
+        public IReadOnlyList<string> Units { get; init; }
+
+        // Containers.
+        public IReadOnlyList<string> IncludeNames { get; init; }
+
+        public IReadOnlyList<string> ExcludeNames { get; init; }
+
+        public IReadOnlyList<string> IncludeImages { get; init; }
+
+        public IReadOnlyList<string> ExcludeImages { get; init; }
+
+        public IReadOnlyList<string> IncludeLabels { get; init; }
+
+        public IReadOnlyList<string> ExcludeLabels { get; init; }
+
+
+        public static bool IsConventionId(string id) => id == ConventionRootId || id == ConventionContainersId;
+
+
+        // The id of a source of the module-folder path (#2118): one per module and kind, generated from a product's module
+        // folder and its type's kind. The '/' keeps it out of the ids an administrator can write (SourceIdRegex has none).
+        // The id names the source only: the composer knows these sources by how they were made
+        // (EffectiveLogSource.ModuleFolder), never by the shape of an id. A folder a collector reported for one host
+        // (part 4) puts the host, in lower case, after an '@', which no module name has (ModuleNameRegex); one reported
+        // for every host has the id of an administrator's row, which it never meets (the administrator's row wins).
+        public static string ModuleSourceId(string module, string kind, string host = null) =>
+            host is null ? $"module:{module}/{kind}" : $"module:{module}@{host.ToLowerInvariant()}/{kind}";
+    }
+
+
+    /// <summary>
+    /// A row of a product's module table (#2118): where a module of the product keeps its logs. An administrator's row
+    /// (<see cref="LogSourceOrigin.Administrator"/>, part 2) is the folder on every host of the product, one per module. A
+    /// collector's row (<see cref="LogSourceOrigin.Collector"/>, part 4) is the folder a module reported from
+    /// <see cref="Host"/>, one per module and host; without a host (the collector has no computer name) it is the folder
+    /// on every host. An administrator's row of a module wins over every collector's row of it, on every host.
+    /// </summary>
+    public sealed record LogModuleFolder
+    {
+        public string Module { get; init; }
+
+        public string Folder { get; init; }
+
+        public LogSourceOrigin Origin { get; init; }
+
+        // The host a collector reported the folder from (its computer name, as it sent it); null on an administrator's
+        // row and on a collector's row for every host.
+        public string Host { get; init; }
+
+        // The kinds the module declared with its latest report (#2118 part 5a), those the server took; empty on an
+        // administrator's row and after a report past a cap. Read from part 5c, each as a kind of the type's tree is, unless
+        // the type has a kind of the same name in the module (ProductLogsService.KindsOfRow).
+        public IReadOnlyList<LogDeclaredKind> DeclaredKinds { get; init; } = [];
+
+        public bool IsReported => Origin == LogSourceOrigin.Collector;
+
+
+        // Value equality over the declared kinds too (a record compares a list by reference): the same report again is the
+        // same row, and changes nothing.
+        public bool Equals(LogModuleFolder other) =>
+            other is not null && Module == other.Module && Folder == other.Folder && Origin == other.Origin && Host == other.Host &&
+            (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
+
+        public override int GetHashCode() => HashCode.Combine(Module, Folder, Origin, Host, (DeclaredKinds ?? []).Count);
+    }
+
+
+    /// <summary>
+    /// A kind a module declared for its logs through its collector (#2118 part 5a, a "declared kind"): the shape of a kind of
+    /// a type's tree with its parsing inline. <see cref="Name"/> is the value of the field <c>kind</c> of its lines,
+    /// <see cref="Mask"/> the files under the module's folder, <see cref="StartPattern"/> and <see cref="Vrl"/> its parsing
+    /// (null: none). Checked as an administrator's kind and parsing are (<see cref="ProductLogsValidator.CheckDeclaredKinds"/>).
+    /// </summary>
+    public sealed record LogDeclaredKind
+    {
+        public string Name { get; init; }
+
+        public string Mask { get; init; }
+
+        public string StartPattern { get; init; }
+
+        public string Vrl { get; init; }
+    }
+
+
+    /// <summary>
+    /// A parsing of a product type (#2118): a name, the pattern a record starts with (part 3: the <c>startPattern</c> of the
+    /// sources of the kinds that choose it, which the agents render as Vector's multiline, so a stack trace is one record)
+    /// and VRL, which runs where the generated parse stage is on the lines of the kinds that choose it.
+    /// </summary>
+    public sealed record LogParsing
+    {
+        public string Name { get; init; }
+
+        public string StartPattern { get; init; }
+
+        public string Vrl { get; init; }
+    }
+
+
+    /// <summary>
+    /// A kind of a module's logs (#2118): the files under the module's folder its mask picks (relative to the folder), the
+    /// value of the field <c>kind</c> of their lines, and the parsing it chose by name (null: none).
+    /// </summary>
+    public sealed record LogTypeKind
+    {
+        public string Name { get; init; }
+
+        public string Mask { get; init; }
+
+        public string Parsing { get; init; }
+    }
+
+
+    /// <summary>
+    /// A kind the modules declare, switched off on a product type (#2118 part 5e): the module and the kind name (names
+    /// compared ordinally). The declared kind of that module and name is read on no product of the type. A pair may name a
+    /// kind no product declares now: it is kept, for a module that declares it later. A kind of the type's own tree of that
+    /// module and name is not affected: it wins over the declared one anyway (part 5c).
+    /// </summary>
+    public sealed record LogSwitchedOffKind
+    {
+        public string Module { get; init; }
+
+        public string Kind { get; init; }
+    }
+
+
+    /// <summary>A module of a product type's tree (#2118): its kinds. A module with no kind is shown and not read.</summary>
+    public sealed record LogTypeModule
+    {
+        public string Name { get; init; }
+
+        public IReadOnlyList<LogTypeKind> Kinds { get; init; } = [];
+    }
+
+
+    /// <summary>The log model of one root product (#2037). Immutable: a change publishes a new instance.</summary>
+    public sealed record ProductLogs
+    {
+        public Guid ProductId { get; init; }
+
+        public string ProductType { get; init; }
+
+        public string LastSeenOwnName { get; init; }
+
+        public DateTime? OrphanedAt { get; init; }
+
+        public IReadOnlyList<LogNameEntry> Names { get; init; } = [];
+
+        public IReadOnlyList<LogSource> Sources { get; init; } = [];
+
+        public IReadOnlyList<string> DisabledTypeSourceIds { get; init; } = [];
+
+        // The module table (#2118): module to log folder.
+        public IReadOnlyList<LogModuleFolder> ModuleFolders { get; init; } = [];
+
+        public long Revision { get; init; }
+
+
+        /// <summary>Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder.</summary>
+        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
+    }
+
+
+    public enum LogRuleStepKind : byte
+    {
+        // Parse a field (the message by default) with a parser; the fields it yields are added to the line.
+        Parse = 0,
+
+        // Set a field: to a constant, from another field, or by a lookup table keyed by another field.
+        Set = 1,
+
+        Rename = 2,
+
+        // Convert a field: upper, lower, integer, float, boolean.
+        Convert = 3,
+
+        // Parse a field into the line's time.
+        Timestamp = 4,
+
+        // Do not keep the line when a field holds one of the values.
+        Drop = 5,
+    }
+
+
+    public enum LogParser : byte
+    {
+        Regex = 0,
+        Json = 1,
+        Logfmt = 2,
+        KeyValue = 3,
+    }
+
+
+    /// <summary>
+    /// One step of a parsing rule. Which members a step uses depends on its kind:
+    /// Parse: Parser, Source (default the message), Pattern (Regex);
+    /// Set: Field and exactly one of Value, Source, or Source + Table (with Value as the default of the lookup);
+    /// Rename: Source → Field; Convert: Field, To; Timestamp: Source, Format; Drop: Field, Values.
+    /// </summary>
+    public sealed record LogRuleStep
+    {
+        public LogRuleStepKind Kind { get; init; }
+
+        public LogParser Parser { get; init; }
+
+        public string Field { get; init; }
+
+        public string Source { get; init; }
+
+        public string Value { get; init; }
+
+        public string Pattern { get; init; }
+
+        public string Format { get; init; }
+
+        public string To { get; init; }
+
+        public IReadOnlyList<string> Values { get; init; }
+
+        public IReadOnlyDictionary<string, string> Table { get; init; }
+    }
+
+
+    /// <summary>A parsing rule of a product type: its steps run on the lines of the modules and kinds it matches.</summary>
+    public sealed record LogParsingRule
+    {
+        public string Id { get; init; }
+
+        // Globs over the module and the kind of a line (* and ?); "*" matches every one.
+        public string Module { get; init; } = "*";
+
+        public string Kind { get; init; } = "*";
+
+        public IReadOnlyList<LogRuleStep> Steps { get; init; } = [];
+    }
+
+
+    public enum LogMaskingKind : byte
+    {
+        // The values of FIX tags (554 password, 925 new password, ...): `tag=value` up to the next SOH or |.
+        FixTags = 0,
+
+        // The string values of JSON keys (apiKey, signature, secret, token, password, ...), at any depth of the text.
+        JsonKeys = 1,
+
+        // A pattern and its replacement (capture groups as ${1}).
+        Regex = 2,
+    }
+
+
+    /// <summary>A masking rule: replaces credentials in the message before it is parsed and stored (decision 20).</summary>
+    public sealed record LogMaskingRule
+    {
+        public string Id { get; init; }
+
+        public LogMaskingKind Kind { get; init; }
+
+        public IReadOnlyList<int> Tags { get; init; }
+
+        public IReadOnlyList<string> Keys { get; init; }
+
+        public string Pattern { get; init; }
+
+        public string Replacement { get; init; }
+    }
+
+
+    /// <summary>Which storage class keeps the lines of the modules and kinds a route matches; the first match wins.</summary>
+    public sealed record LogClassRoute(string Module, string Kind, string Class);
+
+
+    /// <summary>A product type: names the log format of its products; carries their shared sources and rules.</summary>
+    public sealed record LogProductType
+    {
+        public string Name { get; init; }
+
+        public string Description { get; init; }
+
+        public IReadOnlyList<LogSource> Sources { get; init; } = [];
+
+        public IReadOnlyList<LogParsingRule> ParsingRules { get; init; } = [];
+
+        public IReadOnlyList<LogMaskingRule> MaskingRules { get; init; } = [];
+
+        public IReadOnlyList<LogClassRoute> ClassRoutes { get; init; } = [];
+
+        public string DefaultClass { get; init; }
+
+        // The tree module -> kind -> parsing (#2118), and the parsings its kinds choose.
+        public IReadOnlyList<LogTypeModule> Modules { get; init; } = [];
+
+        public IReadOnlyList<LogParsing> Parsings { get; init; } = [];
+
+        // The declared kinds switched off on the type (#2118 part 5e), written with the tree.
+        public IReadOnlyList<LogSwitchedOffKind> SwitchedOffKinds { get; init; } = [];
+
+        public long Revision { get; init; }
+    }
+
+
+    /// <summary>The rule set of a product type, replaced as a whole.</summary>
+    public sealed record LogTypeRules
+    {
+        public IReadOnlyList<LogParsingRule> ParsingRules { get; init; } = [];
+
+        public IReadOnlyList<LogMaskingRule> MaskingRules { get; init; } = [];
+
+        public IReadOnlyList<LogClassRoute> ClassRoutes { get; init; } = [];
+
+        public string DefaultClass { get; init; }
+    }
+}

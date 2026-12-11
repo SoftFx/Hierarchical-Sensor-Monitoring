@@ -1,0 +1,159 @@
+using HSMServer.Core.Journal;
+using HSMServer.Core.LogStore;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.TableOfChanges;
+using HSMServer.Core.Tests.MonitoringCoreTests;
+using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
+using HSMServer.Core.Tests.ProductLogs;
+using HSMServer.LogStore;
+using Moq;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace HSMServer.Core.Tests.LogStore
+{
+    /// <summary>The address of vmui a page links to (#2039): vmui v1.55.0 reads it from the URL's fragment.</summary>
+    public sealed class LogsUiLinksTests
+    {
+        [Fact]
+        public void TheProductLink_OpensTheLastHour_OfTheNames_InTheTenant()
+        {
+            var url = LogsUiLinks.Build("short", "{product in (\"billing\")}", new LogTenant(7, 3), null, TimeSpan.FromHours(1));
+
+            Assert.Equal("/logs/short/select/vmui/#/?query=%7Bproduct%20in%20%28%22billing%22%29%7D&g0.range_input=1h" +
+                         "&g0.relative_time=last_1_hour&accountID=7&projectID=3", url);
+        }
+
+        [Fact]
+        public void TheSensorLink_EndsAtAFixedTime_AsVmuiWritesIt()
+        {
+            var end = new DateTime(2026, 12, 5, 14, 5, 7, 250, DateTimeKind.Utc);
+
+            var url = LogsUiLinks.Build("long", "*", new LogTenant(0, 0), end, TimeSpan.FromMinutes(65));
+
+            Assert.Equal("/logs/long/select/vmui/#/?query=%2A&g0.range_input=1h5m&g0.end_input=2026-12-05T14%3A05%3A07.250000000Z" +
+                         "&g0.relative_time=none&accountID=0&projectID=0", url);
+        }
+
+        [Fact]
+        public void AQueryWithAnySpecialCharacter_StaysInsideItsParameter()
+        {
+            var url = LogsUiLinks.Build("short", "{product in (\"a&b=c#d\",\"x y\")}", new LogTenant(0, 0), null, TimeSpan.FromHours(1));
+            var fragment = url[(url.IndexOf("#/?", StringComparison.Ordinal) + 3)..];
+            var parameters = fragment.Split('&').Select(p => p.Split('=', 2)).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+
+            Assert.Equal("{product in (\"a&b=c#d\",\"x y\")}", parameters["query"]);
+            Assert.Equal(["query", "g0.range_input", "g0.relative_time", "accountID", "projectID"], parameters.Keys);
+        }
+
+        [Fact]
+        public void NoBundledStore_NoLinks()
+        {
+            var existing = new LogsUiLinks(LogQueryAddressesTests.ExistingStore(), null);
+            var off = new LogsUiLinks(LogStoreOptions.Off, null);
+
+            Assert.Empty(existing.ForProduct(Guid.NewGuid()));
+            Assert.Empty(existing.ForSensor(Guid.NewGuid(), DateTime.UtcNow));
+            Assert.Empty(off.ForProduct(Guid.NewGuid()));
+        }
+    }
+
+
+    public sealed class LogsUiLinksFixture : DatabaseFixture
+    {
+        protected override string DatabaseFolder => nameof(LogsUiLinksModelTests);
+    }
+
+
+    /// <summary>The links of a product page and a sensor page over the real log model (#2039).</summary>
+    public sealed class LogsUiLinksModelTests : MonitoringCoreTestsBase<LogsUiLinksFixture>, IDisposable
+    {
+        private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
+
+        private readonly List<ProductLogsService> _services = [];
+
+
+        public LogsUiLinksModelTests(LogsUiLinksFixture fixture, DatabaseRegisterFixture registerFixture)
+            : base(fixture, registerFixture, addTestProduct: false)
+        {
+        }
+
+        public void Dispose()
+        {
+            foreach (var service in _services)
+                service.Dispose();
+        }
+
+
+        [Fact]
+        public async Task AProductWithLogsInUse_GetsOneLinkPerClass_OfItsNamesInItsTenant()
+        {
+            var (links, product, legacy) = await WithLogsAsync();
+
+            var result = links.ForProduct(product.Id);
+
+            Assert.Equal(["short", "long"], result.Select(l => l.Class));
+            Assert.All(result, l =>
+            {
+                Assert.StartsWith($"/logs/{l.Class}/select/vmui/#/?query=", l.Url);
+                Assert.Contains(Uri.EscapeDataString($"{{product in (\"{Sorted(product.DisplayName, legacy)}\")}}"), l.Url);
+                Assert.Contains("&g0.relative_time=last_1_hour&accountID=0&projectID=0", l.Url);
+            });
+        }
+
+        [Fact]
+        public async Task ASensorPage_OpensTheHourBeforeItsLastUpdate_AndFiveMinutesAfter()
+        {
+            var (links, product, _) = await WithLogsAsync();
+            var update = new DateTime(2026, 12, 5, 14, 0, 0, DateTimeKind.Utc);
+
+            var link = links.ForSensor(product.Id, update)[0];
+
+            Assert.Contains("&g0.range_input=1h5m&g0.end_input=2026-12-05T14%3A05%3A00.000000000Z&g0.relative_time=none", link.Url);
+        }
+
+        [Fact]
+        public async Task ASensorThatWasNeverUpdated_OpensTheLastHour()
+        {
+            var (links, product, _) = await WithLogsAsync();
+
+            Assert.Contains("&g0.relative_time=last_1_hour", links.ForSensor(product.Id, DateTime.MinValue)[0].Url);
+        }
+
+        [Fact]
+        public async Task AProductWhoseLogsAreNotInUse_GetsNoLink()
+        {
+            var service = CreateService();
+            var product = await _valuesCache.AddProductAsync($"quiet_{Guid.NewGuid():N}", Guid.Empty);
+
+            Assert.Empty(new LogsUiLinks(LogReadGateTests.Bundled(), service).ForProduct(product.Id));
+            Assert.Empty(new LogsUiLinks(LogReadGateTests.Bundled(), service).ForProduct(Guid.NewGuid()));
+        }
+
+
+        private async Task<(LogsUiLinks Links, HSMServer.Core.Model.ProductModel Product, string Legacy)> WithLogsAsync()
+        {
+            var service = CreateService();
+            var product = await _valuesCache.AddProductAsync($"billing_{Guid.NewGuid():N}", Guid.Empty);
+            var legacy = $"legacy_{Guid.NewGuid():N}";
+
+            Assert.True(service.AddLogName(product.Id, legacy, null, Admin).Success);
+            Assert.True(service.AddLogName(product.Id, $"seven_{Guid.NewGuid():N}", new LogTenant(7, 0), Admin).Success);
+
+            return (new LogsUiLinks(LogReadGateTests.Bundled(), service), product, legacy);
+        }
+
+        private ProductLogsService CreateService()
+        {
+            var service = new ProductLogsService(_databaseCoreManager.DatabaseCore, _valuesCache, new Mock<IJournalService>().Object, new UnconfiguredLogStore());
+            _services.Add(service);
+            return service;
+        }
+
+        private static string Sorted(params string[] names) => string.Join("\",\"", names.Order(StringComparer.Ordinal));
+
+    }
+}

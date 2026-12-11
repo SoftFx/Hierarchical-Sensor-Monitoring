@@ -156,6 +156,11 @@ by `find_package(hsm_collector)` tracks this ABI semver.
 
 Version history:
 
+- **0.20.0** (#2040) — additive: one GET on the collector's server for the host, `hsm_collector_server_get` (with
+  the callbacks `hsm_server_get_response_callback_t` and `hsm_server_get_cancel_callback_t`). The HSM agents fetch
+  what a server directive names with it, over the collector's own address, TLS settings, request timeout and
+  headers. Nothing else changes: no sensor, command or wire format. See "A GET on the collector's server (0.20.0)"
+  below.
 - **0.19.0** (#2118 parts 4 and 5b; 0.18.0 was never released) — additive: a module names its log folder to the
   server and declares the kinds of its logs with it. `hsm_collector_report_log_folder`, `hsm_log_kind_t` and
   `hsm_collector_report_log_folder_with_kinds`, and the recorded reports `hsm_collector_log_folder_report_count` /
@@ -606,8 +611,8 @@ hsm_large_file_watch_release(w);                             /* stops watching *
 
 `hsm_collector_report_log_folder(collector, folder)` names the folder the collector's module (the `module`
 option) writes its logs to. The server keeps it per product (the access key's), host (the `computer_name`
-option) and module, and reads the folder through the kinds the product's type names for the module. The
-server side (#2118) comes in a release later than HSMServer 3.46.0; an older server refuses the report.
+option) and module, and reads the folder through the kinds the product's type names for the module. HSMServer
+takes the report from 3.46.8 on (#2118); an older server refuses it.
 
 - **Refusals.** `HSM_RESULT_INVALID_ARGUMENT` for a NULL collector and a NULL or whitespace-only folder;
   `HSM_RESULT_INVALID_STATE` when the collector has no module (empty or whitespace-only) or is disposed. The
@@ -688,6 +693,28 @@ hsm_result_t r = hsm_collector_report_log_folder_with_kinds(collector, "/var/log
 - **Recording.** The canonical text gains `,"Kinds":[{"Name":..,"Mask":..,"StartPattern":..|null,"Vrl":..|null},..]`
   after the folder when the report declares kinds. Scenario: the `report_log_folder_with_kinds` cases of
   `tests/conformance/collector/log_folder_contract.hsmtest`.
+
+## A GET on the collector's server (0.20.0)
+
+`hsm_collector_server_get(collector, path, max_body_bytes, on_response, should_cancel, user_data)` does one GET on
+the collector's server for the host, so a host needs no HTTP stack of its own to fetch what a server directive
+names (the agents: `GET /api/agent/log-configuration`).
+
+- **Request.** `path` is appended to the server root (`<scheme>://<host>[:<port>]`). It starts with one `/` (not
+  `//`) and is at most 2048 printable ASCII characters without spaces; a query is allowed. The headers are `Key`,
+  `ClientName` and the extra request headers; the TLS settings and the request timeout are the collector's. No
+  redirect is followed. Each call has a connection of its own.
+- **Answer.** Any HTTP status is an answer: `on_response` is called once, on the calling thread, with the status and
+  the body (valid during the call only), and the result is `HSM_RESULT_OK`.
+- **Limits.** `max_body_bytes` (above 0) is required; a larger body is `HSM_RESULT_LIMIT_EXCEEDED` and never reaches
+  the host. `should_cancel` (NULL: none) is polled during the transfer, about once a second; true ends it.
+- **Failures.** `HSM_RESULT_INTERNAL_ERROR` for a transfer that failed or was cancelled (`hsm_collector_last_error`
+  says why, with the path without its query); `HSM_RESULT_INVALID_ARGUMENT` for a bad path, no callback or no limit;
+  `HSM_RESULT_INVALID_STATE` for a disposed collector and in a build without `HSM_COLLECTOR_HTTP`. Nothing is logged.
+- **Threads.** It blocks the caller for up to the request timeout: never call it from a collector callback. The
+  collector need not be started.
+
+The managed collector has no counterpart: a managed host has `HttpClient`.
 
 ## Alerts (registration payload)
 

@@ -161,6 +161,13 @@ namespace HSMServer.Model.ManagementApi.Alerts
                 ? new OkObjectResult(result.Value)
                 : PolicyWriteResult.ToActionResult(result.Failure);
 
+        // Opt-in for a write whose not-found can be a part of a resource the caller sees (a reported row of a product,
+        // #2118): a not-found that carries a message names that part; one without (the unknown id) keeps the single body.
+        public static IActionResult ToActionResultNamingTheMissingPart<T>(this PolicyWriteResult<T> result) =>
+            result.Failure is { Outcome: PolicyWriteOutcome.NotFound, Message: { } message }
+                ? ManagementApiErrors.NotFound(message)
+                : result.ToActionResult();
+
         // The dry-run transport arm (#1588): a dry run renders its preview
         // (200, nothing applied); a plain success renders like the headerless
         // overload — the undo group is internal, there is no echo.

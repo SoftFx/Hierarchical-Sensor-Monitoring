@@ -7,8 +7,8 @@ using NLog.Targets;
 
 namespace HSMServer.Core.Tests.Infrastructure
 {
-    // A rule for the TreeValuesCache logger beside whatever is configured, from a level up (Warn by default, so
-    // Error lines are kept too); keeps the lines a test names. The rule goes into the process-wide NLog
+    // A rule for one logger (TreeValuesCache by default) beside whatever is configured, from a level up (Warn by
+    // default, so Error lines are kept too); keeps the lines a test names. The rule goes into the process-wide NLog
     // configuration, which the test classes that run in parallel change through this class only, under one lock.
     internal sealed class WarnCapture : IDisposable
     {
@@ -26,15 +26,15 @@ namespace HSMServer.Core.Tests.Infrastructure
         public WarnCapture(string path, LogLevel minLevel = null) : this(line => line.Contains($"'{path}'"), minLevel) { }
 
 
-        // The lines `keep` accepts, from `minLevel` up.
-        public WarnCapture(Func<string, bool> keep, LogLevel minLevel)
+        // The lines `keep` accepts, from `minLevel` up, of the logger `loggerName` (TreeValuesCache by default; "*" for all).
+        public WarnCapture(Func<string, bool> keep, LogLevel minLevel, string loggerName = null)
         {
             _keep = keep;
 
             lock (ConfigurationGate)
             {
                 _config = LogManager.Configuration ?? new LoggingConfiguration();
-                _rule = new LoggingRule(LoggerName, minLevel ?? LogLevel.Warn, _memory);
+                _rule = new LoggingRule(loggerName ?? LoggerName, minLevel ?? LogLevel.Warn, _memory);
                 _config.LoggingRules.Add(_rule);
 
                 if (LogManager.Configuration is null)

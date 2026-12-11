@@ -5061,6 +5061,62 @@ namespace
             extra_request_headers_.push_back({ std::move(name), std::move(value) });
         }
 
+#if defined(HSM_COLLECTOR_HTTP)
+        // One GET of `path` on this collector's server for the host (#2040; hsm_collector_server_get).
+        // A transport of its own for each call: it shares neither the kept connection nor the
+        // Cancel() of the data path, and a fetch is rare. The headers are those of every request.
+        hsm_result_t ServerGet(
+            const char* path,
+            size_t max_body_bytes,
+            hsm_server_get_response_callback_t on_response,
+            hsm_server_get_cancel_callback_t should_cancel,
+            void* user_data)
+        {
+            if (path == nullptr || on_response == nullptr || max_body_bytes == 0)
+                return SetError(HSM_RESULT_INVALID_ARGUMENT, "A server GET needs a path, a response callback and a body limit.");
+
+            const std::string relative(path);
+            const bool printable = std::all_of(relative.begin(), relative.end(), [](char c) { return c > ' ' && c < 0x7f; });
+            if (relative.empty() || relative.size() > 2048 || relative[0] != '/' || relative.compare(0, 2, "//") == 0 || !printable)
+                return SetError(HSM_RESULT_INVALID_ARGUMENT, "A server GET path starts with '/' and is at most 2048 printable ASCII characters without spaces.");
+
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (state_ == CollectorState::Disposed)
+                    return SetError(HSM_RESULT_INVALID_STATE, "Collector is disposed.");
+            }
+
+            // "<scheme>://<host>[:<port>]/api/sensors": the root is the address every route starts with.
+            std::string root = hsm::http::MakeEndpoints(server_address_, port_, allow_plaintext_transport_).connection_address;
+            const std::string routes = "/api/sensors";
+            if (root.size() >= routes.size() && root.compare(root.size() - routes.size(), routes.size(), routes) == 0)
+                root.erase(root.size() - routes.size());
+
+            std::vector<hsm::http::HttpHeader> headers = {
+                { "Key", access_key_ },
+                { "ClientName", client_name_ },
+            };
+            for (const auto& [hdr_name, hdr_value] : extra_request_headers_)
+                headers.push_back({ hdr_name, hdr_value });
+
+            hsm::http::GetLimits limits;
+            limits.max_body_bytes = max_body_bytes;
+            if (should_cancel != nullptr)
+                limits.should_cancel = [should_cancel, user_data] { return should_cancel(user_data); };
+
+            hsm::http::HttpTransport transport(request_timeout_ms_, /*verify_peer=*/!allow_untrusted_certificate_);
+            const auto response = transport.Get(root + relative, headers, limits);
+            if (response.body_too_large)
+                return SetError(HSM_RESULT_LIMIT_EXCEEDED, "GET " + relative.substr(0, relative.find('?')) + ": " + response.error + ".");
+            if (!response.transport_ok)
+                return SetError(HSM_RESULT_INTERNAL_ERROR, "GET " + relative.substr(0, relative.find('?')) + " failed: " + response.error + ".");
+
+            on_response(static_cast<int32_t>(response.status_code), response.body.data(), response.body.size(), user_data);
+            ClearError();
+            return HSM_RESULT_OK;
+        }
+#endif
+
         // Optional host override for the reported ".module/Collector version". Empty (default) ->
         // HSM_COLLECTOR_VERSION_STRING (the native collector's own version). A host must NOT set this
         // to its own application version: collector and host (e.g. the agent) are distinct products
@@ -10147,6 +10203,28 @@ hsm_result_t hsm_collector_set_extra_request_header(hsm_collector_t* collector, 
         return HSM_RESULT_INVALID_ARGUMENT;
     collector->impl->AddExtraRequestHeader(name, value);
     return HSM_RESULT_OK;
+}
+
+hsm_result_t hsm_collector_server_get(
+    hsm_collector_t* collector,
+    const char* path,
+    size_t max_body_bytes,
+    hsm_server_get_response_callback_t on_response,
+    hsm_server_get_cancel_callback_t should_cancel,
+    void* user_data)
+{
+    if (collector == nullptr || collector->impl == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+#if defined(HSM_COLLECTOR_HTTP)
+    return collector->impl->ServerGet(path, max_body_bytes, on_response, should_cancel, user_data);
+#else
+    (void)path;
+    (void)max_body_bytes;
+    (void)on_response;
+    (void)should_cancel;
+    (void)user_data;
+    return HSM_RESULT_INVALID_STATE;
+#endif
 }
 
 hsm_result_t hsm_collector_set_collector_version_override(hsm_collector_t* collector, const char* version)

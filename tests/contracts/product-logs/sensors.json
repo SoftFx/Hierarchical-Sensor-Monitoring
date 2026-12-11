@@ -1,0 +1,118 @@
+{
+  "maxSources": 100,
+  "periodSecs": 60,
+  "root": "Product logs",
+  "sensors": [
+    {
+      "aggregateData": true,
+      "description": "The Vector that ships this host's logs (the `HsmVector` service) runs and serves its metrics. Posted every minute by the HSM agent; a missing value turns the sensor to Timeout.",
+      "name": "Vector running",
+      "path": "Product logs/Vector running",
+      "ttlSecs": 300,
+      "type": "bool"
+    },
+    {
+      "description": "Bytes of complete lines in the log files Vector follows that the log store has not acknowledged yet (Vector's read position moves only on the store's 2xx). Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
+      "name": "Undelivered bytes",
+      "path": "Product logs/Undelivered bytes",
+      "type": "int",
+      "unit": 1
+    },
+    {
+      "alert": {
+        "destination": "fromParent",
+        "icon": "warning",
+        "kind": "instant",
+        "operation": "greaterThan",
+        "property": "value",
+        "repeat": "hourly",
+        "target": 3600,
+        "template": "[$product]$path: log lines waiting $value s for the log store"
+      },
+      "description": "How long the oldest lines of this host's log files have waited for the log store's acknowledgement, in seconds (0: nothing waits). Alert above 3600 s: the host keeps an undelivered file only for its storage class's retention, then deletes it (`Undelivered files deleted`), and this is where it shows first. Error, with what could not be seen in the comment, when the agent could not look at every followed file: the value then counts only the files it saw.",
+      "name": "Oldest undelivered",
+      "path": "Product logs/Oldest undelivered",
+      "type": "int",
+      "unit": 1011
+    },
+    {
+      "description": "Vector's errors in the last minute: component errors and requests to the log store that failed or were refused (each retry counts).",
+      "name": "Errors",
+      "path": "Product logs/Errors",
+      "type": "int",
+      "unit": 1100
+    },
+    {
+      "description": "Events Vector discarded in the last minute.",
+      "name": "Discarded events",
+      "path": "Product logs/Discarded events",
+      "type": "int",
+      "unit": 1100
+    },
+    {
+      "alert": {
+        "destination": "fromParent",
+        "icon": "error",
+        "kind": "instant",
+        "operation": "greaterThan",
+        "property": "value",
+        "repeat": "hourly",
+        "target": 0,
+        "template": "[$product]$path: $value log files deleted without delivery after their retention"
+      },
+      "description": "Log files deleted in the last minute without being delivered: kept for their storage class's retention (never less than the host policy's minRetentionSecs) and unchanged for longer, so the log store would no longer keep their lines either. Error, with the last file, its size, age and why it was not delivered in the comment, when above 0; the agent's log names every file. Alert above 0. `Oldest undelivered` warns long before.",
+      "name": "Undelivered files deleted",
+      "path": "Product logs/Undelivered files deleted",
+      "type": "int",
+      "unit": 1100
+    },
+    {
+      "alert": {
+        "destination": "fromParent",
+        "icon": "warning",
+        "kind": "instant",
+        "operation": "greaterThan",
+        "property": "value",
+        "repeat": "hourly",
+        "target": 0,
+        "template": "[$product]$path: Vector does not read $value log source(s) or container(s): $comment"
+      },
+      "description": "Log sources and containers Vector does not read now, each named in the comment with why: a source Vector keeps failing to read (its read errors grew by 10 or more at once, or in two passes in a row; a single error, such as one on a log rotation, counts only in Errors; its own log names the file or the reason), and a container whose log Docker cannot read (Docker answers with an error line, which Vector re-reads in a loop: the agent stops reading that container until it is recreated, its log file changes or the hold ends; Linux only). Status Ok; the source's own sensor is `error` with the same text. Alert above 0.",
+      "name": "Not read",
+      "path": "Product logs/Not read",
+      "type": "int",
+      "unit": 1100
+    },
+    {
+      "aggregateData": true,
+      "description": "The host configuration the server sent for this host's Vector: its version, and whether all of it is in effect (Error: a part was refused or Vector did not take it; the last good configuration keeps running).",
+      "name": "Configuration",
+      "path": "Product logs/Configuration",
+      "type": "string"
+    },
+    {
+      "aggregateData": true,
+      "description": "The other products this agent may serve: the products whose access keys the host's administrator added beside the agent's own key (`--add-product-key`), each checked against the server at start, every hour and when the file changes. `serves also: <product>, ...`, then `a key in <file> line N: <problem>` for a line that is not a key, a key the server refuses or one without canSendLogs (Error). No key is ever shown. No value while the host has no such file.",
+      "name": "Other products",
+      "path": "Product logs/Other products",
+      "type": "string"
+    }
+  ],
+  "source": {
+    "aggregateData": true,
+    "description": "The state of this log source on the host: `ok`; `repeated first line` (files start with the same line, Vector reads one of them); `deletion off` (its configuration does not let the agent tell delivered files); `line too long` (a line over max_line_bytes, which Vector discards: the file is not delivered and stays for its retention); `undelivered deleted` (the last deletion pass deleted an undelivered file after its retention); `not applied` (the server's configuration was refused); `error` (the agent could not look at its files, or Vector does not read it or one of its containers: see `Not read`). The comment names the file, the container or the reason.",
+    "folder": "Product logs/Sources",
+    "okState": "ok",
+    "states": [
+      "ok",
+      "repeated first line",
+      "deletion off",
+      "line too long",
+      "undelivered deleted",
+      "not applied",
+      "error"
+    ],
+    "type": "string"
+  },
+  "staleSecs": 90
+}
