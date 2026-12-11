@@ -1,6 +1,6 @@
 # Product Logs
 
-> You need HSMServer 3.46.10 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
+> You need HSMServer 3.46.12 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
 
 The log files of your applications, from all your hosts, end up in one place where you can search them. You say once, in HSM, what each application writes and how to read it. HSM then sets up the hosts.
 
@@ -290,7 +290,7 @@ Every product that reads logs also reads one folder by convention, the **convent
 The two folders above a file name its module and its kind. An application that writes there needs no row and no kind.
 
 - The agent deletes the files there once they are stored: see [When files are deleted](#when-files-are-deleted).
-- **If the agent serves more than one product, every one of them reads this folder**, and its lines are stored under each. Switch it off for all products but one: tab **Products**, **Own sources**, choose **the conventional root (change or switch off)**, click **Add source**, untick **Enabled**, click **Save sources**.
+- **If the agent serves more than one product, it reads this folder for its own product only** (server 3.46.12 or later). For another product use a folder of its own. If it must read this one, add it by hand: tab **Products**, **Own sources**, **the conventional root (change or switch off)**, **Add source**. Enter a mask for that product's modules, for example `billing/*/*`; without one the product gets the lines of every application that writes there.
 - Do not enter a folder below it as a module's folder.
 
 ### A folder the agent cleans up

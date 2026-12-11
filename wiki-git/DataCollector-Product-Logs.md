@@ -1,6 +1,6 @@
 # DataCollector Product Logs
 
-> You need HSMServer 3.46.10 or later and one of: HSMDataCollector `5.3.0-preview` (.NET), the native collector 0.19.0 (C, C++), the C++ wrapper 2.3.0; or a later version of it.
+> You need HSMServer 3.46.12 or later and one of: HSMDataCollector `5.3.0-preview` (.NET), the native collector 0.19.0 (C, C++), the C++ wrapper 2.3.0; or a later version of it.
 
 This page is for a developer whose application already has an HSM collector and writes log files. With one call the application tells HSM where its log files are and how to read them. The lines then appear in the log store under your product. How an administrator sets up the store and the hosts is on [Product Logs](Product-Logs).
 
