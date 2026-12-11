@@ -334,7 +334,7 @@ extern "C" {
         user_data: *mut c_void,
     ) -> hsm_result_t;
     /// One GET of `path` on the collector's server, with its address, TLS settings, key and
-    /// headers (#2040). Blocks for up to the request timeout. Since the native collector 0.17.0.
+    /// headers (#2040). Blocks for up to the request timeout. Since the native collector 0.20.0.
     pub fn hsm_collector_server_get(
         collector: *mut hsm_collector_t,
         path: *const c_char,

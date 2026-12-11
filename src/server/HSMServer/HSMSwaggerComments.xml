@@ -2482,12 +2482,15 @@
             for it.
             </summary>
         </member>
-        <member name="M:HSMServer.Model.Configuration.TelegramSettingsChanges.Save(HSMServer.ServerConfiguration.IServerConfig,HSMServer.Model.Configuration.TelegramSettingsViewModel,System.String,HSMServer.Core.Journal.JournalAppender)">
+        <member name="M:HSMServer.Model.Configuration.TelegramSettingsChanges.Save(HSMServer.ServerConfiguration.IServerConfig,HSMServer.Model.Configuration.TelegramSettingsViewModel,System.String,HSMServer.Core.Journal.JournalAppender,System.Func{System.Threading.Tasks.Task{System.String}})">
             <summary>
             The save of the settings page: the changes of the posted form, applied to the
             configuration and persisted, then journaled — the journal never precedes the
             write it records. Nothing is applied and nothing is journaled when nothing
-            changed.
+            changed. A save that clears the bot token stops the bot once both have landed
+            (#2100): with no token stored there is nothing for it to run on.
+            <paramref name="stopTheBot"/> is the bot's own stop; what it answers or throws is
+            logged and never fails the save, which has landed by then.
             </summary>
         </member>
         <member name="M:HSMServer.Model.Configuration.TelegramSettingsChanges.Between(HSMServer.ServerConfiguration.TelegramConfig,HSMServer.Model.Configuration.TelegramSettingsViewModel)">

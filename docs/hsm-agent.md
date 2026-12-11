@@ -121,7 +121,9 @@ instead of the installed agent's, and a copy cannot replace the binary the servi
   rights the administrator's token has to a process that runs as SYSTEM; where it has none,
   `SeDebugPrivilege` is switched on for that call alone. With neither — a token a policy stripped
   of that privilege — the command says so: the update goes on without the wait, and a version that
-  hangs is left running (exit 1). `--config <path>` selects the config as in every mode;
+  hangs is left running (exit 1). One `--update` at a time on a machine: a second one, started
+  while the first runs, exits with 1 and changes nothing. `--config <path>` selects the config as
+  in every mode;
   the service itself keeps reading `%ProgramData%\HSM Agent\config.json`.
 - The same version is "already up to date". An **older** version is installed only with
   `--update --allow-downgrade` (to take back a bad release: point the server at the older agent release

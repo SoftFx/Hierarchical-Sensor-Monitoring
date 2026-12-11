@@ -17,7 +17,7 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 19
+#define HSM_COLLECTOR_VERSION_MINOR 20
 #define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
@@ -763,22 +763,23 @@ hsm_result_t hsm_collector_get_registration_json(
     size_t index,
     const char** out_json);
 
-/* ---- The module's log folder (#2118, since 0.18.0) ------------------------------------------
+/* ---- The module's log folder (#2118, since 0.19.0) ------------------------------------------
    Names the folder this module (the `module` option) writes its logs to, so the HSM server can read
    them. The server keeps it per product (the access key's), host (the `computer_name` option; a
    collector without one names no host, and the server then reads the folder on every host of the
    product) and module. `folder` is an absolute folder of the host, sent as given (copied).
    - HSM_RESULT_INVALID_ARGUMENT: NULL collector, NULL or whitespace-only folder.
    - HSM_RESULT_INVALID_STATE: the collector has no module (empty or whitespace-only), or is disposed.
-   Every refusal is logged through the error channel (the logger and ".module/Collector errors") and
-   keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it
-   (after the Start's sensor registrations); a call while the collector is starting or running is also
-   sent on the next send cycle; a call while it is stopped is sent by the next Start. On the wire it is
-   a LogFolder command (/api/sensors/commands, or the session's `commands` frame), always in a request
-   of its own: a server that predates the command refuses it with 400, which is final and logged as an
-   error, and nothing else is lost with it. No answer or a 5xx is retried on the next send cycle
-   (only the latest folder waits). Callable from any thread, concurrently with Start and Stop; never
-   throws across the boundary. */
+   Every refusal is logged through the error channel (the logger and ".module/Collector errors", which
+   takes no values while the collector is stopped) and keeps the folder reported before. The last folder accepted is the one sent. Every Start sends it; a
+   call while the collector is starting goes with that Start, one while it is running is sent at once, one
+   while it is stopped is sent by the next Start. On the wire it is a LogFolder command (/api/sensors/commands, or the
+   session's `commands` frame), always in a request of its own, sent on a thread of its own: a server
+   that does not take it costs the report and nothing else. A refusal is final and logged as an error:
+   a 4xx (a server that predates the command answers 400), or the server's text for the module's node
+   in the body of a 200. No answer or a 5xx is retried after 15 s, then twice as long each time, up to 30 min, and logged once per status;
+   only the latest folder waits. Stop does not wait for a retry. Callable from any thread,
+   concurrently with Start and Stop; never throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
 
 /* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a
@@ -1176,7 +1177,7 @@ hsm_result_t hsm_collector_set_server_directive_handler(
     hsm_server_directive_callback_t callback,
     void* user_data);
 
-/* One GET on this collector's server (#2040, since 0.17.0): how a host fetches what a directive
+/* One GET on this collector's server (#2040, since 0.20.0): how a host fetches what a directive
    names (e.g. the agents' host log configuration) over the collector's own server address, TLS
    settings (peer and host verification unless allow_untrusted_server_certificate) and request
    timeout, with its access key ("Key"), "ClientName" and the extra request headers. `path` is

@@ -41,7 +41,7 @@ namespace HSMDataCollector.Client.HttpsClient
             }
         }
 
-        internal override async ValueTask HandleRequestResultAsync(HttpResponseMessage response, IEnumerable<CommandRequestBase> values, CancellationToken token)
+        internal override async ValueTask<IReadOnlyDictionary<string, string>> HandleRequestResultAsync(HttpResponseMessage response, IEnumerable<CommandRequestBase> values, CancellationToken token)
         {
             try
             {
@@ -57,11 +57,13 @@ namespace HSMDataCollector.Client.HttpsClient
                             var path = val.Path;
                             var hasError = errors.TryGetValue(path, out var error);
 
-                            if (hasError)
-                                _logger.Error($"Command request for {path} has been faulted. {error}.");
-                            else
+                            if (!hasError)
                                 _logger.Info($"Command request for {path} has been accepted.");
+                            else if (!(val is LogFolderRequest)) // LogFolderReporter says that one (#2118)
+                                _logger.Error($"Command request for {path} has been faulted. {error}.");
                         }
+
+                        return errors;
                     }
                     else
                     {
@@ -82,6 +84,8 @@ namespace HSMDataCollector.Client.HttpsClient
             catch (TaskCanceledException)
             {
             }
+
+            return null;
         }
 
         internal override async ValueTask HandleRequestResultAsync(HttpResponseMessage response, CommandRequestBase value, CancellationToken token)

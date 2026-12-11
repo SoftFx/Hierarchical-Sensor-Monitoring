@@ -313,6 +313,7 @@ namespace hsm::http
         if (cancelled_ || abandon.load())
         {
             failed.error = kCancelled;
+            failed.cancelled_unsent = true;
             return failed;
         }
         if (!up_)
@@ -338,11 +339,14 @@ namespace hsm::http
         // Gave up. The frame may be on the wire already, so its ack can still come: it must find
         // no one waiting, and after a timeout the session is reopened so that it cannot come at all.
         pending_.erase(id);
+        const size_t queued = outgoing_.size();
         outgoing_.erase(std::remove_if(outgoing_.begin(), outgoing_.end(), [id](const auto& entry) { return entry.first == id; }),
                         outgoing_.end());
         if (cancelled_ || abandon.load())
         {
             failed.error = kCancelled;
+            // Still queued: the session thread had not taken the frame.
+            failed.cancelled_unsent = outgoing_.size() != queued;
         }
         else
         {

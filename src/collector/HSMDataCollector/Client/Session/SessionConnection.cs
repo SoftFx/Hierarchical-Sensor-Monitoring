@@ -7,6 +7,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using HSMDataCollector.Core;
 using HSMDataCollector.Logging;
 
 namespace HSMDataCollector.Client.Session
@@ -345,11 +346,13 @@ namespace HSMDataCollector.Client.Session
         /// Sends {"id":..,"op":op,"body":body} and waits up to <paramref name="timeout"/> for its
         /// ack. Thread-safe; several requests may wait at once. A wait that times out ends the
         /// session: a late ack then cannot be taken for another request's, and the session is
-        /// opened again. Cancelling <paramref name="token"/> throws.
+        /// opened again. Cancelling <paramref name="token"/> throws, a <see cref="SendNotStartedException"/> when the
+        /// write of the frame had not begun.
         /// </summary>
         internal async Task<SessionAck> RequestAsync(string op, string body, TimeSpan timeout, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
+            if (token.IsCancellationRequested)
+                throw new SendNotStartedException(token);
 
             // One read: the socket and the reset signal of one and the same session.
             var session = _session;
@@ -375,7 +378,8 @@ namespace HSMDataCollector.Client.Session
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
-                    throw;
+                    // SendAsync heeds the token only until the write begins.
+                    throw new SendNotStartedException(token);
                 }
                 catch (Exception ex)
                 {

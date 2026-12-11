@@ -219,6 +219,10 @@ namespace HSMDataCollector.Client
         /// </summary>
         internal async ValueTask<HttpResponseMessage> SendRequestAsync(string uri, HttpContent stringContent, CancellationToken token, bool carriesValues = false)
         {
+            // From here on it is the HTTP client's, which does not say whether a cancelled request has left.
+            if (token.IsCancellationRequested)
+                throw new SendNotStartedException(token);
+
             CancellationToken pendingRequestsToken;
 
             lock (_tokenSourceLock)

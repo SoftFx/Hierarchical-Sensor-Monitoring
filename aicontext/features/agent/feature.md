@@ -296,6 +296,21 @@ names another server, or another key, updates from that server what the service 
      installs nothing: the staged file is removed (`StageDownloaded`).
      The staged file is held open, without sharing, until the service is stopped (`StagedFile`): a
      service started again meanwhile cannot delete it as a leftover.
+     Everything that changes anything is one at a time on a machine: the checks above and the
+     version fetch say what to do and change nothing, so they run with no lock held, and before
+     the download a lock file (`UpdateLock`, `update.lock` of the data directory) is taken and
+     held open, without sharing, to the end — a second `--update` is refused with exit 1 before
+     anything is changed. It would stage its binary
+     under the first one's swap — the staged file is let go of there — and stop the service under
+     its health gate, which reports a good version as failed and puts the previous one back. The
+     lock is deleted as its handle closes, so an update that died leaves nothing to be cleared,
+     and it lives in the data directory, whose access admits only SYSTEM and Administrators
+     (#1279): a lock any local user could create would let one unprivileged account hold it
+     forever and refuse every update with a claim that another update runs. A lock that cannot be
+     taken at all — a token the data directory keeps out, the directory gone — is refused as that,
+     with its error, and not taken for another update's. `--check-update` takes none: it changes
+     nothing, and is not serialized either — one run during an `--update` is served by whichever
+     binary is in place as its process starts, and reports that version.
   3. Stop the service through the SCM (`SERVICE_CONTROL_STOP`, the same graceful `RequestStop()` the
      agent always had) and wait for `STOPPED`, at most 60 s — and for the process of the service to
      exit: until it does, the previous process still holds the single-instance mutex, and a start in
@@ -321,7 +336,10 @@ names another server, or another key, updates from that server what the service 
      left to wait for. If the service does not get to `RUNNING`, stop it — asked for 15 s, again
      while it is still starting; a process still hung in `START_PENDING` when the time is up is ended,
      it failed the gate; one that is stopping gets 30 s more — put the previous binary back, remove
-     the failed one, and start the previous version again, from a start of the command, with up to
+     the failed one (it goes back to `hsm-agent.new.exe` and is removed from there; one that cannot
+     go there, the name being taken by a file something else holds, is overwritten by the previous
+     one instead — the removal it would get — and not reported as left behind), and start the
+     previous version again, from a start of the command, with up to
      three tries (each one stopped first when it does not come up; what was started on the last try is
      not stopped — it is the version the administrator had, and it may still come up). The gate
      passes the moment `SERVICE_RUNNING` is seen: a
@@ -1072,7 +1090,7 @@ reloaded an earlier state of `local`); the wait goes on for the reload of the ch
 back reports the version kept (the one in effect before), not an empty one. The rules are the Linux
 agent's 0.18.10: `linux-probe/feature.md` → the reload confirmation. No C++ change.
 
-0.9.11 (#2118 part 5b): the bundled native collector is 0.19.0, which adds `hsm_collector_report_log_folder_with_kinds`. The agent does not call it; nothing else in the agent changes.
+0.9.11 (#2118 part 5b): a newer bundled native collector, which adds `hsm_collector_report_log_folder_with_kinds`. The agent does not call it; nothing else in the agent changes.
 
 0.9.12 (#2118 part 6a, "one agent, many products"): the keys of other products this agent may serve.
 `%ProgramData%\HSM Agent\product-keys.txt` (beside `config.json`, so under the same SYSTEM and
@@ -1110,6 +1128,12 @@ read positions), and `Product logs/Other products` says what became of each prod
 agent's own files are tried first: a product that claims what Vector lets only one component have
 (an Event Log channel the own configuration reads) is refused, never the own configuration. The
 shared library is the Linux agent's 0.18.14.
+
+0.9.15 (#2034, master merged into the product logs branch): the bundled native collector is 0.20.0. It is
+master's 0.19.0, whose log folder report no longer holds back a registration (the agent reports no folder
+itself), plus `hsm_collector_server_get`, the GET the agent already used. From master's 0.6.9: one `--update`
+at a time on a machine, and a rollback that overwrites a failed binary it cannot move aside (both above).
+The shared library is the Linux agent's 0.18.15.
 
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
@@ -1266,9 +1290,10 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   the certificate and from one that would accept any. `ParseServerUrl` gives an `http://` address
   the same host and port as an `https://` one, and the config's port whatever port the address
   names (dropped, as the collector drops it; a bracketed IPv6 literal keeps its colons).
-- Windows-only tests of the update's core (#2026, same exe; 15 cases, `agent_apply_update_*`), through
+- Windows-only tests of the update's core (#2026, same exe; 16 cases, `agent_apply_update_*`), through
   the `ServiceControl` seam of #1812: `ApplyStagedUpdate` runs on a temp directory with an install
-  exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets.
+  exe ("old") and a staged one ("new"), against a scripted service whose every answer the test sets
+  and a hook into its health gate, for what happens on the machine meanwhile.
   The swap and the start on the new binary; nothing staged changes nothing (the service is neither
   stopped nor started); a service that does not stop is left as it is; a rename that fails starts the
   old binary again; a start that fails and a health gate that fails roll back with exit 2, the failed
@@ -1276,7 +1301,9 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   runs the exit code is 1 with what the service is doing then — "start it by hand" of one that is
   stopped, "still starting" of one that is; a service registered with another binary, or one
   that cannot be told, is refused before anything is touched; a new version that cannot be stopped is
-  not reported as rolled back (1, "may still be running"); a service stopped before the update is
+  not reported as rolled back (1, "may still be running"); a failed binary that cannot be moved
+  back to `hsm-agent.new.exe`, the name being held by another file meanwhile, is overwritten by the
+  previous one and not reported as left behind; a service stopped before the update is
   stopped again after the gate; one whose state cannot be read is left alone, nothing changed; one
   started again by something else in between is stopped and
   started once more; a rollback on a stopped service starts nothing.
@@ -1321,14 +1348,22 @@ stderr. The collector's own dedup window keeps a flapping server from spamming t
   `ERROR_INVALID_PARAMETER`; the refused right then: a token that holds `SeDebugPrivilege` — the
   elevated CI runner — gets the handle, and is refused it again once the call is over, so the
   privilege is not left on; a token without it — an unelevated run — is refused with
-  `ERROR_ACCESS_DENIED`. The DACL is put back, and the right is had plainly again.) With the
-  privilege asked for off instead of on, never switched off again, `enabled()` answering yes
-  whatever happened, a privilege the token lacks reported as had, the plain open skipped and the
-  error of a refused open lost, each fails unelevated. Not told apart unelevated: which error a
-  refused retry answers. Read, not tested: what `ScmServiceControl` says when it cannot wait for
-  the process or end it — that needs a running service this process may stop and a process it
-  cannot open; the manual scenario below checks that the line is absent on a machine where all
-  can be had.
+  `ERROR_ACCESS_DENIED`. The DACL is put back, and the right is had plainly again.) The CI
+  runner's token has `SeDebugPrivilege` switched on from the start — its first run there skipped,
+  the test's process being opened whatever the DACL said — so the test switches it off for its
+  case, and back on after. With on and off swapped, the privilege never switched back,
+  `switched()` answering yes whatever happened, a privilege the token lacks reported as switched,
+  the plain open skipped and the error of a refused open lost, each fails unelevated. Not told
+  apart unelevated: which error a refused retry answers. Read, not tested: what `ScmServiceControl`
+  says when it cannot wait for the process or end it — that needs a running service this process
+  may stop and a process it cannot open; the manual scenario below checks that the line is absent
+  on a machine where all can be had.
+- Windows-only test of one `--update` at a time (#2033, the PR's eleventh review: nothing kept two
+  apart between the stop and the swap): `agent_update_one_update_at_a_time`. A second `UpdateLock`
+  taken while one lives is `HeldByAnother`; let go of, it is `Taken` again, and nothing is left at
+  the name — the file is deleted as its handle closes. A lock whose directory is not there is
+  `NotTaken` with the open's error — not `HeldByAnother`, which would be read as another
+  `--update` running.
 - **CI build lane (W8):** `.github/workflows/agent-windows-build.yml` — windows-latest, vcpkg curl,
   configures + builds `src/agent` Release with warnings-as-errors, runs the agent's `ctest` (the whole
   suite, the Windows-only tests of this section included), and uploads

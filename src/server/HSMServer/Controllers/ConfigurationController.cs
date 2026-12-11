@@ -151,16 +151,25 @@ namespace HSMServer.Controllers
         }
 
         [HttpPost]
-        public IActionResult SaveTelegramSettings(TelegramSettingsViewModel settings)
+        public async Task<IActionResult> SaveTelegramSettings(TelegramSettingsViewModel settings)
         {
             if (ModelState.IsValid)
             {
-                var changes = TelegramSettingsChanges.Save(config, settings, GetUserName(), _journal);
+                var changes = await TelegramSettingsChanges.Save(config, settings, GetUserName(), _journal, _telegramBot.StopBotAsync);
 
                 if (changes.Count == 0)
                     _logger.Warn("SaveTelegramSettings: no changes detected");
                 else
                     _logger.Info($"SaveTelegramSettings: {TelegramSettingsChanges.Describe(changes, GetUserName())}");
+
+                // The page is drawn again from this answer: it shows the settings as they were
+                // saved, not as they were typed. A field is drawn from what the post put into
+                // the model state first, so the typed values are taken out of it.
+                var saved = TelegramBotSettings.Of(settings);
+                settings.BotName = saved.BotName;
+                settings.BotToken = saved.BotToken;
+                ModelState.Remove(nameof(TelegramSettingsViewModel.BotName));
+                ModelState.Remove(nameof(TelegramSettingsViewModel.BotToken));
             }
 
             return PartialView("_Telegram", settings);

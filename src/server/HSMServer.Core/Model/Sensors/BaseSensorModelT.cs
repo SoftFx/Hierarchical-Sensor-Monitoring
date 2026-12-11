@@ -448,11 +448,12 @@ namespace HSMServer.Core.Model
                     }
 
                     // Both modes: From feeds decisions, not just display — KeepHistory
-                    // retention fires on TimeIsUp(From), and only Cut restores the true
-                    // oldest-row time after a failed load left From at MinValue. Accepted
-                    // race: this bare _from write can interleave with ClearSensorHistory's
-                    // Cut(to) (no shared lock); the worst case is the displayed From reverting
-                    // past a just-completed clear — display-range only, no data effect.
+                    // retention clears from From when it lies before its cutoff, and only
+                    // Cut restores the true oldest-row time after a failed load left From
+                    // at MinValue. Accepted race: this bare _from write can interleave with
+                    // ClearSensorHistory's Cut(to) (no shared lock); the worst case is the
+                    // displayed From reverting past a just-completed clear — display-range
+                    // only, no data effect.
                     if (first != null)
                         Storage.Cut(first.Time);
                 }

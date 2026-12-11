@@ -12,7 +12,7 @@ endif()
 
 # VERSION tracks the C ABI semver (HSM_COLLECTOR_VERSION_* in include/hsm_collector/hsm_collector.h);
 # keep the two in sync. It feeds the find_package(hsm_collector x.y) version check (#1100).
-project(HsmCollectorNative VERSION 0.19.0 LANGUAGES CXX)
+project(HsmCollectorNative VERSION 0.20.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Target topology (epic #1093 / issue #1095 §1 — "core lib / C ABI lib / C++
@@ -783,12 +783,19 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_recovery_log_credits_only_retried_registrations
         COMMAND hsm_collector_tests native_http_recovery_log_credits_only_retried_registrations
     )
-    # A module's log folder (#2118 part 4): a request of its own after the registrations; 4xx final, 5xx retried.
+    # A module's log folder (#2118 part 4): a request of its own after the registrations, on a thread of its
+    # own; a 4xx is final, a 5xx or no answer is retried with growing pauses and holds nothing else.
     add_test(NAME native_http_log_folder_report_goes_alone_after_registrations
         COMMAND hsm_collector_tests native_http_log_folder_report_goes_alone_after_registrations
     )
     add_test(NAME native_http_log_folder_refusal_is_final_and_logged
         COMMAND hsm_collector_tests native_http_log_folder_refusal_is_final_and_logged
+    )
+    add_test(NAME native_http_unanswered_log_folder_holds_nothing
+        COMMAND hsm_collector_tests native_http_unanswered_log_folder_holds_nothing
+    )
+    add_test(NAME native_http_log_folder_retry_delays_match_net
+        COMMAND hsm_collector_tests native_http_log_folder_retry_delays_match_net
     )
     add_test(NAME native_http_log_folder_is_retried_after_5xx
         COMMAND hsm_collector_tests native_http_log_folder_is_retried_after_5xx
@@ -799,6 +806,23 @@ if(HSM_COLLECTOR_HTTP)
     )
     add_test(NAME native_session_log_folder_report_is_a_commands_frame_of_its_own
         COMMAND hsm_collector_tests native_session_log_folder_report_is_a_commands_frame_of_its_own
+    )
+    # A report made while the collector starts: launched by Start, once the session exists and the registrations
+    # were posted. The two session cases are for a ThreadSanitizer build with HTTP.
+    add_test(NAME native_session_log_folder_report_from_the_starting_callback_arrives_once
+        COMMAND hsm_collector_tests native_session_log_folder_report_from_the_starting_callback_arrives_once
+    )
+    add_test(NAME native_session_log_folder_reports_from_another_thread_while_starting_and_stopping
+        COMMAND hsm_collector_tests native_session_log_folder_reports_from_another_thread_while_starting_and_stopping
+    )
+    add_test(NAME native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations
+        COMMAND hsm_collector_tests native_http_log_folder_report_from_the_starting_callback_goes_after_the_registrations
+    )
+    add_test(NAME native_transports_say_whether_a_cancelled_request_left
+        COMMAND hsm_collector_tests native_transports_say_whether_a_cancelled_request_left
+    )
+    add_test(NAME native_session_log_folder_report_right_before_a_stop_arrives_once
+        COMMAND hsm_collector_tests native_session_log_folder_report_right_before_a_stop_arrives_once
     )
 endif()
 

@@ -15,11 +15,14 @@ namespace HSMDataCollector.Core
         /// Reports the log folder of this collector's module (<see cref="CollectorOptions.Module"/>) on this computer
         /// (<see cref="CollectorOptions.ComputerName"/>) to the HSM server, which keeps it per product, host and module and
         /// shows it on the product's logs page. HSM reads the folder only on a host whose agent allows it (the host's own
-        /// list of folders) and only the files the product type's kinds of the module name.
+        /// list of folders) and only the files the product type's kinds of the module name. Needs an HSM server that takes
+        /// log folder reports: later than 3.46.0.
         /// <para>
         /// The folder is sent at every Start and, while the collector starts or runs, at once; the last folder reported
-        /// wins. It goes in a request of its own: a server that does not know the report refuses it, which is logged, and
-        /// nothing else is lost.
+        /// wins. It goes in a request of its own, apart from the registrations and the values: a server that does not take
+        /// it costs the report and nothing else. A 4xx (the answer of a server that does not know the report) is final and
+        /// logged. After a 5xx or no answer the report is sent again in 15 s, then twice as long each time, up to 30 min,
+        /// and each status is logged once. Stop does not wait for a retry; the next Start sends the folder again.
         /// </para>
         /// <para>
         /// Which host reads the folder follows <see cref="CollectorOptions.ComputerName"/>: the host whose name equals it
@@ -55,8 +58,7 @@ namespace HSMDataCollector.Core
         /// <see cref="LogKindDeclaration.Vrl"/> is sent empty, a null one as null (none).
         /// </para>
         /// <para>
-        /// The server stores and shows the declared kinds; it reads the module's files through them from the version that
-        /// composes them. A server before HSMSensorDataObjects 3.5.0 ignores them and takes the folder. Never throws (an
+        /// The server stores and shows the declared kinds and reads the module's files through them. Never throws (an
         /// enumeration of <paramref name="kinds"/> that throws refuses the call). May be called from any thread, in any state
         /// of the collector.
         /// </para>
