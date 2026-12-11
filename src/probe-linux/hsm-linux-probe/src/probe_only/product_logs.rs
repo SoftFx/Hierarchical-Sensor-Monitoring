@@ -14,6 +14,14 @@
 //! reads it every minute and posts it. A status that is missing, unreadable or older than three
 //! helper passes is one WARN per outage and nothing is posted, so `Vector running` turns to
 //! Timeout.
+//!
+//! # The host's name
+//!
+//! By default the probe names no computer (its sensors sit directly under the module), so the
+//! server cannot tell which host ships the logs. [`HOST`] tells it (#2118): this probe's own
+//! sensor, not the crate's, since the Windows agent has its computer name in every path. It does
+//! not need the status and is posted every pass, before it: the host is named while the helper is
+//! away, and a server that lost the value has it again a minute later.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +33,7 @@ use hsm_collector::{
     SensorOptions, SensorStatus, StringSensor,
 };
 use hsm_linux_probe_io::clock::monotonic_ns;
+use hsm_linux_probe_logs::host_config::this_host_names;
 use hsm_linux_probe_logs::sensors::{
     self, oldest_undelivered_description, path, source_path, Readings, CONFIGURATION,
     CONFIGURATION_DESCRIPTION, DISCARDED_EVENTS, DISCARDED_EVENTS_DESCRIPTION, ERRORS,
@@ -46,6 +55,13 @@ pub use hsm_linux_probe_logs::sensors::{OLDEST_ALERT_SECS, ROOT};
 /// The helper's status (`hsm_linux_probe_logs::status`).
 pub const STATUS: &str = hsm_linux_probe_logs::status::DEFAULT_PATH;
 pub use hsm_linux_probe_logs::service::HELPER_UNIT;
+
+/// The sensor with this host's name, beside `Configuration` (the server's
+/// `HostLogConfigurationService.ReportHost`).
+pub const HOST: &str = "Host";
+const HOST_DESCRIPTION: &str =
+    "The name of this host, as its log lines carry it in `host`: the server shows it as the host \
+     that ships the product's logs. Posted every minute; no value when the name cannot be read.";
 
 /// The collector's status of a reading's.
 fn collector_status(status: sensors::SensorStatus) -> SensorStatus {
@@ -78,10 +94,12 @@ pub fn register<'c>(
     Some(Box::new(ProductLogs {
         collector,
         status_path: status.to_path_buf(),
+        host_names: this_host_names,
         delivery,
         baselines: Baselines::default(),
         sensors: Sensors::default(),
         failures: FailureLog::default(),
+        host_failures: FailureLog::default(),
         cap_logged: false,
     }))
 }
@@ -148,6 +166,7 @@ impl Baselines {
 
 #[derive(Default)]
 struct Sensors<'c> {
+    host: Option<StringSensor<'c>>,
     running: Option<BoolSensor<'c>>,
     undelivered: Option<IntSensor<'c>>,
     oldest: Option<IntSensor<'c>>,
@@ -162,17 +181,41 @@ struct Sensors<'c> {
 struct ProductLogs<'c> {
     collector: &'c Collector,
     status_path: PathBuf,
+    /// This host's names, the full one first; injectable for tests.
+    host_names: fn() -> Vec<String>,
     /// What the probe hands the helper (`log_configuration`), shown in `Configuration`.
     delivery: Option<SharedDelivery>,
     baselines: Baselines,
     sensors: Sensors<'c>,
     failures: FailureLog,
+    host_failures: FailureLog,
     cap_logged: bool,
 }
 
 const WHAT: &str = "product logs";
 
 impl ProductLogs<'_> {
+    /// Posts [`HOST`]: the full host name, the one Vector's `get_hostname()` gives.
+    fn post_host(&mut self) -> Result<(), String> {
+        let name = (self.host_names)()
+            .into_iter()
+            .next()
+            .ok_or("the host name is empty or cannot be read")?;
+        if self.sensors.host.is_none() {
+            let options = SensorOptions::default()
+                .with_aggregate_data(true)
+                .with_description(HOST_DESCRIPTION);
+            let sensor = self.collector.string_sensor(&path(HOST), &options);
+            self.sensors.host = Some(sensor.map_err(|error| error.to_string())?);
+        }
+        if let Some(sensor) = &self.sensors.host {
+            sensor
+                .add_with(&name, SensorStatus::Ok, None)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn read(&self, now_ns: u64) -> Result<Status, String> {
         let text = std::fs::read_to_string(&self.status_path).map_err(|error| {
             format!(
@@ -475,6 +518,11 @@ impl Source for ProductLogs<'_> {
     }
 
     fn sample(&mut self, logger: &Logger) {
+        let what = path(HOST);
+        match self.post_host() {
+            Ok(()) => self.host_failures.succeeded(logger, &what),
+            Err(error) => self.host_failures.failed(logger, &what, &error),
+        }
         match self.read(monotonic_ns()) {
             Ok(status) => {
                 let delivery = self
@@ -498,6 +546,7 @@ impl Source for ProductLogs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hsm_linux_probe_logs::host_config::linux_host_names;
     use hsm_linux_probe_logs::status::{
         ConfigurationStatus, LagStatus, SourceState, SourceStatus, VectorStatus,
     };
@@ -529,21 +578,76 @@ mod tests {
         status
     }
 
+    fn source<'c>(
+        collector: &'c Collector,
+        status_path: &Path,
+        host_names: fn() -> Vec<String>,
+    ) -> ProductLogs<'c> {
+        ProductLogs {
+            collector,
+            status_path: status_path.to_path_buf(),
+            host_names,
+            delivery: None,
+            baselines: Baselines::default(),
+            sensors: Sensors::default(),
+            failures: FailureLog::default(),
+            host_failures: FailureLog::default(),
+            cap_logged: false,
+        }
+    }
+
+    /// The values of `Product logs/Host` after two passes without the helper's status.
+    fn posted_hosts(host_names: fn() -> Vec<String>) -> Vec<String> {
+        let collector = crate::probe_only::docker::tests::test_collector();
+        let logger = Logger::new(Level::Error, None);
+        let status = Path::new("/nonexistent/status.json");
+        let mut source = source(&collector, status, host_names);
+        collector.start().unwrap();
+        source.sample(&logger);
+        source.sample(&logger);
+        collector.stop().unwrap();
+        let is_host = |json: &serde_json::Value| json["Path"] == ".probe/Product logs/Host";
+        let registered = collector
+            .registrations()
+            .iter()
+            .filter(|json| is_host(&serde_json::from_str(json).unwrap()))
+            .count();
+        let posted: Vec<String> = collector
+            .sent_payloads()
+            .iter()
+            .flat_map(|json| match serde_json::from_str(json).unwrap() {
+                serde_json::Value::Array(values) => values,
+                value => vec![value],
+            })
+            .filter(is_host)
+            .map(|value| value["Value"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(registered, usize::from(!posted.is_empty()));
+        posted
+    }
+
+    /// #2118: the host is named at every pass, also while the helper's status is away, by the name
+    /// Vector stamps into `host` (the full one, not its first label).
+    #[test]
+    fn the_host_name_is_posted_every_pass_without_the_helper() {
+        assert_eq!(
+            posted_hosts(|| linux_host_names("app-1.example.com")),
+            ["app-1.example.com", "app-1.example.com"]
+        );
+    }
+
+    #[test]
+    fn a_host_without_a_name_posts_none() {
+        assert!(posted_hosts(|| linux_host_names("")).is_empty());
+    }
+
     #[test]
     fn a_stale_or_missing_status_is_not_read() {
         let dir = std::env::temp_dir().join(format!("hsm-product-logs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("status.json");
         let collector = crate::probe_only::docker::tests::test_collector();
-        let source = ProductLogs {
-            collector: &collector,
-            status_path: file.clone(),
-            delivery: None,
-            baselines: Baselines::default(),
-            sensors: Sensors::default(),
-            failures: FailureLog::default(),
-            cap_logged: false,
-        };
+        let source = source(&collector, &file, Vec::new);
         assert!(source.read(1_000).is_err(), "missing");
         let mut written = status(1, true);
         written.mono_ns = 1_000_000_000;

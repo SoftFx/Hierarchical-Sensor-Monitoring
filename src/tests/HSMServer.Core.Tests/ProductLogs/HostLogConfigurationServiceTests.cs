@@ -997,6 +997,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private const string OtherProducts = "Product logs/Other products";
         private const string Configuration = "Product logs/Configuration";
+        private const string HostName = "Product logs/Host";
 
         private static readonly LogModuleFolder[] ApiFolder = [new() { Module = "Api", Folder = "/var/log/billing/api" }];
 
@@ -1083,6 +1084,66 @@ namespace HSMServer.Core.Tests.ProductLogs
             ], Rows(hosts, billing));
         }
 
+        // A Linux agent has no computer name in its path by default and says its host's name in its report folder.
+        [Theory]
+        [InlineData(".probe", "app-1.example.com", "app-1.example.com")]
+        [InlineData(".probe", null, null)]
+        [InlineData(".probe", "", null)]
+        [InlineData(".probe", "Payroll: applied", null)]
+        [InlineData(".probe", "app 1", null)]
+        [InlineData(".probe", "db-1/.probe", null)]
+        // The computer name of the path wins.
+        [InlineData("db-1/.probe", "app-1.example.com", "db-1")]
+        public async Task AHostIsNamed_ByItsPath_ElseByWhatItsAgentSaysOfIt(string agent, string said, string expected)
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var other = await AddProductAsync(logs, type);
+            var (own, shared, foreign) = (AddKey(billing, LogKey), AddKey(infra, LogKey), AddKey(other, LogKey));
+
+            // Names elsewhere: at the agent's module, below its report folder, and of an agent that does not ship this product.
+            foreach (var (key, product) in new[] { (own, billing), (shared, infra), (foreign, other) })
+            {
+                await AddValueAsync(key, product, $"{agent}/Host", "elsewhere-1");
+                await AddValueAsync(key, product, "Host", "elsewhere-2");
+                await AddValueAsync(key, product, $"{agent}/Product logs/Sources/Host", "elsewhere-3");
+                await AddValueAsync(key, product, $"other-agent/{HostName}", "elsewhere-4");
+            }
+
+            async Task ReportAsync(AccessKeyModel key, ProductModel product, string path, string text)
+            {
+                await AddValueAsync(key, product, $"{agent}/{path}", text);
+                if (said is not null)
+                    await AddValueAsync(key, product, $"{agent}/{HostName}", said);
+            }
+
+            // Through another product's agent, then through its own.
+            await ReportAsync(shared, infra, OtherProducts, $"serves also: {billing.DisplayName}; {billing.DisplayName}: nothing to send");
+            Assert.Equal([expected], Rows(hosts, billing).Select(r => r.Host));
+
+            await ReportAsync(own, billing, Configuration, $"{Composed(hosts, billing).Version} applied");
+            Assert.Equal(expected, Assert.Single(hosts.GetStates(billing.Id).Hosts).Name);
+            Assert.Equal(expected is null ? [null, null] : [expected], Rows(hosts, billing).Select(r => r.Host));
+        }
+
+        [Fact]
+        public async Task AHostNameLongerThanAHostName_IsNotTaken()
+        {
+            var (logs, hosts) = CreateServices();
+            var billing = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(billing, LogKey);
+            await AddValueAsync(key, billing, $".probe/{Configuration}", "00000000000000a1 applied");
+
+            foreach (var length in new[] { 253, 254 })
+            {
+                var name = new string('a', length);
+                await AddValueAsync(key, billing, $".probe/{HostName}", name);
+                Assert.Equal([length == 253 ? name : null], Rows(hosts, billing).Select(r => r.Host));
+            }
+        }
+
         [Fact]
         public async Task ASharedHost_IsFoundAfterARename_AndGoesSilentWithItsAgent()
         {
@@ -1153,6 +1214,38 @@ namespace HSMServer.Core.Tests.ProductLogs
             var rows = hosts.GetProductHosts(hosts.GetStates(billing.Id), ApiFolder).Select(h => h with { RefusedFolders = ["/var/log/billing/worker"] }).ToList();
             var other = ModuleLogStates.Of(logs.GetProduct(billing.Id).Value.Model, logs.GetProductType(type).Value, hosts.GetStates(billing.Id), rows).Single();
             Assert.Equal((ModuleLogState.Waiting, "shared-1: event: another folder of this product is not allowed there; this one is not confirmed yet."), (other.State, other.Detail));
+        }
+
+        // A module reported from one host (#2118 part 4) is spoken for by the Linux agent that says it runs there: by its full
+        // name or that name's first label, what a .NET collector on that host reports.
+        [Theory]
+        [InlineData("app-1.example.com", "app-1.example.com", true)]
+        [InlineData("APP-1", "app-1.example.com", true)]
+        [InlineData("app-1", "app-1", true)]
+        [InlineData("app-1.example", "app-1.example.com", false)]
+        [InlineData("app-2", "app-1.example.com", false)]
+        [InlineData("app-1", null, false)]
+        public async Task AReportedRow_AgreesWithTheSharedLinuxAgentThatSaysItsHost(string reportedFrom, string said, bool isRead)
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            Assert.True(logs.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "event", Mask = "*.log" }] }], [], null, Admin).Success);
+            var billing = await AddProductAsync(logs, type);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+            Assert.Null(logs.ReportModuleFolder(billing.Id, reportedFrom, "Api", "/var/log/billing/api", InitiatorInfo.AsCollector("api-key", false)));
+
+            await AddValueAsync(key, infra, $".probe/{OtherProducts}",
+                $"serves also: {billing.DisplayName}; {billing.DisplayName}: applied {Composed(hosts, billing, variant: HostConfigurationVariant.Additional).Version}");
+            if (said is not null)
+                await AddValueAsync(key, infra, $".probe/{HostName}", said);
+
+            var model = logs.GetProduct(billing.Id).Value.Model;
+            var states = hosts.GetStates(billing.Id);
+            var row = ModuleLogStates.Of(model, logs.GetProductType(type).Value, states, hosts.GetProductHosts(states, model.ModuleFolders)).Single();
+
+            Assert.Equal(isRead ? ModuleLogState.Read : ModuleLogState.Waiting, row.State);
+            Assert.Equal(isRead ? [said] : [], row.Kinds.Single().Hosts.Select(h => h.Host));
         }
 
 

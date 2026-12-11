@@ -834,7 +834,7 @@ Modules:
     counter above the old one (Codex re-review). At most 4 096 series have a baseline. The metric filter
     already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
     fake Docker API (`tests/vector_host.rs`):
-    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="a864bf6c3b0f…",error_type="parser_failed",stage="processing"}`.
+    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="5d20c97e41ab…",error_type="parser_failed",stage="processing"}`.
   - *State* (`report::NotReadJudge`). A source is one Vector does not read when a series of its
     read errors (source, kind, container) grew by 10 or more in one pass, or grew in two passes in
     a row (PR #2113 review). A single routine error — one `parser_failed` on a json-file rotation,
@@ -889,10 +889,21 @@ Modules:
   `Configuration` (String, Error
   when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100; `undelivered
   deleted` until the next deletion pass). A status older
-  than 90 s posts nothing. A counter whose post failed (registration or add) keeps its increments: it
+  than 90 s posts nothing but `Host`. A counter whose post failed (registration or add) keeps its increments: it
   stays measured from the status it was measured from then, so the next good post carries the failed
   interval too, while a counter that was posted moves on (rule 8; per counter, the same as the Windows
   agent's `PostBaselines`); a stale or unreadable status resets both.
+- **`Host`** (String, since 0.18.16, #2118; no alert): the host's name, so the server's card of a
+  product's hosts can name this one although the probe has no computer name in its path. The first of
+  `host_config::this_host_names()`: the full `gethostname`, what Vector's `get_hostname()` stamps
+  into `host` of each line and the helper compares a source's `host` with. Posted every 60 s with the
+  others but before the status is read, so also while the helper is away, and a server that lost the
+  value has it again within a minute; equal values aggregate into one. An empty or unreadable name
+  posts nothing, logged once. The unit's `ProtectHostname=yes` gives the probe its own copy of the
+  name, as it does Vector: after a rename of the host each shows the new one once restarted. It is the
+  probe's own sensor, not in the table shared with the Windows agent, which has its computer name in
+  every path. Two hosts on one product's key overwrite it, like every other sensor (one product per
+  host).
 - **Fetch and handover (part L3).** With `productLogs.enabled` the probe states `X-Agent-Version`
   (its own version) and `X-Agent-Platform: linux` on every request to the server (before Start,
   `hsm_collector_set_extra_request_header`), which is what makes the server send it directives at

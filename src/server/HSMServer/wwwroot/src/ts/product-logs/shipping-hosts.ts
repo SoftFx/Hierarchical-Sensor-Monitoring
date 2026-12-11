@@ -39,7 +39,7 @@ function row(host: ShippingHost): HTMLTableRowElement {
 
     return el('tr', { attrs: { 'data-pl-shipping-host': host.host ?? '' } },
         host.host ? el('td', { className: 'text-break', text: host.host })
-            : el('td', { className: 'text-muted', text: 'Unnamed host', attrs: { title: 'The agent on it reports no computer name.' } }),
+            : el('td', { className: 'text-muted', text: 'Unnamed host', attrs: { title: 'The agent on it does not say its host name.' } }),
         el('td', {}, el('span', { className: `badge ${color}`, text: name })),
         el('td', { className: 'small', text: host.text }),
         reported);

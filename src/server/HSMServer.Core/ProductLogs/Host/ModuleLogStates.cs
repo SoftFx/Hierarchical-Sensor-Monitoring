@@ -205,7 +205,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
                     if (entry is { Included: true })
                         foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
-                                     (row.Host is null ? h.Platform == platform : string.Equals(row.Host, h.Host, StringComparison.OrdinalIgnoreCase) && (h.Platform ?? platform) == platform)))
+                                     (row.Host is null ? h.Platform == platform : IsHost(row.Host, h.Host, platform) && (h.Platform ?? platform) == platform)))
                         {
                             var applied = host.State == ProductLogHostState.Applied;
 
@@ -233,5 +233,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return result;
         }
+
+        // The agents' own comparison (host_config.rs): a Linux host is also its name's first label, which is what a .NET
+        // collector there reports as its computer name.
+        private static bool IsHost(string reported, string host, HostPlatform platform) =>
+            string.Equals(reported, host, StringComparison.OrdinalIgnoreCase) ||
+            platform == HostPlatform.Linux && string.Equals(reported, host?.Split('.')[0], StringComparison.OrdinalIgnoreCase);
     }
 }
