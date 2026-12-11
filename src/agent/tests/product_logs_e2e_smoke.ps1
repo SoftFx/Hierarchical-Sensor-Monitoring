@@ -501,8 +501,10 @@ try {
     Wait-Until "the Application event '$event' in the store" 150 {
         # Only new events are read, so one is written every 10 s until the subscription has started.
         if ($sent % 10 -eq 0) {
-            eventcreate /T ERROR /ID 900 /L APPLICATION /SO HsmE2ESmoke /D "$event" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "eventcreate failed ($LASTEXITCODE)" }
+            # Windows refused the first write once ("Access is denied", CI run 48814916080); why is not known. A refused
+            # write is written again like an unread one; if none gets through, the wait ends in its own error.
+            $said = eventcreate /T ERROR /ID 900 /L APPLICATION /SO HsmE2ESmoke /D "$event" 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Host "eventcreate failed ($LASTEXITCODE), written again in 10 s: $said" }
         }
         $script:sent++
         Read-Jsonl 'sink.jsonl' | Where-Object { ($_.line | ConvertTo-Json -Compress -Depth 6) -match [regex]::Escape($event) } | Select-Object -First 1
