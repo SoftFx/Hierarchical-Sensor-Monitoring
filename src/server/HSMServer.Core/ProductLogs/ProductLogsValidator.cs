@@ -1,3 +1,4 @@
+using HSMCommon.Extensions;
 using HSMServer.Core.ProductLogs.Vrl;
 using System;
 using System.Collections.Generic;
@@ -26,7 +27,6 @@ namespace HSMServer.Core.ProductLogs
         public const int MaxClassRoutes = 200;
         public const int MaxTableEntries = 1000;
         public const int MaxPatternLength = 2000;
-        public const int MaxTextLength = 4000;
 
         // The budget of the rules one host runs (the masking rules of all types and one product type): every regular
         // expression is compiled by Vector on every host of the type.
@@ -136,14 +136,14 @@ namespace HSMServer.Core.ProductLogs
         /// it matches (<see cref="KnownIds"/>), or a new one. For a product type the convention sources cannot be listed
         /// (they are a product's).
         /// </summary>
-        public static IReadOnlyList<LogSource> NormalizeSources(IReadOnlyList<LogSource> sources, bool ofType, Errors errors, string prefix = "sources",
+        public static IReadOnlyList<LogSource> NormalizeSources(IReadOnlyList<LogSource> sources, bool ofType, Errors errors,
             IReadOnlyList<LogSource> existing = null)
         {
             sources ??= [];
 
             if (sources.Count > MaxSources)
             {
-                errors.Add(prefix, $"At most {MaxSources} sources.");
+                errors.Add("sources", $"At most {MaxSources} sources.");
                 return sources;
             }
 
@@ -153,7 +153,7 @@ namespace HSMServer.Core.ProductLogs
 
             for (var i = 0; i < sources.Count; i++)
             {
-                var key = $"{prefix}[{i}]";
+                var key = $"sources[{i}]";
                 var source = sources[i];
 
                 if (source is null)
@@ -164,10 +164,7 @@ namespace HSMServer.Core.ProductLogs
 
                 var id = !string.IsNullOrEmpty(source.Id) ? source.Id : known.TryGetValue(i, out var kept) ? kept : Guid.NewGuid().ToString("N");
 
-                if (!SourceIdRegex().IsMatch(id))
-                    errors.Add($"{key}.id", "The id must be 1 to 128 letters, digits, '_', '.', ':' or '-'.");
-                else if (!ids.Add(id))
-                    errors.Add($"{key}.id", $"The id '{id}' is used by another source of the list.");
+                CheckId(id, $"{key}.id", ids, "source", errors);
 
                 var isConvention = LogSource.IsConventionId(id);
 
@@ -259,23 +256,13 @@ namespace HSMServer.Core.ProductLogs
         {
             var named = source.Kind is LogSourceKind.Folder or LogSourceKind.WindowsEventLog or LogSourceKind.Journal;
 
-            if (named && !isConvention)
-            {
-                CheckModuleName(source.Module, $"{key}.module", errors, required: true);
-                CheckModuleName(source.LogKind, $"{key}.logKind", errors, required: true);
-            }
-            else
-            {
-                CheckModuleName(source.Module, $"{key}.module", errors, required: false);
-                CheckModuleName(source.LogKind, $"{key}.logKind", errors, required: false);
-            }
+            CheckModuleName(source.Module, $"{key}.module", errors, required: named && !isConvention);
+            CheckModuleName(source.LogKind, $"{key}.logKind", errors, required: named && !isConvention);
 
-            if (source.Kind != LogSourceKind.Folder)
-            {
-                if (source.Path is not null || source.Include is not null || source.Exclude is not null || source.DeleteUploaded ||
-                    source.FingerprintLines is not null || source.SkipHeaderLines is not null)
-                    errors.Add(key, "Path, masks, exclusions, deletion and fingerprint settings belong to a folder source.");
-            }
+            if (source.Kind != LogSourceKind.Folder &&
+                (source.Path is not null || source.Include is not null || source.Exclude is not null || source.DeleteUploaded ||
+                 source.FingerprintLines is not null || source.SkipHeaderLines is not null))
+                errors.Add(key, "Path, masks, exclusions, deletion and fingerprint settings belong to a folder source.");
 
             if (source.Kind != LogSourceKind.WindowsEventLog && (source.Channels is not null || source.EventFilter is not null))
                 errors.Add(key, "Channels and an event filter belong to a Windows Event Log source.");
@@ -337,7 +324,7 @@ namespace HSMServer.Core.ProductLogs
                     if (HasSecretReference(source.EventFilter))
                         errors.Add($"{key}.eventFilter", SecretReferenceProblem);
                     else if (source.EventFilter is not null && Host.HostConfigurationSchema.CheckEventQuery(source.EventFilter) is { } badQuery)
-                        errors.Add($"{key}.eventFilter", char.ToUpperInvariant(badQuery[0]) + badQuery[1..] + ".");
+                        errors.Add($"{key}.eventFilter", badQuery.CapitalizeFirstChar() + ".");
                     break;
 
                 case LogSourceKind.Journal:
@@ -401,8 +388,8 @@ namespace HSMServer.Core.ProductLogs
             {
                 var ids = new HashSet<string>(StringComparer.Ordinal);
 
-                for (var i = 0; i < parsing.Count; i++)
-                    CheckParsingRule(parsing[i], $"parsingRules[{i}]", ids, errors);
+                foreach (var (key, rule) in errors.Present(parsing, "parsingRules", "A rule must not be null."))
+                    CheckParsingRule(rule, key, ids, errors);
             }
 
             CheckMaskingRules(rules?.MaskingRules, "maskingRules", errors);
@@ -412,17 +399,8 @@ namespace HSMServer.Core.ProductLogs
             if (routes.Count > MaxClassRoutes)
                 errors.Add("classRoutes", $"At most {MaxClassRoutes} routes.");
             else
-                for (var i = 0; i < routes.Count; i++)
+                foreach (var (key, route) in errors.Present(routes, "classRoutes", "A route must not be null."))
                 {
-                    var key = $"classRoutes[{i}]";
-                    var route = routes[i];
-
-                    if (route is null)
-                    {
-                        errors.Add(key, "A route must not be null.");
-                        continue;
-                    }
-
                     CheckGlob(route.Module, $"{key}.module", errors);
                     CheckGlob(route.Kind, $"{key}.kind", errors);
                     CheckClass(route.Class, $"{key}.class", classes, errors, required: true);
@@ -443,17 +421,8 @@ namespace HSMServer.Core.ProductLogs
 
             var ids = new HashSet<string>(StringComparer.Ordinal);
 
-            for (var i = 0; i < rules.Count; i++)
+            foreach (var (key, rule) in errors.Present(rules, prefix, "A rule must not be null."))
             {
-                var key = $"{prefix}[{i}]";
-                var rule = rules[i];
-
-                if (rule is null)
-                {
-                    errors.Add(key, "A rule must not be null.");
-                    continue;
-                }
-
                 CheckRuleId(rule.Id, $"{key}.id", ids, errors);
 
                 switch (rule.Kind)
@@ -495,12 +464,6 @@ namespace HSMServer.Core.ProductLogs
 
         private static void CheckParsingRule(LogParsingRule rule, string key, HashSet<string> ids, Errors errors)
         {
-            if (rule is null)
-            {
-                errors.Add(key, "A rule must not be null.");
-                return;
-            }
-
             CheckRuleId(rule.Id, $"{key}.id", ids, errors);
             CheckGlob(rule.Module, $"{key}.module", errors);
             CheckGlob(rule.Kind, $"{key}.kind", errors);
@@ -518,15 +481,9 @@ namespace HSMServer.Core.ProductLogs
             var produced = new HashSet<string>(StringComparer.Ordinal);
             var producesAny = false;
 
-            for (var j = 0; j < steps.Count; j++)
+            foreach (var (stepKey, step) in errors.Present(steps, $"{key}.steps", "A step must not be null."))
             {
-                var step = steps[j];
-                var stepKey = $"{key}.steps[{j}]";
-
                 CheckStep(step, stepKey, errors);
-
-                if (step is null)
-                    continue;
 
                 foreach (var (field, member) in ReadsOf(step))
                     if (FieldNameRegex().IsMatch(field) && !producesAny && !produced.Contains(field) && !MayReadFromTheLine(field))
@@ -569,12 +526,6 @@ namespace HSMServer.Core.ProductLogs
 
         private static void CheckStep(LogRuleStep step, string key, Errors errors)
         {
-            if (step is null)
-            {
-                errors.Add(key, "A step must not be null.");
-                return;
-            }
-
             switch (step.Kind)
             {
                 case LogRuleStepKind.Parse:
@@ -590,7 +541,7 @@ namespace HSMServer.Core.ProductLogs
                                 errors.Add($"{key}.pattern", "The pattern names no group: each named group (?P<name>...) is a field of the line.");
 
                             foreach (var group in groups)
-                                if (CheckWrittenField(group, errors, $"{key}.pattern") is { } problem)
+                                if (CheckWrittenField(group) is { } problem)
                                     errors.Add($"{key}.pattern", $"The group '{group}': {problem}");
                         }
                     }
@@ -603,8 +554,6 @@ namespace HSMServer.Core.ProductLogs
                 case LogRuleStepKind.Set:
                     ReportWritten(step.Field, $"{key}.field", errors);
 
-                    var setForms = (step.Value is not null ? 1 : 0) + (step.Source is not null ? 1 : 0);
-
                     if (step.Table is not null)
                     {
                         if (step.Source is null)
@@ -616,7 +565,7 @@ namespace HSMServer.Core.ProductLogs
 
                         CheckNoSecretReference(step.Table.Keys.Concat(step.Table.Values), $"{key}.table", errors);
                     }
-                    else if (setForms != 1)
+                    else if ((step.Value is null) == (step.Source is null))
                         errors.Add($"{key}.value", "A set step takes a value or a source field (with a table for a lookup).");
 
                     CheckReadField(step.Source, $"{key}.source", errors, required: false);
@@ -668,7 +617,7 @@ namespace HSMServer.Core.ProductLogs
         }
 
         // A field a step writes: a flat name that is not reserved. Null: fine.
-        private static string CheckWrittenField(string field, Errors errors, string key)
+        private static string CheckWrittenField(string field)
         {
             if (field is null || !FieldNameRegex().IsMatch(field))
                 return "a field name is 1 to 64 letters, digits or '_', starting with a letter or '_'.";
@@ -684,8 +633,8 @@ namespace HSMServer.Core.ProductLogs
 
         private static void ReportWritten(string field, string key, Errors errors)
         {
-            if (CheckWrittenField(field, errors, key) is { } problem)
-                errors.Add(key, char.ToUpperInvariant(problem[0]) + problem[1..]);
+            if (CheckWrittenField(field) is { } problem)
+                errors.Add(key, problem.CapitalizeFirstChar());
         }
 
         private static void CheckReadField(string field, string key, Errors errors, bool required)
@@ -749,14 +698,15 @@ namespace HSMServer.Core.ProductLogs
 
             // The patterns generated for JSON-key masking: those of every rule, and those of every json, logfmt or
             // key-value parse step, which masks the fields it produces under the keys of all types and of its type.
-            var globalKeys = (rules.GlobalMasking ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null).ToList();
+            static IEnumerable<LogMaskingRule> KeyRules(IReadOnlyList<LogMaskingRule> masking) =>
+                (masking ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null);
 
-            foreach (var rule in globalKeys.Concat(rules.Types.SelectMany(t => t.MaskingRules ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null)))
+            foreach (var rule in KeyRules(rules.GlobalMasking).Concat(rules.Types.SelectMany(t => KeyRules(t.MaskingRules))))
                 patterns.AddRange(LogVrlGenerator.JsonKeyMaskingPatterns(rule.Keys));
 
             foreach (var type in rules.Types)
             {
-                var keys = globalKeys.Concat((type.MaskingRules ?? []).Where(r => r?.Kind == LogMaskingKind.JsonKeys && r.Keys is not null))
+                var keys = KeyRules(rules.GlobalMasking).Concat(KeyRules(type.MaskingRules))
                     .SelectMany(r => r.Keys).Where(k => k is not null).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
                 if (keys.Count == 0)
@@ -765,8 +715,10 @@ namespace HSMServer.Core.ProductLogs
                 var steps = (type.ParsingRules ?? []).SelectMany(r => r?.Steps ?? [])
                     .Count(s => s?.Kind == LogRuleStepKind.Parse && s.Parser is LogParser.Json or LogParser.Logfmt or LogParser.KeyValue);
 
+                var ofStep = LogVrlGenerator.JsonKeyParsePatterns(keys);
+
                 for (var i = 0; i < steps; i++)
-                    patterns.AddRange(LogVrlGenerator.JsonKeyParsePatterns(keys));
+                    patterns.AddRange(ofStep);
             }
 
             var host = rules.Types.Count == 1 ? $"A host of the product type '{rules.Types[0].Name}'" : "A host of a product without a type";
@@ -826,30 +778,21 @@ namespace HSMServer.Core.ProductLogs
         /// A product's module table (#2118): each row a module name (as a collector names its module) and its log folder, an
         /// absolute Linux or Windows folder as a folder source takes it. Rows an administrator enters only; a module once.
         /// </summary>
-        public static IReadOnlyList<LogModuleFolder> NormalizeModuleFolders(IReadOnlyList<LogModuleFolder> rows, Errors errors, string prefix = "modules")
+        public static IReadOnlyList<LogModuleFolder> NormalizeModuleFolders(IReadOnlyList<LogModuleFolder> rows, Errors errors)
         {
             rows ??= [];
 
             if (rows.Count > MaxModules)
             {
-                errors.Add(prefix, $"At most {MaxModules} modules.");
+                errors.Add("modules", $"At most {MaxModules} modules.");
                 return rows;
             }
 
             var names = new HashSet<string>(StringComparer.Ordinal);
             var result = new List<LogModuleFolder>(rows.Count);
 
-            for (var i = 0; i < rows.Count; i++)
+            foreach (var (key, row) in errors.Present(rows, "modules", "A module folder must not be null."))
             {
-                var key = $"{prefix}[{i}]";
-                var row = rows[i];
-
-                if (row is null)
-                {
-                    errors.Add(key, "A module folder must not be null.");
-                    continue;
-                }
-
                 // A collector's row is the collector's to report (part 4), never written here.
                 if (row.Origin != LogSourceOrigin.Administrator)
                     errors.Add($"{key}.origin", "A module folder a collector reported is changed by its next report, not written here.");
@@ -910,17 +853,8 @@ namespace HSMServer.Core.ProductLogs
 
             var parsingNames = new HashSet<string>(StringComparer.Ordinal);
 
-            for (var i = 0; i < parsings.Count && i < MaxParsings; i++)
+            foreach (var (key, parsing) in errors.Present(parsings.Take(MaxParsings), "parsings", "A parsing must not be null."))
             {
-                var key = $"parsings[{i}]";
-                var parsing = parsings[i];
-
-                if (parsing is null)
-                {
-                    errors.Add(key, "A parsing must not be null.");
-                    continue;
-                }
-
                 if (string.IsNullOrEmpty(parsing.Name) || parsing.Name.Length > MaxParsingNameLength || parsing.Name.Trim() != parsing.Name || HasControl(parsing.Name))
                     errors.Add($"{key}.name", $"A name of 1 to {MaxParsingNameLength} characters, no surrounding spaces, no control characters.");
                 else if (!parsingNames.Add(parsing.Name))
@@ -951,17 +885,8 @@ namespace HSMServer.Core.ProductLogs
 
             var moduleNames = new HashSet<string>(StringComparer.Ordinal);
 
-            for (var i = 0; i < modules.Count; i++)
+            foreach (var (key, module) in errors.Present(modules, "modules", "A module must not be null."))
             {
-                var key = $"modules[{i}]";
-                var module = modules[i];
-
-                if (module is null)
-                {
-                    errors.Add(key, "A module must not be null.");
-                    continue;
-                }
-
                 CheckModuleName(module.Name, $"{key}.name", errors, required: true);
 
                 if (module.Name is not null && !moduleNames.Add(module.Name))
@@ -977,17 +902,8 @@ namespace HSMServer.Core.ProductLogs
 
                 var kindNames = new HashSet<string>(StringComparer.Ordinal);
 
-                for (var j = 0; j < kinds.Count; j++)
+                foreach (var (kindKey, kind) in errors.Present(kinds, $"{key}.kinds", "A kind must not be null."))
                 {
-                    var kindKey = $"{key}.kinds[{j}]";
-                    var kind = kinds[j];
-
-                    if (kind is null)
-                    {
-                        errors.Add(kindKey, "A kind must not be null.");
-                        continue;
-                    }
-
                     CheckModuleName(kind.Name, $"{kindKey}.name", errors, required: true);
 
                     if (kind.Name is not null && !kindNames.Add(kind.Name))
@@ -1023,17 +939,8 @@ namespace HSMServer.Core.ProductLogs
 
             var pairs = new HashSet<(string, string)>();
 
-            for (var i = 0; i < kinds.Count; i++)
+            foreach (var (key, kind) in errors.Present(kinds, "switchedOffKinds", "A switched-off kind must not be null."))
             {
-                var key = $"switchedOffKinds[{i}]";
-                var kind = kinds[i];
-
-                if (kind is null)
-                {
-                    errors.Add(key, "A switched-off kind must not be null.");
-                    continue;
-                }
-
                 CheckModuleName(kind.Module, $"{key}.module", errors, required: true);
                 CheckModuleName(kind.Kind, $"{key}.kind", errors, required: true);
 
@@ -1049,7 +956,7 @@ namespace HSMServer.Core.ProductLogs
         // start patterns and VRL, in UTF-8) at most MaxDeclaredKindBytes: the product's row is written whole on every change,
         // and a VRL alone may take 64 KiB. The byte cap is approximate: it counts the UTF-8 of the texts, while the row is
         // stored as JSON, whose escapes (a quote, a backslash, a non-ASCII character as \uXXXX) and member names take more.
-        // A report past one of them keeps its folder: its kinds are left out and the row keeps the kinds it had
+        // A report past one of them keeps its folder: its kinds are left out and the row has none
         // (ProductLogsService.ReportModuleFolder). No cap on declared kinds refuses the folder.
         public const int MaxDeclaredKinds = 500;
         public const int MaxDeclaredKindBytes = 1024 * 1024;
@@ -1070,17 +977,8 @@ namespace HSMServer.Core.ProductLogs
             var taken = new List<LogDeclaredKind>();
             var names = new HashSet<string>(StringComparer.Ordinal);
 
-            for (var i = 0; i < (kinds?.Count ?? 0); i++)
+            foreach (var (key, kind) in refused.Present(kinds, "kinds", "A kind must not be null."))
             {
-                var key = $"kinds[{i}]";
-                var kind = kinds[i];
-
-                if (kind is null)
-                {
-                    refused.Add(key, "A kind must not be null.");
-                    continue;
-                }
-
                 var errors = new Errors();
 
                 CheckModuleName(kind.Name, $"{key}.name", errors, required: true);
@@ -1091,24 +989,14 @@ namespace HSMServer.Core.ProductLogs
                 CheckKindMask(kind.Mask, $"{key}.mask", errors);
 
                 if (kind.StartPattern is not null)
-                {
-                    if (kind.StartPattern.Length is 0 or > MaxPatternLength || HasControl(kind.StartPattern))
-                        errors.Add($"{key}.startPattern", $"A pattern of 1 to {MaxPatternLength} characters, no control characters.");
-                    else if (HasSecretReference(kind.StartPattern))
-                        errors.Add($"{key}.startPattern", SecretReferenceProblem);
-                    else if (LogRegexBudget.Of(kind.StartPattern).Problem is { } badPattern)
-                        errors.Add($"{key}.startPattern", badPattern);
-                }
+                    CheckPattern(kind.StartPattern, $"{key}.startPattern", errors);
 
                 if (!string.IsNullOrEmpty(kind.Vrl) && Host.HostConfigurationSchema.CheckVrl("VRL", kind.Vrl) is { } badVrl)
                     errors.Add($"{key}.vrl", badVrl + ".");
 
                 if (errors.Any)
                 {
-                    foreach (var (errorKey, messages) in errors.ToDictionary())
-                        foreach (var message in messages)
-                            refused.Add(errorKey, message);
-
+                    refused.AddAll(errors);
                     continue;
                 }
 
@@ -1138,28 +1026,28 @@ namespace HSMServer.Core.ProductLogs
 
             if (linux.Any)
             {
-                foreach (var (errorKey, messages) in linux.ToDictionary())
-                    foreach (var message in messages)
-                        errors.Add(errorKey, message);
-
+                errors.AddAll(linux);
                 return;
             }
 
             if (Host.WindowsPaths.CheckMask(mask) is { } windows)
                 errors.Add(key, $"The mask on Windows: {windows}.");
             else if (Host.HostConfigurationSchema.CheckLogFileMask(mask) is { } notLog)
-                errors.Add(key, char.ToUpperInvariant(notLog[0]) + notLog[1..] + ".");
+                errors.Add(key, notLog.CapitalizeFirstChar() + ".");
         }
 
         private static void CheckRuleId(string id, string key, HashSet<string> ids, Errors errors)
         {
-            if (id is null)
-                return;
+            if (id is not null)
+                CheckId(id, key, ids, "rule", errors);
+        }
 
+        private static void CheckId(string id, string key, HashSet<string> ids, string what, Errors errors)
+        {
             if (!SourceIdRegex().IsMatch(id))
                 errors.Add(key, "The id must be 1 to 128 letters, digits, '_', '.', ':' or '-'.");
             else if (!ids.Add(id))
-                errors.Add(key, $"The id '{id}' is used by another rule of the list.");
+                errors.Add(key, $"The id '{id}' is used by another {what} of the list.");
         }
 
         private static void CheckGlob(string glob, string key, Errors errors)
@@ -1214,9 +1102,7 @@ namespace HSMServer.Core.ProductLogs
                 return;
             }
 
-            var absolute = path.StartsWith('/');
-
-            if (!absolute)
+            if (!path.StartsWith('/'))
                 errors.Add(key, "An absolute path (/var/log/app or C:\\Logs\\App).");
             else if (Host.HostConfigurationSchema.CheckPlainName(path) is { } notPlain)
                 errors.Add(key, $"A Linux folder: {notPlain}.");
@@ -1267,8 +1153,8 @@ namespace HSMServer.Core.ProductLogs
                 errors.Add(key, SecretReferenceProblem);
         }
 
-        private static bool HasControl(string text, bool allowLineBreaks = false) =>
-            text.Any(c => char.IsControl(c) && !(allowLineBreaks && c is '\n' or '\r' or '\t') || c is '\u2028' or '\u2029' ||
+        private static bool HasControl(string text) =>
+            text.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029' ||
                           c >= '\u202A' && c <= '\u202E' || c >= '\u2066' && c <= '\u2069');
 
 
@@ -1281,11 +1167,36 @@ namespace HSMServer.Core.ProductLogs
 
             public void Add(string key, string message)
             {
-                if (!_map.TryGetValue(key, out var list))
-                    _map[key] = list = [];
+                var list = _map.GetOrAdd(key);
 
                 if (!list.Contains(message))
                     list.Add(message);
+            }
+
+            public void AddAll(Errors other)
+            {
+                foreach (var (key, messages) in other._map)
+                    foreach (var message in messages)
+                        Add(key, message);
+            }
+
+            /// <summary>
+            /// The items of a list that are there, each with its key (<c>prefix[i]</c>). A null item is reported under its key
+            /// when the enumeration reaches it, so the messages keep the order of the list: enumerate it once.
+            /// </summary>
+            public IEnumerable<(string Key, T Item)> Present<T>(IEnumerable<T> items, string prefix, string nullMessage) where T : class
+            {
+                var index = 0;
+
+                foreach (var item in items ?? [])
+                {
+                    var key = $"{prefix}[{index++}]";
+
+                    if (item is null)
+                        Add(key, nullMessage);
+                    else
+                        yield return (key, item);
+                }
             }
 
             public IDictionary<string, string[]> ToDictionary() => _map.ToDictionary(p => p.Key, p => p.Value.ToArray());
