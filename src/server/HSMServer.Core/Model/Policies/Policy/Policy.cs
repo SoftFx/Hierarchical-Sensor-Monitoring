@@ -396,7 +396,7 @@ namespace HSMServer.Core.Model.Policies
 
             if (!string.IsNullOrEmpty(Template))
             {
-                actions.Add($"send notifictaion with template={Template}");
+                actions.Add($"send notification with template={Template}");
 
                 if (Destination is not null)
                     actions.Add($"to {Destination}");

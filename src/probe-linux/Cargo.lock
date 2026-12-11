@@ -50,7 +50,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hsm-agent-logs-ffi"
-version = "0.18.14"
+version = "0.18.15"
 dependencies = [
  "cc",
  "hsm-linux-probe-logs",
@@ -60,18 +60,18 @@ dependencies = [
 
 [[package]]
 name = "hsm-collector"
-version = "0.18.14"
+version = "0.18.15"
 dependencies = [
  "hsm-collector-sys",
 ]
 
 [[package]]
 name = "hsm-collector-sys"
-version = "0.18.14"
+version = "0.18.15"
 
 [[package]]
 name = "hsm-linux-probe"
-version = "0.18.14"
+version = "0.18.15"
 dependencies = [
  "hsm-collector",
  "hsm-linux-probe-io",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "hsm-linux-probe-io"
-version = "0.18.14"
+version = "0.18.15"
 dependencies = [
  "libc",
  "serde_json",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "hsm-linux-probe-logs"
-version = "0.18.14"
+version = "0.18.15"
 dependencies = [
  "crc",
  "glob",

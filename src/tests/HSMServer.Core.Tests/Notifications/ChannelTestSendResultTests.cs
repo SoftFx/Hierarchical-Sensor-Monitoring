@@ -153,6 +153,64 @@ namespace HSMServer.Core.Tests.Notifications
             Assert.Contains("connection refused", result.Error);
         }
 
+
+        // ---- what refuses a Telegram test before anything is sent ------------------------
+
+        [Fact]
+        public async Task TelegramTest_BotNotStarted_AnswersSo()
+        {
+            await using var bot = BuildBot(TestConfig(), BotApiOk);
+
+            var result = await bot.SendTestWithResultAsync(TelegramChat());
+
+            Assert.Equal((false, TelegramBot.BotIsNotRunningError), (result.Delivered, result.Error));
+        }
+
+        // #2100: the switch is read live. A bot that was up with "Enable messages" off
+        // answered "not running" — the opposite of what the bot's status said at that moment.
+        [Fact]
+        public async Task TelegramTest_SwitchedOffBot_AnswersTheSwitch_NotThatTheBotIsNotRunning()
+        {
+            var sent = 0;
+            var config = TestConfig();
+            await using var bot = BuildBot(config, request =>
+            {
+                if (request.RequestUri.AbsolutePath.EndsWith("sendMessage"))
+                    Interlocked.Increment(ref sent);
+
+                return BotApiOk(request);
+            });
+            Assert.Equal(string.Empty, await bot.StartBotAsync());
+
+            config.IsRunning = false;
+
+            var result = await bot.SendTestWithResultAsync(TelegramChat());
+
+            Assert.True(bot.IsBotRunning);
+            Assert.Equal((false, TelegramBot.MessagesSwitchedOffError), (result.Delivered, result.Error));
+            Assert.Equal(0, sent);
+        }
+
+        [Fact]
+        public async Task TelegramTest_BotNotStartedAndSwitchedOff_AnswersTheBotFirst()
+        {
+            var config = TestConfig();
+            config.IsRunning = false;
+            await using var bot = BuildBot(config, BotApiOk);
+
+            var result = await bot.SendTestWithResultAsync(TelegramChat());
+
+            Assert.Equal(TelegramBot.BotIsNotRunningError, result.Error);
+        }
+
+        private static Chat TelegramChat() => new(new ChatEntity
+        {
+            Id = Guid.NewGuid().ToByteArray(),
+            Name = "ops",
+            TelegramChatId = 12345L,
+            TelegramType = (byte)ConnectedChatType.TelegramPrivate,
+        });
+
         private static SlackNotificationChannel BuildSlackChannel(Func<HttpRequestMessage, HttpResponseMessage> respond) =>
             new(new Mock<IChatsManager>().Object, new HttpClient(new RespondingHandler(respond)),
                 maxRetryAttempts: 1, initialBackoff: TimeSpan.Zero, requestTimeout: TimeSpan.FromSeconds(5));
@@ -166,17 +224,23 @@ namespace HSMServer.Core.Tests.Notifications
         // test-send answers "not running" until StartBotAsync has run.
         private static async Task<TelegramBot> BuildStartedBotAsync(Func<HttpRequestMessage, HttpResponseMessage> respond)
         {
-            var config = new TelegramConfig { BotName = "hsm_alerts_bot", BotToken = "110201543:AAE-test-token", IsRunning = true };
-
-            var chats = new Mock<IChatsManager>();
-            chats.Setup(c => c.GetValues()).Returns(new List<Chat>());
-
-            var bot = new TelegramBot(chats.Object, new Mock<IFolderManager>().Object, config,
-                token => new Telegram.Bot.TelegramBotClient(token, new HttpClient(new RespondingHandler(respond))));
+            var bot = BuildBot(TestConfig(), respond);
 
             Assert.Equal(string.Empty, await bot.StartBotAsync());
 
             return bot;
+        }
+
+        private static TelegramConfig TestConfig() =>
+            new() { BotName = "hsm_alerts_bot", BotToken = "110201543:AAE-test-token", IsRunning = true };
+
+        private static TelegramBot BuildBot(TelegramConfig config, Func<HttpRequestMessage, HttpResponseMessage> respond)
+        {
+            var chats = new Mock<IChatsManager>();
+            chats.Setup(c => c.GetValues()).Returns(new List<Chat>());
+
+            return new TelegramBot(chats.Object, new Mock<IFolderManager>().Object, config,
+                token => new Telegram.Bot.TelegramBotClient(token, new HttpClient(new RespondingHandler(respond))));
         }
 
         // The Bot API payloads for the three calls the start and the test send make — the

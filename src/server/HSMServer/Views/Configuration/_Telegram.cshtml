@@ -7,6 +7,14 @@
 @model TelegramSettingsViewModel
 
 
+<style>
+    /* The bot token is a secret: it is drawn as discs until the Show button is pressed, as the member
+       password is on the Users page. The field stays a text input on purpose — a password manager
+       would take a type="password" field for the site's password, fill one in over the token or
+       offer to save it. Firefox does not support the property: there the token is drawn as it is. */
+    .bot-token-masked { -webkit-text-security: disc; -moz-text-security: disc; text-security: disc; }
+</style>
+
 <p class="mt-3">
     You can configure a Telegram bot. Please install it via Telegram and put configuration parameters 
     (@Model.GetDisplayName(nameof(Model.BotName)), @Model.GetDisplayName(nameof(Model.BotToken)), @Model.GetDisplayName(nameof(Model.IsEnabled))) in the form below.
@@ -46,7 +54,13 @@
         <label class="col-form-label" asp-for="BotToken"></label>
     </div>
     <div class="col">
-        <input class="form-control" asp-for="BotToken">
+        <div class="position-relative">
+            <input class="form-control bot-token-masked pe-5" asp-for="BotToken" autocomplete="off" spellcheck="false">
+            <button id="showBotToken" type="button" title="Show" aria-label="Show bot token" aria-pressed="false"
+                    class="btn btn-link position-absolute top-50 end-0 translate-middle-y text-secondary text-decoration-none p-0 me-2" style="font-size: 0.875rem;">
+                <i class="fas fa-eye"></i>
+            </button>
+        </div>
     </div>
 </div>
 
@@ -92,6 +106,20 @@
     function hideLoadingIcon() {
         document.getElementById('loadingIcon').style.display = 'none';
     }
+
+    // The token is shown until the button is pressed again. It is masked again whenever the
+    // form is rendered afresh — after every save.
+    $('#showBotToken').on('click', function () {
+        var masked = $('#BotToken').toggleClass('bot-token-masked').hasClass('bot-token-masked');
+        var button = $(this);
+
+        button.attr('title', masked ? 'Show' : 'Hide')
+               .attr('aria-label', masked ? 'Show bot token' : 'Hide bot token')
+               .attr('aria-pressed', masked ? 'false' : 'true');
+        // The icon is an svg once Font Awesome has drawn it, an i before that: the class is
+        // what is switched, on whichever the button holds.
+        button.find('i, svg').toggleClass('fa-eye', masked).toggleClass('fa-eye-slash', !masked);
+    });
 
     $('[id^=restartButton]').on('click', function() {
         showLoadingIcon();

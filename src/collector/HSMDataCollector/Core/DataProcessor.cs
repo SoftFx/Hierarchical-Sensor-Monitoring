@@ -115,11 +115,35 @@ namespace HSMDataCollector.Core
             _priorityQueue = new PriorityDataQueueProcessor(options, this, logger);
             _fileQueue     = new FileQueueProcessor(options, this, logger);
             _commandQueue  = new CommandQueueProcessor(options, this, logger);
+            _logFolderReporter = new LogFolderReporter(options.DataSender, logger, () => _commandQueue.QueueCount > 0, AddError);
+            // An error reported while the collector takes no values (before Start, between a Stop and the next Start)
+            // is kept and put into Collector errors when the collector runs (#1772); the log gets it at once either way.
+            _pendingErrors = new PendingCollectorErrors(() => _lifecycle.CanAcceptData, CollectorErrorsSink, options.MaxDeduplicatedMessages);
             _messageDeduplicator = new MessageDeduplicator(scheduler,
-                                                           (msg) => { _logger.Error(msg);
-                                                                      DefaultSensors?.CollectorErrors?.SendCollectorError(msg);
-                                                                    }, options.ExceptionDeduplicatorWindow, options.MaxDeduplicatedMessages);
+                                                           (msg, count) => { _logger.Error(MessageDeduplicator.BuildMessage(msg, count));
+                                                                             _pendingErrors.Report(msg, count);
+                                                                           }, options.ExceptionDeduplicatorWindow, options.MaxDeduplicatedMessages);
         }
+
+        private readonly PendingCollectorErrors _pendingErrors;
+
+        // The send of the Collector errors sensor, or null while the host has not added it. It returns true when a
+        // stopped collector refused the value.
+        private Func<string, bool> CollectorErrorsSink()
+        {
+            var sensor = DefaultSensors?.CollectorErrors;
+
+            return sensor == null ? null : new Func<string, bool>(sensor.SendCollectorErrorRefusedByStoppedCollector);
+        }
+
+        /// <summary>For tests (#1772): the errors kept until the collector runs.</summary>
+        internal PendingCollectorErrors PendingErrors => _pendingErrors;
+
+        /// <summary>
+        /// Called by the collector right after it has become Running (under its lifecycle gate, once its sensors are
+        /// registered): sends to <c>Collector errors</c> the errors reported while it took no values (#1772). Never throws.
+        /// </summary>
+        internal void OnRunning() => _pendingErrors.Deliver();
 
 
         public bool Start()
@@ -149,6 +173,8 @@ namespace HSMDataCollector.Core
                 return false;
             }
 
+            _logFolderReporter.Start();
+
             // Never throws: a table pipeline that cannot start says so through its sensors and reports.
             Tables?.Start();
 
@@ -162,7 +188,7 @@ namespace HSMDataCollector.Core
         {
             await SensorStorage.InitAsync().ConfigureAwait(false);
 
-            // Every Start sends the module's log folder again, after the registrations (#2118).
+            // Every Start sends the module's log folder again, once its registrations are queued (#2118).
             SendLogFolder();
 
             await SensorStorage.StartAsync().ConfigureAwait(false);
@@ -172,6 +198,11 @@ namespace HSMDataCollector.Core
         // === The module's log folder (#2118 part 4) ===
 
         private readonly object _logFolderLock = new object();
+
+        // Delivers the report apart from the command queue, so one the server does not take holds nothing else.
+        private readonly LogFolderReporter _logFolderReporter;
+
+        internal LogFolderReporter LogFolderReporter => _logFolderReporter;
 
         // The last folder accepted; null until one is.
         private string _logFolder;
@@ -191,7 +222,7 @@ namespace HSMDataCollector.Core
             List<LogKindDeclaration> copies = null;
 
             if (string.IsNullOrWhiteSpace(module))
-                refusal = "the collector has no module (CollectorOptions.Module): a log folder is reported for a module";
+                refusal = "the collector has no module (set the module of the collector options)";
             else if (string.IsNullOrWhiteSpace(folder))
                 refusal = "the folder is empty";
             else if (kinds != null)
@@ -206,14 +237,14 @@ namespace HSMDataCollector.Core
                 return false;
             }
 
-            // Under the lock with the enqueue, so two calls are sent in the order they changed the folder.
+            // Under the lock with the hand-over, so two calls reach the reporter in the order they changed the folder.
             lock (_logFolderLock)
             {
                 _logFolder = folder;
                 _logKinds = copies;
 
                 if (CanStartNewSensors)
-                    AddCommand(null, BuildLogFolderRequest(folder, copies));
+                    _logFolderReporter.Send(BuildLogFolderRequest(folder, copies));
             }
 
             return true;
@@ -260,7 +291,7 @@ namespace HSMDataCollector.Core
             lock (_logFolderLock)
             {
                 if (_logFolder != null)
-                    AddCommand(null, BuildLogFolderRequest(_logFolder, _logKinds));
+                    _logFolderReporter.Send(BuildLogFolderRequest(_logFolder, _logKinds));
             }
         }
 
@@ -386,7 +417,8 @@ namespace HSMDataCollector.Core
                         fileLoopOver.TrySetResult(true);
                     }
                 }, failures),
-                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures)).ConfigureAwait(false);
+                TryStopPhase(async () => commandStopped = await _commandQueue.StopAsync(mode).ConfigureAwait(false), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures)).ConfigureAwait(false);
 
             // The large files' stop gives the routed values no begin was answered for back to the file queue once the file
             // queue's loop is over (#2013), and once the upload in progress, cut, is over (at most its stop bound, 1 s). The
@@ -420,6 +452,13 @@ namespace HSMDataCollector.Core
                 // registrations once and drains the values whatever that post returned. Most
                 // values of a stop belong to sensors the server has known for long, and the
                 // attempt runs inside the same budget, so it cannot make the stop longer.
+                //
+                // A loop the stop gave up (it did not end within the stop's bound: on a busy host its continuation can
+                // wait longer than that for a thread) is drained all the same once it has ended, if that is within the
+                // budget (#2131). The native collector joins its worker before its drain, whatever that takes.
+                if (!commandStopped)
+                    commandStopped = await LoopEndedWithinAsync(_commandQueue.LoopEnded, _commandQueue.QueueName, budget).ConfigureAwait(false);
+
                 if (commandStopped)
                     await FlushAndLogAsync(_commandQueue, drainBudget.Token, failures, drainEnded: false).ConfigureAwait(false);
 
@@ -433,8 +472,16 @@ namespace HSMDataCollector.Core
                 // discarded and counted. The rule is the queues', so it holds for any sender.
                 var valuesFailed = false;
 
+                if (!priorityStopped)
+                    priorityStopped = await LoopEndedWithinAsync(_priorityQueue.LoopEnded, _priorityQueue.QueueName, budget).ConfigureAwait(false);
+
                 if (priorityStopped)
                     valuesFailed = await FlushAndLogAsync(_priorityQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+
+                // Not after a failed value send: the data queue would only be cleared, and waiting for its loop would
+                // cost the stop the budget a failed send gives back (#1747).
+                if (!dataStopped && !valuesFailed)
+                    dataStopped = await LoopEndedWithinAsync(_dataQueue.LoopEnded, _dataQueue.QueueName, budget).ConfigureAwait(false);
 
                 if (dataStopped)
                     valuesFailed = await FlushAndLogAsync(_dataQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
@@ -448,7 +495,11 @@ namespace HSMDataCollector.Core
                 // The routed values given back are in the file queue (awaited above, before the budget); the close of the
                 // file connection is not waited for.
                 if (fileStopped)
-                    await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+                    valuesFailed = await FlushAndLogAsync(_fileQueue, drainBudget.Token, failures, valuesFailed).ConfigureAwait(false);
+
+                // Last, so a report takes no budget from a registration or a value; not to a server that has just failed one.
+                if (!valuesFailed)
+                    await TryStopPhase(() => _logFolderReporter.FlushAsync(budget), failures).ConfigureAwait(false);
 
                 await TryStopPhase(() => tablesDrain, failures).ConfigureAwait(false);
             }
@@ -495,6 +546,7 @@ namespace HSMDataCollector.Core
                 TryStopPhase(() => _priorityQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _fileQueue.StopAsync(mode).AsTask(), failures),
                 TryStopPhase(() => _commandQueue.StopAsync(mode).AsTask(), failures),
+                TryStopPhase(() => _logFolderReporter.StopAsync(mode.StopWaitTimeout(_options.RequestTimeout)), failures),
                 TryStopPhase(() => Tables != null ? Tables.StopWithoutFlushAsync() : Task.CompletedTask, failures),
             };
             await Task.WhenAll(stopTasks).ConfigureAwait(false);
@@ -523,6 +575,28 @@ namespace HSMDataCollector.Core
             }, failures).ConfigureAwait(false);
 
             return drainEnded;
+        }
+
+        // Whether the loop of a queue the stop gave up has ended within the drain's budget (#2131). The file queue is not
+        // waited for: the large files' stop gave its routed values back when the stop gave its loop up (#2013), and a
+        // loop still running may take one of them.
+        // A spent budget keeps the queue out of the drain even when the loop has ended by now: the drain would send none of
+        // it and only clear it, where a queue left out keeps its items for the next Start.
+        private async Task<bool> LoopEndedWithinAsync(Task loopEnded, string queueName, CancellationToken budget)
+        {
+            if (budget.IsCancellationRequested)
+                return false;
+
+            if (!loopEnded.IsCompleted)
+            {
+                var spent = Task.Delay(Timeout.Infinite, budget);
+
+                if (await Task.WhenAny(loopEnded, spent).ConfigureAwait(false) != loopEnded)
+                    return false;
+            }
+
+            _logger.Info($"{queueName} queue processor stopped after the stop had given it up; its queue is drained within the stop budget.");
+            return true;
         }
 
         private TimeSpan GetFlushTimeout(ShutdownMode mode) =>
@@ -559,13 +633,33 @@ namespace HSMDataCollector.Core
                 EmitOverflowDrops(_fileQueue.QueueName, lost);
             }
 
+            // What the other queues still hold was left by a stop that gave their loop up and did not see it end within its
+            // budget, or by a collector that was never started: lost with them, said with its count (#2131).
+            LogLeftAtDispose(_commandQueue);
+            LogLeftAtDispose(_priorityQueue);
+            LogLeftAtDispose(_dataQueue);
+
             Tables?.Dispose();
             _messageDeduplicator?.Dispose();
+            _pendingErrors?.Dispose();
             SensorStorage?.Dispose();
             _dataQueue?.Dispose();
             _priorityQueue?.Dispose();
             _fileQueue?.Dispose();
             _commandQueue?.Dispose();
+        }
+
+        private void LogLeftAtDispose(IQueueProcessor queue)
+        {
+            if (queue == null)
+                return;
+
+            var left = 0;
+
+            try { left = queue.ClearQueue(); }
+            catch (Exception) { }
+
+            LogDiscardedItems(left, queue.QueueName);
         }
 
         public void AddData(ISensor sender, SensorValueBase data)
@@ -576,6 +670,30 @@ namespace HSMDataCollector.Core
         public void AddData(ISensor sender, IEnumerable<SensorValueBase> items)
         {
             HandleEnqueueResult(sender, EnqueueGated(_dataQueue, items), _dataQueue.QueueName);
+        }
+
+        /// <summary>
+        /// A value of a sensor into the data or the priority queue, with the outcome: what <see cref="AddData(ISensor, SensorValueBase)"/>
+        /// and <see cref="AddPriorityData(ISensor, SensorValueBase)"/> do, for a caller that must know a refusal (#1772).
+        /// </summary>
+        internal EnqueueResult AddValue(ISensor sender, SensorValueBase data, bool priority)
+        {
+            EnqueueResult result;
+            string queueName;
+
+            if (priority)
+            {
+                result = EnqueueGated(_priorityQueue, data);
+                queueName = _priorityQueue.QueueName;
+            }
+            else
+            {
+                result = EnqueueGated(_dataQueue, data);
+                queueName = _dataQueue.QueueName;
+            }
+
+            HandleEnqueueResult(sender, result, queueName);
+            return result;
         }
 
         public void AddPriorityData(ISensor sender, SensorValueBase data)

@@ -6,6 +6,8 @@
 
 `HSMDataCollector` is a NuGet library embedded into .NET applications to collect monitoring data and send it to HSMServer. It targets both `net8.0` and `net472`.
 
+**Supported consumers (5.x):** .NET 8 and later (the `net8.0` build) and .NET Framework 4.7.2 and later (the `net472` build). Apps on .NET 6 and 7 stay on 4.x or earlier: NuGet would give them the `net472` build through its fallback (warning NU1701 only), and that build cannot load its `System.Text.Json` 8.0.0.5 there, so every send fails at run time and nothing reaches the server (#2019). The package therefore refuses such a project at build time with **error HSMDC0001**: `src/collector/HSMDataCollector/NuGet/HSMDataCollector.HSMDataCollector.targets`, packed as `build/net472/` and `buildTransitive/net472/` only, so it is imported only with the `net472` assets (into .NET Framework projects, where it does nothing, and into fallback projects), per target framework of a multi-targeting project, and also when the package arrives transitively through a .NET Framework library. Only `.NETCoreApp` before 8.0 is refused. **`netstandard2.0` libraries are not refused on purpose**: NuGet gives them the `net472` build through the same fallback (NU1701), and a library only compiles against it; what runs is chosen by the app that hosts the library, which resolves the package itself (the `net8.0` build on .NET 8+, the `net472` build on .NET Framework, and HSMDC0001 on .NET 6/7). Refusing the library would refuse hosts that work. A framework-neutral `build/` folder is avoided as well: it would count as a compatible asset for every framework, so NuGet would stop applying the fallback and such projects would get no collector assembly at all. Check: `scripts/test-collector-package-consumers.ps1` packs the package and builds net8.0 (also run), net472, net6.0, net7.0, netstandard2.0, multi-target and transitive consumers against it.
+
 ## Architecture
 
 ```
@@ -155,7 +157,9 @@ component that invoked it** (#1102 A1/A2, #1103). Isolation layers:
 - `ProcessEventListener` (net8.0 time-in-gc counters) guards `OnEventSourceCreated`/`OnEventWritten`
   and parses counter payloads null-safely (null `EventName`, missing `Name`/`Mean` keys, non-double
   `Mean` are all skipped). The callback body is extracted into the internal `ProcessEventCounters`
-  method for direct adversarial testing.
+  method for direct adversarial testing. It enables `System.Runtime` with `EventCounterIntervalSec`
+  (the sensor's `BarTickPeriod`); a source seen from the base constructor, before the interval is
+  set, is enabled at the end of the listener's constructor (#2020).
 - `LoggerManager` and lifecycle events/`ILifecycleListener` dispatch were already isolated.
 
 Verification is three-layered because a host-process crash cannot be asserted in-process:
@@ -180,7 +184,8 @@ Fixed test-first on the cpp-port-spike branch (each item has a dedicated unit-te
   re-resolves instead of silently reporting another process's data. Name-only categories prefer an
   exact instance-name match over a substring match. Logic lives in
   `PerformanceCounterInstanceResolver` / `ProcessAwarePerformanceCounter` behind the
-  `IPerformanceCounterSource` seam (`PerformanceCounterInstanceResolutionTests`).
+  `IPerformanceCounterSource` seam (`PerformanceCounterInstanceResolutionTests`, both TFMs). The
+  binding rules as they stand are under [Platform metric sources](#platform-metric-sources).
 - **B1, scheduler worker backstop**: `CollectorScheduler.Loop` restarts the worker with a 1 s backoff
   on unexpected exceptions instead of dying silently; cancellation/dispose races exit normally.
 - **B2, bounded OS calls**: `PerformanceCounterCategory.GetInstanceNames()` and
@@ -223,6 +228,13 @@ Disk free-space read failures are sensor errors, not lifecycle failures. The reg
 ### Platform metric sources
 
 The Windows-only `System.Diagnostics.PerformanceCounter` API is isolated behind `IPerformanceCounterFactory` / `IPerformanceCounter`. `WindowsSensorBase` (CPU/RAM/disk bars) and `BaseSocketsSensor` (TCP connection counts) depend on the factory via an `internal virtual PerformanceCounterFactory` seam that defaults to `WindowsPerformanceCounterFactory` (the only place real `PerformanceCounter`/`PerformanceCounterCategory` calls live). Tests substitute a fake factory, so these sensors are now unit-testable on any OS.
+
+For a counter of the collector's own process in a per-process category ("Process", ".NET CLR Memory") the factory returns a PID-bound counter (#1102-E1): `ProcessAwarePerformanceCounter` binds to the instance whose PID counter reads the current process id and re-validates that on every read, so an instance-index reshuffle re-resolves instead of reporting another process's data. Two rules hold that read safe:
+
+- **A binding is one pair.** The PID counter and the value counter of one instance are stored together and released together (#2154). A rebind that finds the instance but cannot create its value counter — the performance data is rebuilt while a process starts or stops — is no binding: the read fails with a descriptive `InvalidOperationException`, and the next read binds again. Such a rebind used to leave the released PID counter behind as the binding; a released `PerformanceCounter` still answers `NextValue()`, so every later read found the binding "still ours" and threw a `NullReferenceException` on a value counter that never existed.
+- **A read keeps to the pair it took.** `WindowsSensorBase.StopAsync()` releases the counter before it stops the collect loop, so a collect can be inside a read when the counters are released. The read takes both counters from the fields once and goes on with them, and reports nothing.
+
+Tests on both TFMs: `PerformanceCounterInstanceResolutionTests`, and the stop-during-a-collect case at the sensor in `PerformanceCounterIsolationTests`.
 
 Linux default sensors read metrics from the kernel directly — no external process spawning:
 - `UnixTotalCpu` → `/proc/stat` (busy % from the idle/total delta across collect ticks, via `ProcStatCpuUsage`).

@@ -800,14 +800,14 @@ namespace hsm::collector
                 "Failed to enable service status monitoring.");
         }
 
-        // ---- The module's log folder (since 0.18.0, #2118) ------------------------------------
+        // ---- The module's log folder (since 0.19.0, #2118) ------------------------------------
 
         /// Names the folder this module (CollectorOptions::module) writes its logs to, so the server
         /// can read them; the server keeps it per product, host (CollectorOptions::computer_name, none
         /// when empty) and module. True when accepted. Refused (false, logged through the logger and
         /// ".module/Collector errors", the folder reported before is kept) when the folder is empty or
         /// whitespace, the collector has no module, or it is disposed. The last folder accepted is sent
-        /// by every Start, and at once (the next send cycle) when the collector is running. Callable
+        /// by every Start, and at once when the collector is running. Callable
         /// from any thread; never throws. See hsm_collector_report_log_folder.
         bool ReportLogFolder(const std::string& folder) noexcept
         {

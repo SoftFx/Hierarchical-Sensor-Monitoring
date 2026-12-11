@@ -27,6 +27,9 @@ namespace hsm::http
         long status_code = 0;
         std::string body;
         std::string error;
+        // Cancel() came before anything of the request was given to a connection: the server cannot have got
+        // it, so sending it again cannot deliver it twice. False when it may have left.
+        bool cancelled_unsent = false;
         // Response headers captured by the libcurl header callback. Names are lowercased.
         std::vector<HttpHeader> response_headers;
         // A GET with a body limit (GetLimits) whose answer was larger: the transfer was ended,
