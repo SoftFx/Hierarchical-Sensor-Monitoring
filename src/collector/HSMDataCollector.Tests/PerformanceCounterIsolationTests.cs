@@ -1,3 +1,7 @@
+#if NET5_0_OR_GREATER
+#nullable disable
+#endif
+
 using HSMDataCollector.Core;
 using HSMDataCollector.DefaultSensors;
 using HSMDataCollector.DefaultSensors.Windows;
@@ -7,6 +11,7 @@ using HSMSensorDataObjects;
 using HSMSensorDataObjects.SensorValueRequests;
 using HSMDataCollector.SyncQueue.Data;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
@@ -61,6 +66,61 @@ namespace HSMDataCollector.Tests
 
                 // Factory returns null for a missing instance → InitAsync must fail gracefully (no throw).
                 Assert.False(await sensor.CallInitAsync().ConfigureAwait(false));
+            }
+        }
+
+        /// <summary>
+        /// #2154: the sensor's stop releases its counter before it stops the collect loop, so a
+        /// collect can be inside the PID check of a counter that is being released. That collect
+        /// used to report a NullReferenceException.
+        /// </summary>
+        [Fact]
+        public async Task WindowsSensor_stop_during_a_collect_of_a_pid_bound_counter_reports_nothing()
+        {
+            const int ownPid = 4242;
+
+            using (var collector = CreateCollector())
+            {
+                var source = new PerformanceCounterInstanceResolutionTests.FakeCounterSource(ownPid)
+                    .WithInstance("App", pid: ownPid, value: 42.0);
+
+                var sensor = new TestWindowsSensor(BarOptions(GetDataProcessor(collector), "perf/iso/pid-bound-stop"), new PidBoundFactory(ownPid, source))
+                {
+                    Instance = "App",
+                };
+
+                var reported = new ConcurrentQueue<Exception>();
+                sensor.ExceptionThrowing += (_, ex) => reported.Enqueue(ex);
+
+                using (var pidReadEntered = new ManualResetEventSlim(false))
+                using (var releasePidRead = new ManualResetEventSlim(false))
+                {
+                    Assert.True(await sensor.CallInitAsync().ConfigureAwait(false));
+
+                    // The collect loop is running: its next collect stays inside its PID check.
+                    source.HoldPidReads(pidReadEntered, releasePidRead);
+
+                    try
+                    {
+                        Assert.True(pidReadEntered.Wait(TimeSpan.FromSeconds(10)), "No collect reached its PID check.");
+
+                        var stop = sensor.CallStopAsync();
+
+                        // Released first; the collect loop is stopped after it.
+                        Assert.Equal(0, source.LiveCounters);
+
+                        releasePidRead.Set();
+                        await stop.ConfigureAwait(false);
+
+                        Assert.Empty(reported);
+                    }
+                    finally
+                    {
+                        // However this ends, the collect must not stay parked on the gate: disposing
+                        // the event does not wake a waiter.
+                        releasePidRead.Set();
+                    }
+                }
             }
         }
 
@@ -186,6 +246,22 @@ namespace HSMDataCollector.Tests
             public bool Disposed { get; private set; }
             public double NextValue() => _value;
             public void Dispose() => Disposed = true;
+        }
+
+        // What the production factory makes of a counter of the current process in "Process".
+        private sealed class PidBoundFactory : IPerformanceCounterFactory
+        {
+            private readonly int _ownPid;
+            private readonly IPerformanceCounterSource _source;
+
+            public PidBoundFactory(int ownPid, IPerformanceCounterSource source)
+            {
+                _ownPid = ownPid;
+                _source = source;
+            }
+
+            public IPerformanceCounter Create(string category, string counter, string instanceFilter = null) =>
+                ProcessAwarePerformanceCounter.TryCreate(_source, category, counter, "ID Process", instanceFilter, _ownPid);
         }
 
         private sealed class SocketFakeFactory : IPerformanceCounterFactory
