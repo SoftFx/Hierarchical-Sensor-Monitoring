@@ -175,8 +175,9 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// The host configuration of the product's agents (#2038): its state, version and files, what became of each source,
-        /// the keys that fetched it since the server started, and the version each host reports as applied or refused. The
-        /// write logins are not shown. Administrators only.
+        /// the keys that fetched it since the server started, and the version each host reports as applied or refused; and,
+        /// in shippingHosts, every host that ships the product, also through another product's agent, in plain words (#2118
+        /// part 6d). The write logins are not shown. Administrators only.
         /// </summary>
         [HttpGet("products/{productId:guid}/logs/hosts")]
         [ProducesResponseType(typeof(ProductLogHostsDto), StatusCodes.Status200OK)]

@@ -27,7 +27,7 @@ export function notYet<K extends keyof HTMLElementTagNameMap>(tag: K, willDo: st
 }
 
 // Where a module or a kind of a type's tree comes from: set here, on the type, or declared by the module's application
-// through its collector (the latter not yet: only shown on the example).
+// through its collector.
 export function originMark(origin: 'set here' | 'application'): HTMLElement {
     return el('span', { className: `badge pl-origin pl-origin-${origin === 'application' ? 'application' : 'here'} ms-2`, text: origin });
 }

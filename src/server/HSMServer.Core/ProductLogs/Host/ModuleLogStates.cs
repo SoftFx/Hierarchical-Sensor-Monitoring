@@ -97,7 +97,11 @@ namespace HSMServer.Core.ProductLogs.Host
         }
 
 
-        public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts)
+        /// <param name="productHosts">The hosts that ship the product (#2118 part 6d). An agent of another product
+        /// (<see cref="ProductLogHost.Shared"/>) reports no state per source, so its whole configuration speaks for each kind:
+        /// applied means every file of the product is in effect and Vector runs with it, as an own source's "ok" does; not
+        /// that the folder exists or that a line was read.</param>
+        public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
         {
             var result = new List<ModuleFolderState>();
             var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
@@ -176,24 +180,47 @@ namespace HSMServer.Core.ProductLogs.Host
                     else if (entry.Skipped is not null)
                         Note(ModuleLogState.NotSent, $"{kind.Name}: {entry.Skipped}");
 
+                    void NoteRefusal(string host, string text, bool notAllowed)
+                    {
+                        text = $"{(string.IsNullOrEmpty(host) ? "" : $"{host}: ")}{kind.Name}: {text}";
+
+                        if (notAllowed)
+                            Note(ModuleLogState.NotAllowed,
+                                $"{text.TrimEnd('.')}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host) ? "the host" : host)}: {AllowFolderCommand(platform, row.Folder)}");
+                        else
+                            Note(ModuleLogState.Problem, text);
+                    }
+
                     if (entry?.ComponentId is { } component)
                         foreach (var host in hosts.Hosts)
                             foreach (var source in host.Sources.Where(s => s.ComponentId == component))
                             {
                                 reports.Add(new ModuleKindHostState(host.Host, source.State, source.Detail));
 
-                                if (string.Equals(source.State, HostOk, StringComparison.Ordinal))
-                                    continue;
-
-                                var where = string.IsNullOrEmpty(host.Host) ? "" : $"{host.Host}: ";
-                                var text = $"{where}{kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}";
-
-                                if (source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true)
-                                    Note(ModuleLogState.NotAllowed,
-                                        $"{text}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host.Host) ? "the host" : host.Host)}: {AllowFolderCommand(platform, row.Folder)}");
-                                else
-                                    Note(ModuleLogState.Problem, text);
+                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
+                                    NoteRefusal(host.Host, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
+                                        source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
                             }
+
+                    // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
+                    if (entry is { Included: true })
+                        foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
+                                     (row.Host is null ? h.Platform == platform : string.Equals(row.Host, h.Host, StringComparison.OrdinalIgnoreCase) && (h.Platform ?? platform) == platform)))
+                        {
+                            var applied = host.State == ProductLogHostState.Applied;
+
+                            // The refusal is of another row's folder: each file is refused alone, so it says nothing of this one.
+                            if (!applied && host.RefusedFolders.Count > 0 && !host.RefusedFolders.Contains(row.Folder))
+                            {
+                                Note(ModuleLogState.Waiting, $"{(host.Host is null ? "" : $"{host.Host}: ")}{kind.Name}: another folder of this product is not allowed there; this one is not confirmed yet.");
+                                continue;
+                            }
+
+                            reports.Add(new ModuleKindHostState(host.Host, applied ? HostOk : "not applied", applied ? null : host.Text));
+
+                            if (!applied)
+                                NoteRefusal(host.Host, host.Text, host.RefusedFolders.Contains(row.Folder));
+                        }
 
                     if (entry is { Included: true } && reports.Count == 0)
                         Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");

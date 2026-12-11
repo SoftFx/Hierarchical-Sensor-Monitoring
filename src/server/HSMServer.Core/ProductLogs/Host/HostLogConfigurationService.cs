@@ -137,6 +137,9 @@ namespace HSMServer.Core.ProductLogs.Host
         public const string ReportConfiguration = ReportFolder + "/Configuration";
         public const string ReportSources = ReportFolder + "/Sources/";
 
+        // Where an agent posts what it ships of other products (#2118 parts 6a and 6c), in its own product's tree only.
+        public const string ReportOtherProducts = "Other products";
+
         // The secret (in the store's secret folder) that keeps the version key across restarts; Caddy loads only logs-* files.
         public const string VersionKeySecret = "host-configuration-version-key";
 
@@ -419,6 +422,77 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return new HostLogStates(productId, compositions, deliveries, [.. hosts.OrderBy(h => h.Host, StringComparer.Ordinal)]);
         }
+
+        /// <summary>
+        /// The hosts that ship the product's logs in plain words (#2118 part 6d), one row per host by name: those of
+        /// <paramref name="states"/> (the product's own agents) and those whose agent belongs to another product and ships
+        /// this one too, which say so in their own product's tree only (<see cref="OtherProductsReport"/>). Of two agents
+        /// on one host the one that still reports is shown, then the one in the worse state. <paramref name="modules"/>:
+        /// the product's module table, for the folders a row may name.
+        /// </summary>
+        public IReadOnlyList<ProductLogHost> GetProductHosts(HostLogStates states, IReadOnlyList<LogModuleFolder> modules)
+        {
+            if (_cache.GetProduct(states.ProductId) is not { } product)
+                return [];
+
+            var now = _time.GetUtcNow().UtcDateTime;
+
+            ProductLogHost Row(string host, AgentLogReport report, IReadOnlyDictionary<HostPlatform, HostComposition> compositions, bool shared, DateTime at)
+            {
+                var platform = PlatformOf(report.Version, compositions, states.Deliveries);
+
+                return ProductLogHosts.Of(host, report, platform is { } known ? [compositions[known]] : [.. compositions.Values], platform, shared, modules, at, now);
+            }
+
+            var rows = states.Hosts.Select(h => Row(ComputerOf(h.Host), h.Applied ? new(AgentLogReportKind.Applied, h.Version)
+                : string.IsNullOrEmpty(h.Problem) ? new(AgentLogReportKind.Unreadable)
+                : new(AgentLogReportKind.NotApplied, h.Version is { Length: 16 } ? h.Version : null, $"not fully applied: {h.Problem}"), states.Compositions, false, h.At)).ToList();
+
+            var others = _cache.GetProducts().Where(p => p.Id != product.Id).ToList();
+            var names = others.ConvertAll(p => p.DisplayName);
+            // Composed only when an agent somewhere ships another product.
+            var additional = new Lazy<Dictionary<HostPlatform, HostComposition>>(() =>
+                HostPlatforms.All.ToDictionary(p => p, p => Get(product.Id, p, HostConfigurationVariant.Additional)));
+
+            foreach (var folder in others.SelectMany(ReportFolders))
+            {
+                var sensors = folder.Sensors.Values;
+
+                if (sensors.FirstOrDefault(s => s.DisplayName == ReportOtherProducts)?.LastValue is not StringValue said)
+                    continue;
+
+                var report = OtherProductsReport.Find(said.Value, product.DisplayName, names,
+                    v => additional.Value.Values.Any(c => c.Configuration?.IsVersion(v) == true) || states.Deliveries.Any(d => d.Version == v),
+                    v => _deliveries.Values.Any(d => d.Version == v && d.ProductId != product.Id));
+
+                if (report is null)
+                    continue;
+
+                // Posted on a change and after the hourly key check; the agent's own configuration every minute.
+                var own = sensors.FirstOrDefault(s => $"{ReportFolder}/{s.DisplayName}" == ReportConfiguration)?.LastValue?.LastUpdateTime ?? DateTime.MinValue;
+
+                rows.Add(Row(ComputerOf(folder.Parent.Path), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime));
+            }
+
+            return [.. rows.GroupBy(r => r.Host ?? Guid.NewGuid().ToString(), StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.OrderBy(r => r.Silent).ThenBy(r => r.State).First())
+                .OrderBy(r => r.Host is null).ThenBy(r => r.Host, StringComparer.OrdinalIgnoreCase)];
+        }
+
+        // The agents' report folders of a product. Walks the folders only: a product may have a hundred thousand sensors.
+        private static IEnumerable<ProductModel> ReportFolders(ProductModel node)
+        {
+            foreach (var (_, child) in node.SubProducts)
+                if (child.DisplayName == ReportFolder)
+                    yield return child;
+                else
+                    foreach (var found in ReportFolders(child))
+                        yield return found;
+        }
+
+        // The computer name of an agent's path "<computer>/<module>"; null for "<module>" alone (a Linux agent by default has
+        // no computer name): a module's name is the agent's, not the host's.
+        private static string ComputerOf(string path) => path.IndexOf('/') is var slash and > 0 ? path[..slash] : null;
 
         // The platform whose configuration has the version a host reports: the one composed now, else the last one delivered
         // with it (a host that has not applied the newest one yet).

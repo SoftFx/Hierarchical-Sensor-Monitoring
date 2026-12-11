@@ -644,7 +644,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// <summary>
     /// The host configuration of the product's agents (#2038) and what the agents do with it: for each platform its state
     /// and version, the files with their versions and what became of each source; the keys that fetched it, and what each
-    /// host reports. The write logins are not shown.
+    /// host reports. The write logins are not shown. <see cref="ShippingHosts"/> is the same in plain words, with the hosts
+    /// whose agent belongs to another product and ships this one too (#2118 part 6d).
     /// </summary>
     public sealed record ProductLogHostsDto
     {
@@ -657,6 +658,30 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<ProductLogHostDeliveryDto> Deliveries { get; init; } = [];
 
         public IReadOnlyList<ProductLogHostStateDto> Hosts { get; init; } = [];
+
+        // By host name; a host without one last.
+        public IReadOnlyList<ProductLogShippingHostDto> ShippingHosts { get; init; } = [];
+    }
+
+    /// <summary>
+    /// A host that ships the product's logs, through an agent of this product or of another one (#2118 part 6d). Nothing in
+    /// it tells which, nor what else the agent ships.
+    /// </summary>
+    public sealed record ProductLogShippingHostDto
+    {
+        // The computer name; null when the agent reports none.
+        public string Host { get; init; }
+
+        // applied, waiting or refused.
+        public string State { get; init; }
+
+        // What the state means here, in plain words: why the host refused, or what it waits for.
+        public string Text { get; init; }
+
+        public DateTime? LastReport { get; init; }
+
+        // Nothing heard from the agent for over 10 minutes (it reports every minute).
+        public bool Silent { get; init; }
     }
 
     /// <summary>The host configuration of one platform.</summary>
