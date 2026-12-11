@@ -80,6 +80,10 @@ namespace HSMServer.Core.ProductLogs.Host
             var folders = RefusedFolder().Matches(report.Said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
             var (state, text) = Judge(report, compositions, folders);
 
+            // The one place a reader learns why lines written to the conventional folder are not here.
+            if (state == ProductLogHostState.Applied && compositions.Any(c => c.Sources.Any(s => s.Skipped == HostConfigurationComposer.ConventionalRootIsShared)))
+                text = $"{text} {HostConfigurationComposer.ConventionalRootIsShared}";
+
             return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : []);
         }
 

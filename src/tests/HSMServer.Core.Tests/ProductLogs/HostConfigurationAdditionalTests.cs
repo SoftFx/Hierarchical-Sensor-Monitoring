@@ -33,6 +33,10 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         internal static HostLogInput ProductBInput(HostLogInput input = null) => (input ?? HostConfigurationComposerTests.Input()) with { ProductId = ProductB };
 
+        // The conventional root as an administrator lists it: only then an additional answer reads it (#2118).
+        internal static HostLogInput WithListedRoot(HostLogInput input) =>
+            input with { Sources = [.. input.Sources.Select(s => s.Source.Id == LogSource.ConventionRootId ? s with { Implicit = false } : s)] };
+
         // The standard product with a module's folder on the platform, whose kind has a parsing of its own (p-<key>-...).
         internal static HostLogInput ModuleInput(HostPlatform platform, LogProductType type = null, string module = "Api") =>
             ModuleFolderPathTests.InputWith(type ?? ModuleFolderPathTests.TypeWithTree(),
@@ -75,7 +79,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData(HostPlatform.Windows)]
         public void TheAdditionalAnswer_IsTheOwnAnswer_WithEveryNameTagged(HostPlatform platform)
         {
-            var input = ModuleInput(platform);
+            var input = WithListedRoot(ModuleInput(platform));
             var own = Compose(input, platform, HostNaming.Own);
             var additional = Compose(input, platform);
 
@@ -119,6 +123,117 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.NotEqual(own.Configuration.KnownSourcesVersion, additional.Configuration.KnownSourcesVersion);
         }
 
+        // === What covers the whole host (#2118) ===
+
+        // Every source a product has without anyone listing it is left out of its additional answer. The conventional root is
+        // the only one the server would send: the containers without names are sent to nobody, and nothing adds a journal or
+        // an event log. Before, an additional answer read the root as the own one does, and every product of the host got
+        // every other one's lines.
+        [Theory]
+        [InlineData(HostPlatform.Linux, HostConfigurationVariant.Own, true)]
+        [InlineData(HostPlatform.Linux, HostConfigurationVariant.Additional, false)]
+        [InlineData(HostPlatform.Windows, HostConfigurationVariant.Own, true)]
+        [InlineData(HostPlatform.Windows, HostConfigurationVariant.Additional, false)]
+        public void ASourceNobodyListed_IsReadForTheAgentsOwnProductOnly(HostPlatform platform, HostConfigurationVariant variant, bool readsTheRoot)
+        {
+            var input = Unlisted(Folder(platform));
+            var naming = HostNaming.For(variant, input.ProductId);
+            var composition = Compose(input, platform, naming);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            // The product's own folder is read in both answers.
+            Assert.True(composition.Sources.Single(s => s.SourceId == "billing").Included);
+
+            var root = composition.Sources.Single(s => s.SourceId == LogSource.ConventionRootId);
+            Assert.Equal(readsTheRoot ? null : HostConfigurationComposer.ConventionalRootIsShared, root.Skipped);
+            Assert.False(composition.Sources.Single(s => s.SourceId == LogSource.ConventionContainersId).Included);
+            Assert.Equal(readsTheRoot, composition.Configuration.Files.Any(f => f.Name == naming.File("source-root.json")));
+
+            // Left out, its read positions stay on the host.
+            Assert.Equal(!readsTheRoot, composition.Configuration.KnownSources.Contains(naming.Id("src-root")));
+        }
+
+        // A product that only relied on the conventional root has nothing to send as an additional one, and the reason says why.
+        [Theory]
+        [InlineData(HostPlatform.Linux)]
+        [InlineData(HostPlatform.Windows)]
+        public void AProductWithNoSourceListed_HasNothingToSendAsAnAdditionalOne(HostPlatform platform)
+        {
+            var additional = Compose(Unlisted(), platform);
+
+            Assert.Equal(HostCompositionOutcome.Composed, Compose(Unlisted(), platform, HostNaming.Own).Outcome);
+            Assert.Equal(HostCompositionOutcome.NothingToSend, additional.Outcome);
+            Assert.EndsWith(HostConfigurationComposer.ConventionalRootIsShared, additional.Reason);
+        }
+
+        // Listed by the product or its type, a source that covers the host is in the additional answer as it was.
+        [Theory]
+        [InlineData(HostPlatform.Linux, LogSource.ConventionRootId, false)]
+        [InlineData(HostPlatform.Windows, LogSource.ConventionRootId, false)]
+        [InlineData(HostPlatform.Linux, LogSource.ConventionContainersId, false)]
+        [InlineData(HostPlatform.Linux, "containers", true)]
+        [InlineData(HostPlatform.Linux, "journal", false)]
+        [InlineData(HostPlatform.Linux, "journal", true)]
+        [InlineData(HostPlatform.Linux, "whole-folder", false)]
+        [InlineData(HostPlatform.Linux, "whole-folder", true)]
+        [InlineData(HostPlatform.Windows, "events", false)]
+        [InlineData(HostPlatform.Windows, "events", true)]
+        public void AListedSource_IsReadInBothAnswers(HostPlatform platform, string id, bool ofTheType)
+        {
+            LogSource source = id switch
+            {
+                LogSource.ConventionRootId => new() { Id = id, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention },
+                LogSource.ConventionContainersId => new() { Id = id, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention, IncludeNames = ["billing-"] },
+                "containers" => new() { Id = id, Kind = LogSourceKind.Containers, IncludeNames = ["billing-"] },
+                "journal" => new() { Id = id, Kind = LogSourceKind.Journal, Units = ["billing.service"], Module = "billing", LogKind = "journal" },
+                "events" => new() { Id = id, Kind = LogSourceKind.WindowsEventLog, Channels = ["Application"], Module = "windows", LogKind = "application" },
+                _ => new() { Id = id, Kind = LogSourceKind.Folder, Path = "/var/log/hsm", Include = ["*/*/*"], Module = "all", LogKind = "all" },
+            };
+
+            var input = Unlisted();
+            input = input with { Sources = [.. input.Sources.Where(s => s.Source.Id != id), new EffectiveLogSource(source, ofTheType, false)] };
+
+            foreach (var naming in new[] { HostNaming.Own, HostNaming.Additional(input.ProductId) })
+            {
+                var composition = Compose(input, platform, naming);
+
+                Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+                Assert.True(composition.Sources.Single(s => s.SourceId == id).Included);
+            }
+        }
+
+        // Listed later, the root has the id it had before the server stopped sending it, so the agent goes on from the read
+        // positions it kept; a source beside it keeps its names with and without it.
+        [Fact]
+        public void TheListedRoot_KeepsTheReadPositionsOfTheUnlistedOne()
+        {
+            var input = Unlisted(Folder(HostPlatform.Linux));
+            var (unlisted, listed) = (Compose(input), Compose(WithListedRoot(input)));
+
+            Assert.Contains($"{StandardTag}-src-root", unlisted.Configuration.KnownSources);
+            Assert.Equal(unlisted.Sources.Select(s => s.ComponentId), listed.Sources.Select(s => s.ComponentId));
+            Assert.Contains(listed.Configuration.Files, f => Ids(f.Spec).Contains($"{StandardTag}-src-root"));
+        }
+
+        private static LogSource Folder(HostPlatform platform) => new()
+        {
+            Id = "billing", Kind = LogSourceKind.Folder, Path = platform == HostPlatform.Windows ? @"D:\Logs\Billing" : "/var/log/billing",
+            Include = ["*.log"], Module = "billing", LogKind = "main",
+        };
+
+        // A product with a type and the sources given; the conventional ones as the server adds them (EffectiveSources).
+        private static HostLogInput Unlisted(params LogSource[] own) => HostConfigurationComposerTests.Input() with
+        {
+            Sources =
+            [
+                new(new LogSource { Id = LogSource.ConventionRootId, Kind = LogSourceKind.Folder, Origin = LogSourceOrigin.Convention }, false, true),
+                new(new LogSource { Id = LogSource.ConventionContainersId, Kind = LogSourceKind.Containers, Origin = LogSourceOrigin.Convention }, false, true),
+                .. own.Select(s => new EffectiveLogSource(s, false, false)),
+            ],
+        };
+
+
         // Product A's own answer and product B's additional one, with the same sources (and A with sources named like B's
         // tagged names): not one file name, component id, known source or secret key in common.
         [Theory]
@@ -128,7 +243,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData(HostPlatform.Windows, true)]
         public void TheOwnAnswerOfOneProduct_AndTheAdditionalAnswerOfAnother_ShareNoName(HostPlatform platform, bool moduleFolders)
         {
-            var input = moduleFolders ? ModuleInput(platform) : HostConfigurationComposerTests.Input();
+            var input = WithListedRoot(moduleFolders ? ModuleInput(platform) : HostConfigurationComposerTests.Input());
 
             // Sources of A named as B's tagged names would be, were the tag only put in front of the key.
             var lookalikes = new[] { "pb0b0b0b0-src-srv-logs", "pb0b0b0b0-root", "src-pb0b0b0b0-srv-logs", "pb0b0b0b0" }

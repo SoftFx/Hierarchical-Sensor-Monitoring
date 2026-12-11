@@ -76,6 +76,13 @@ namespace HSMServer.Core.ProductLogs.Host
         public const int CutMessageChars = 20_480;
 
 
+        /// <summary>
+        /// Why an additional product's answer has no conventional root (#2118): every application of the host writes there,
+        /// other products' ones too. Plain words of both platforms: a product's hosts show it as it is.
+        /// </summary>
+        public const string ConventionalRootIsShared = "The conventional log folder (/var/log/hsm, on Windows %ProgramData%\\HSM\\logs) holds the logs of every " +
+            "product of a host: an agent of another product reads it for this one only when it is listed among this product's sources.";
+
         // The convention root's include when none is set: <root>/<module>/<kind>/<file>.
         private const string ConventionInclude = "*/*/*";
         private const string WindowsConventionInclude = @"*\*\*";
@@ -113,7 +120,9 @@ namespace HSMServer.Core.ProductLogs.Host
         /// the write logins as a keyed hash (HMAC-SHA256), so the version an agent posts to its sensors (seen by the
         /// product's viewers) says nothing about a password. <paramref name="naming"/> (#2118 part 6b): the names of the
         /// answer, <see cref="HostNaming.Own"/> when null; an additional product's answer has every name tagged with the
-        /// product, so it loads into one Vector beside the agent's own.
+        /// product, so it loads into one Vector beside the agent's own, and no source the server added by itself
+        /// (<see cref="EffectiveLogSource.Implicit"/>): such a source covers the whole host, other products' lines included.
+        /// One the product or its type lists is sent in both answers.
         /// </summary>
         public static HostComposition Compose(HostLogInput input, LogStoreOptions store, ILogStoreSecrets secrets, byte[] versionKey,
             HostPlatform platform = HostPlatform.Linux, HostNaming naming = null)
@@ -188,6 +197,12 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleFolder is { } module)
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
+                // Skipped, not dropped: it stays among the known sources, so the agent keeps its read positions. Without them
+                // the deletion rule takes a file both products have read as the own product's alone, and deletes it after the
+                // quiet period instead of the retention.
+                if (naming.Tag is not null && effective.Implicit)
+                    skipped ??= ConventionalRootIsShared;
+
                 skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
                 entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null));
@@ -200,7 +215,8 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             if (stamps.Count == 0)
-                return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent.", entries);
+                return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent." +
+                    (entries.Any(e => e.Skipped == ConventionalRootIsShared) ? $" {ConventionalRootIsShared}" : string.Empty), entries);
 
             // The sources the product keeps but this host does not run now (#2102): the agent keeps their read positions.
             // Their keys are taken after the rendered ones, so the rendered keys stay what they were.
