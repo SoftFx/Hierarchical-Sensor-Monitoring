@@ -62,6 +62,8 @@
                         <button id="plModTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
                     </span>
                 </span>
+                @* The product's own sources live on the Products tab, hidden in the first version (#2118, owner 2026-12-12). *@
+                <a id="plModAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=products" title="The product's own sources, on the Products tab">Advanced settings</a>
                 <div id="plModOpenLogs" class="ms-auto"></div>
             </div>
             <p class="small text-body-secondary mb-3">Where each module keeps its logs on this machine. Parsing is set on the product type.</p>
@@ -128,6 +130,8 @@
                 </h5>
                 <span id="plKindTypeBadge" class="badge rounded-pill pl-badge d-none"></span>
                 <button id="plKindNewTypeToggle" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Create a product type">+ New type</button>
+                @* The type's rules, sources and masking live on the Product types tab, hidden in the first version (#2118, owner 2026-12-12). *@
+                <a id="plKindAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=types" title="The type's rules, sources and masking, on the Product types tab">Advanced settings</a>
                 <span id="plKindNewTypeBox" class="input-group input-group-sm w-auto d-none">
                     <input id="plKindNewTypeName" class="form-control" placeholder="a-z, 0-9, '-', '_'" aria-label="Name of the new product type" data-error-key="name" autocomplete="off" />
                     <button id="plKindCreateType" class="btn btn-outline-primary" type="button">Create</button>

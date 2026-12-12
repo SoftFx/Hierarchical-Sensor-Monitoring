@@ -396,9 +396,13 @@ function initProductTab(data: PageData): () => Promise<void> {
         show(empty, !id);
         show(typeBox, false);
 
+        const advanced = byId<HTMLAnchorElement>('plModAdvanced');
+        show(advanced, !!id);
+
         if (!id)
             return;
 
+        advanced.href = `/ProductLogs?tab=products&product=${encodeURIComponent(id)}`;
         void loadShippingHosts(id, () => id === productId);
 
         const result = await get<ProductModuleLogs>('ProductModules', { productId: id });
@@ -1076,6 +1080,12 @@ function initTypeTab(data: PageData): () => Promise<void> {
         show(noType, !typeName);
         show(stateBox, !!typeName);
         show(summary, false);
+
+        const advanced = byId<HTMLAnchorElement>('plKindAdvanced');
+        show(advanced, !!typeName);
+
+        if (typeName)
+            advanced.href = `/ProductLogs?tab=types&type=${encodeURIComponent(typeName)}`;
 
         if (!typeName) {
             type = null;

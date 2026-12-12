@@ -111,4 +111,22 @@ test.describe('Product logs page: the two simple tabs', () => {
     await expect(page.locator('#plKindTypeBadge')).toHaveText('Product type · 1 product');
     await expect(page.locator('#plKindApplied')).toHaveText('Applied on 0 of 1 product');
   });
+
+  // Owner, 2026-12-12: one small "Advanced settings" link on each simple tab opens the hidden tab that has the rest.
+  test('"Advanced settings" opens the hidden Product types and Products tabs at the chosen type and product', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs?tab=kinds');
+    await expect(page.locator('#plKindAdvanced')).toBeHidden();
+    await page.locator('#plKindTypeSelect').selectOption(typeName);
+    await page.locator('#plKindAdvanced').click();
+    await expect(page).toHaveURL(new RegExp(`tab=types&type=${typeName}`));
+    await expect(page.locator('#pl-tab-types')).toBeVisible();
+    await expect(page.locator('#pl-tab-products')).toBeHidden();
+
+    await page.goto('/ProductLogs?tab=modules');
+    await page.locator('#plModProductSelect').selectOption(productId);
+    await page.locator('#plModAdvanced').click();
+    await expect(page).toHaveURL(new RegExp(`tab=products&product=${productId}`));
+    await expect(page.locator('#pl-tab-products')).toBeVisible();
+    await expect(page.locator('#pl-tab-types')).toBeHidden();
+  });
 });
