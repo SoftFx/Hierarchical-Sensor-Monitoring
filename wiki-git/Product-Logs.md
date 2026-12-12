@@ -44,7 +44,7 @@ On the HSM server, in the folder with `docker-compose.yml`:
 Open **Configuration → Product logs**.
 
 1. Tab **Logs of a type**: click **+ New type**, enter `billing` (lowercase) and click **Create**. The new type opens.
-2. Enter `Api` in **Module name** under the tree and click **+ Module**, then **+ category** at the module.
+2. Click **+ Add module** under the tree, enter `Api` and click **Add**, then **+ category** at the module.
 3. In the card on the right enter the category `event` and, in **Files to read**, the mask `*.log`. Only `.log` and `.csv` files are read.
 4. Click **Save**.
 
@@ -53,7 +53,7 @@ Leave **Parsing** for later: without it every line is stored as it is. When you 
 ### 3. Give the product its type and the folder
 
 1. Tab **Logs of a product**: choose `Billing` at the top. Next to **Product type** click **change**, choose `billing` and click **Set**.
-2. Click **+ Add module folder**. Enter the module `Api` and the folder `/srv/billing/api`. Click **Save**.
+2. Click **+ Add module folder**. Enter the module `Api` and the folder `/srv/billing/api`. Click **Save**, which appears in the card's last row once you change something.
 
 The row now says `Waiting for hosts`.
 
@@ -269,7 +269,14 @@ Everything is on the page **Configuration → Product logs**. Only administrator
 
 The page shows two tabs, **Logs of a product** and **Logs of a type**. The other tabs (**Products**, **Names**, **Product types**, **Hosts**) are hidden for now: they still work, and open by their address, `/ProductLogs?tab=products`, `?tab=names`, `?tab=types` and `?tab=hosts`. The sections below that name them mean those addresses.
 
-Under the card **Hosts that ship this product's logs**, **Host details** (folded) shows the agents of the product itself: each one's platform, version, whether it applied the configuration, its problem and the state of each source, and for each platform the sources its configuration leaves out.
+Under the card **Hosts that ship this product's logs**, **Host details** (folded) shows the agents of the product itself: each one's platform, version, whether it applied the configuration, its problem and its sources (how many are `ok`, the others by name), and for each platform how many sources its configuration leaves out. Hover over a count to see the list.
+
+**Sources set in Advanced settings.** A product can also read logs through sources: journal units, containers, a folder such as `/var/log`, and the conventional folder. They are set on the **Products** tab, which **Advanced settings** opens. Both tabs show them, read-only:
+
+- On **Logs of a product** each source is a row under its module, with what it reads, **Set by** `On the server` or `HSM convention`, and its state. A long list of units or containers is cut; hover over it to see all.
+- On **Logs of a type**, for the product chosen in **State of** (it opens at the type's first product), the sources are modules and categories of the tree, marked `source`. Click one to see what it reads and its state. **Change in Advanced settings** opens the product's sources.
+
+A source that names no module, such as the conventional folder or the containers, is shown under a module named after the product: a product without modules has one default module. So a product with no folder of its own still shows one module, never an empty table.
 
 Every change is recorded in the **Journal**, under the kind `productLogs`.
 

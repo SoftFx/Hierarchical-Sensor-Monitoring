@@ -60,7 +60,8 @@ test.describe('Product logs page: the two simple tabs', () => {
     await expect(page.locator('#plKindTree')).toBeVisible();
     await expect(page.locator('#plKindApplied')).toHaveText('No product has this type yet');
 
-    // A module and a category, saved.
+    // A module and a category, saved. "+ Add module" opens the name in place.
+    await page.locator('#plKindAddModuleToggle').click();
     await page.locator('#plKindNewModule').fill('Api');
     await page.locator('#plKindAddModule').click();
     await expect(page.locator('#plKindModules > li[data-pl-module="Api"]')).toContainText('No categories, not read');
