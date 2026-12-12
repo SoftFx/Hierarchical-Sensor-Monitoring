@@ -1014,6 +1014,25 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal([components[0]], Assert.Single(ProductLogsDtoMapper.ToDto(states).Hosts).Sources.Select(s => s.ComponentId));
         }
 
+        // #2118, review: a host still on an older configuration (its new one refused, or not fetched yet) reads what that one
+        // says; its fresh sources are shown even when the current configuration no longer has them.
+        [Fact]
+        public async Task AHostOnAnOlderConfiguration_KeepsTheFreshSourcesItReports()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var component = hosts.GetStates(a.Id).Compositions[HostPlatform.Linux].Sources.Select(s => s.ComponentId).First(c => c is not null);
+            const string gone = "src-0123456789abcdef0123456789abcdef";
+
+            await AddValueAsync(key, a, "web-1/.module/Product logs/Configuration", "fedcba9876543210 not fully applied: pipeline.json refused");
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Sources/{component}", "ok");
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Sources/{gone}", "ok");
+
+            var host = Assert.Single(hosts.GetStates(a.Id).Hosts);
+            Assert.Equal(new[] { component, gone }.OrderBy(c => c, StringComparer.Ordinal), host.Sources.Select(s => s.ComponentId));
+        }
+
         // #2118, found on a field host: the Hosts tab and the Products tab showed a host by its agent's path (.probe) where
         // "Logs of a product" showed its name. Every view names it by its name, by the path only when the name is not known.
         [Fact]

@@ -406,9 +406,6 @@ namespace HSMServer.Core.ProductLogs.Host
                 // A component id names the same source on every platform (it is made from the source's id).
                 var components = compositions.Values.SelectMany(c => c.Sources).Where(s => s.ComponentId is not null)
                     .GroupBy(s => s.ComponentId).ToDictionary(g => g.Key, g => g.First().SourceId);
-                // Without a composed configuration the server does not know what the hosts should read: their sources are
-                // shown as they report them.
-                var composed = compositions.Values.Any(c => c.Outcome == HostCompositionOutcome.Composed);
                 var sensors = product.GetAllSensors().ToList();
 
                 foreach (var report in sensors.Where(s => IsReport(s.Path, ReportConfiguration)))
@@ -419,12 +416,15 @@ namespace HSMServer.Core.ProductLogs.Host
                     var (version, applied, problem) = ParseReport(text);
                     var prefix = string.IsNullOrEmpty(host) ? ReportSources : $"{host}/{ReportSources}";
                     var reportedAt = value?.LastUpdateTime ?? DateTime.MinValue;
+                    // Only a host that runs the current configuration is held to its components: a host still on an older one
+                    // (its new one refused, or not fetched yet) reads what that one says, which the server no longer composes.
+                    var current = compositions.Values.Any(c => c.Outcome == HostCompositionOutcome.Composed && c.Version == version);
 
                     // What the host's last report says it reads (#2118): a source sensor stays in the tree after its source is
                     // gone (removed, renamed, a component id of an older server), with its last value. The agents post every
                     // source they run with the configuration, every minute, so a source last posted well before the
-                    // configuration is not run any more; and a source that is not one of the configuration's is not the
-                    // product's now, whatever an agent says of it.
+                    // configuration is not run any more; and on a host that runs the current configuration, a source that is
+                    // not one of its components is not the product's now, whatever an agent says of it.
                     var sources = sensors
                         .Where(s => s.Path.StartsWith(prefix, StringComparison.Ordinal) && s.Path.Length > prefix.Length && !s.Path[prefix.Length..].Contains('/'))
                         .Select(s =>
@@ -433,7 +433,7 @@ namespace HSMServer.Core.ProductLogs.Host
                             return new HostReportedSource(component, components.GetValueOrDefault(component), (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
                                 s.LastValue?.LastUpdateTime ?? DateTime.MinValue);
                         })
-                        .Where(s => s.At >= reportedAt - StaleSourceReport && (!composed || components.ContainsKey(s.ComponentId)))
+                        .Where(s => s.At >= reportedAt - StaleSourceReport && (!current || components.ContainsKey(s.ComponentId)))
                         .OrderBy(s => s.ComponentId, StringComparer.Ordinal)
                         .ToList();
 
