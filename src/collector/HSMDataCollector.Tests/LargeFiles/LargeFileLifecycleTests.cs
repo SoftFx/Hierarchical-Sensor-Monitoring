@@ -186,6 +186,11 @@ namespace HSMDataCollector.Tests.LargeFiles
 
                 h.Start();
 
+                // The folder is scanned once, never again before the stop: what the uploader picks after the upload comes
+                // from that scan, as it does whenever an upload ends within the scan interval. A stored and deleted file
+                // must not be picked again from it (an upload that would hold the open file connection as its own).
+                h.Timings.Scan = TimeSpan.FromHours(1);
+
                 Thread stopping = null;
                 var seen = false;
                 var watch = h.Service.Watch("dumps", h.Folder, "*.dmp", new LargeFileOptions { SettleTime = TimeSpan.FromSeconds(5) });
@@ -216,6 +221,9 @@ namespace HSMDataCollector.Tests.LargeFiles
                 h.Store.AnswerBeginNext(FileAnswer.With(422));
 
                 h.Start();
+
+                // As above: no scan after the first, so a refused file must not be picked again from it.
+                h.Timings.Scan = TimeSpan.FromHours(1);
 
                 Thread stopping = null;
                 var seen = false;
