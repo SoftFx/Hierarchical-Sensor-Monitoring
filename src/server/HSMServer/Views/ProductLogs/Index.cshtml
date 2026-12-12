@@ -25,10 +25,7 @@
     <script id="productLogsData" type="application/json">@Html.Raw(Model.InitialJson)</script>
 
     <h4 class="mb-1">Product logs</h4>
-    <p class="text-muted small">
-        The log names, sources and product type of each product, the names the log store holds, and the product types with their
-        sources, rules and masking. Every change is recorded in the Journal.
-    </p>
+    <p class="text-muted small">Where each product's modules keep their logs, and how each product type reads them. Every change is recorded in the Journal.</p>
 
     <div id="plBanner" class="alert alert-warning d-none" role="alert"></div>
 
@@ -37,7 +34,9 @@
         {
             var active = tab == Model.Tab;
 
-            <li class="nav-item" role="presentation">
+            @* A tab hidden in the first version (ProductLogsPageViewModel.ShownTabs) keeps its button, out of sight, so its
+               address and the links between tabs still open it. *@
+            <li class="nav-item @(Model.IsInStrip(tab) ? null : "d-none")" role="presentation">
                 <button class="nav-link @(active ? "active" : null)" id="pl-tab-@tab" data-pl-tab="@tab" data-bs-toggle="tab" data-bs-target="#pl-pane-@tab"
                         type="button" role="tab" aria-controls="pl-pane-@tab" aria-selected="@(active ? "true" : "false")">@labels[tab]</button>
             </li>
@@ -45,83 +44,117 @@
     </ul>
 
     <div class="tab-content pt-3">
-        @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. *@
+        @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. Laid out as the
+           owner's prototype of 2026-12-08: a header line with the product (or type) chosen in place, a short line, and cards. *@
         <div class="tab-pane fade @(Model.Tab == "modules" ? "show active" : null)" id="pl-pane-modules" role="tabpanel" aria-labelledby="pl-tab-modules">
-            <div class="row g-3">
-                <div class="col-lg-3">
-                    <label for="plModProductSelect" class="form-label fw-medium">Product</label>
-                    <select id="plModProductSelect" class="form-select form-select-sm" size="16" aria-label="Product"></select>
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
+                    <select id="plModProductSelect" class="form-select form-select-sm pl-head-select" aria-label="Product"></select>
+                    <span id="plModProductName" class="visually-hidden"></span>
+                    <span class="text-body-secondary fw-normal">/ Logs</span>
+                </h5>
+                <span id="plModTypeBox" class="d-inline-flex align-items-center gap-2 d-none">
+                    <span id="plModTypeBadge" class="badge rounded-pill pl-badge">Product type: <span id="plModProductType"></span></span>
+                    <button id="plModTypeChange" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Give the product another product type">change</button>
+                    <span id="plModTypeEdit" class="input-group input-group-sm w-auto d-none">
+                        <select id="plModTypeSelect" class="form-select form-select-sm" aria-label="Product type of the product" data-error-key="productType"></select>
+                        <button id="plModTypeSet" class="btn btn-outline-primary" type="button">Set</button>
+                        <button id="plModTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
+                    </span>
+                </span>
+                <div id="plModOpenLogs" class="ms-auto"></div>
+            </div>
+            <p class="small text-body-secondary mb-3">Where each module keeps its logs on this machine. Parsing is set on the product type.</p>
+
+            <p id="plModEmpty" class="text-body-secondary">Choose a product.</p>
+
+            <div id="plMod" class="d-none">
+                <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
+
+                <div class="card pl-card mb-2">
+                    <table class="table table-sm align-middle mb-0 pl-table">
+                        <thead>
+                            <tr>
+                                <th class="pl-col-module">Module</th>
+                                <th>Log folder</th>
+                                <th class="pl-col-origin">Set by</th>
+                                <th class="pl-col-state">State</th>
+                                <th class="pl-col-actions"><span class="visually-hidden">Actions</span></th>
+                            </tr>
+                        </thead>
+                        <tbody id="plModRows"></tbody>
+                    </table>
+                    <button id="plModAdd" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module folder</button>
+                </div>
+                <p id="plModNoneReported" class="small text-body-secondary mb-2 d-none">
+                    An application can report its log folder itself, with <code>ReportLogFolder</code> of its collector; its row then appears here.
+                </p>
+                <div class="d-flex gap-2 align-items-center mb-4">
+                    <button id="plModSave" class="btn btn-sm btn-primary" type="button">Save</button>
+                    <span id="plModDirty" class="small text-body-secondary d-none">Unsaved changes</span>
+                    <span class="pl-info" tabindex="0" title="Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the host (readRoots of the host's policy file); until then the row says &quot;Not allowed on this host&quot; and names the one command to run on that host. Only .log and .csv files are read.">
+                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">Save sends the configuration to the product's hosts. A host reads a folder only once it is allowed on the host. Only .log and .csv files are read.</span>
+                    </span>
                 </div>
 
-                <div class="col-lg-9">
-                    <p id="plModEmpty" class="text-muted">Choose a product.</p>
-
-                    <div id="plMod" class="d-none">
-                        <h5 class="mb-0"><span id="plModProductName"></span> / Logs</h5>
-                        <p class="text-muted small mb-2">Product type: <span id="plModProductType"></span></p>
-                        <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
-
-                        <table class="table table-sm align-middle mb-2">
-                            <thead><tr><th>Module</th><th>Log folder</th><th>Set by</th><th>State</th><th></th></tr></thead>
-                            <tbody id="plModRows"></tbody>
-                        </table>
-                        <p id="plModNoneReported" class="text-muted small mb-2 d-none">
-                            An application can report its log folder itself, with <code>ReportLogFolder</code> of its collector; its row then appears here.
+                @* #2118 part 6d: what the hosts did with the configuration, in plain words. *@
+                <div class="card pl-card" id="plModHostsCard">
+                    <div class="pl-card-head">Hosts that ship this product's logs</div>
+                    <table id="plModHostsTable" class="table table-sm align-middle mb-0 pl-table">
+                        <thead><tr><th>Host</th><th>State</th><th>What it means</th><th>Agent last reported</th></tr></thead>
+                        <tbody id="plModHosts"></tbody>
+                    </table>
+                    <div id="plModNoHosts" class="pl-card-body d-none">
+                        <p class="mb-1">No agent ships this product's logs yet.</p>
+                        <p class="small text-body-secondary mb-0">
+                            Install an HSM agent with a key of this product that may send logs, or add the key to an agent already there:
+                            <code>sudo hsm-linux-probe-logs --add-product-key</code> (Linux), <code>hsm-agent.exe --add-product-key</code> as administrator (Windows).
                         </p>
-                        <div class="d-flex gap-2 align-items-center">
-                            <button id="plModAdd" class="btn btn-sm btn-outline-secondary" type="button">+ Add module folder</button>
-                            <button id="plModSave" class="btn btn-sm btn-primary" type="button">Save</button>
-                            <span id="plModDirty" class="text-muted small d-none">Unsaved changes</span>
-                        </div>
-                        <p class="text-muted small mt-2 mb-0">
-                            Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the
-                            host (readRoots of the host's policy file); until then the row says "Not allowed on this host" and names the one command
-                            the host's administrator runs on that host to allow it. Only .log and .csv files are read.
-                        </p>
-
-                        @* #2118 part 6d: what the hosts did with the configuration, in plain words. *@
-                        <div class="card mt-3" id="plModHostsCard">
-                            <div class="card-body">
-                                <h6 class="card-title">Hosts that ship this product's logs</h6>
-                                <table id="plModHostsTable" class="table table-sm align-middle mb-0">
-                                    <thead><tr><th>Host</th><th>State</th><th>What it means</th><th>Agent last reported</th></tr></thead>
-                                    <tbody id="plModHosts"></tbody>
-                                </table>
-                                <div id="plModNoHosts" class="d-none">
-                                    <p class="mb-1">No agent ships this product's logs yet.</p>
-                                    <p class="text-muted small mb-0">
-                                        Install an HSM agent on the host with an access key of this product that may send logs. If an agent already runs
-                                        there for another product, add this product's key to it instead: <code>sudo hsm-linux-probe-logs --add-product-key</code>
-                                        on Linux, <code>hsm-agent.exe --add-product-key</code> as administrator on Windows; the command asks for the key.
-                                    </p>
-                                </div>
-                            </div>
-                        </div>
                     </div>
+                    @* What the Products tab shows of the product's own hosts, kept within reach while that tab is hidden (#2118). *@
+                    <details id="plModHostDetails" class="pl-card-details d-none">
+                        <summary class="small text-body-secondary">Host details: versions, problems, sources</summary>
+                        <div id="plModHostDetailsBody" class="small"></div>
+                    </details>
                 </div>
             </div>
         </div>
 
         <div class="tab-pane fade @(Model.Tab == "kinds" ? "show active" : null)" id="pl-pane-kinds" role="tabpanel" aria-labelledby="pl-tab-kinds">
-            <div class="row g-3">
-                <div class="col-lg-4">
-                    <label for="plKindTypeSelect" class="form-label fw-medium">Product type</label>
-                    <select id="plKindTypeSelect" class="form-select form-select-sm mb-2" aria-label="Product type"></select>
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+                <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
+                    <select id="plKindTypeSelect" class="form-select form-select-sm pl-head-select" aria-label="Product type"></select>
+                    <span class="text-body-secondary fw-normal">/ Logs</span>
+                </h5>
+                <span id="plKindTypeBadge" class="badge rounded-pill pl-badge d-none"></span>
+                <button id="plKindNewTypeToggle" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Create a product type">+ New type</button>
+                <span id="plKindNewTypeBox" class="input-group input-group-sm w-auto d-none">
+                    <input id="plKindNewTypeName" class="form-control" placeholder="a-z, 0-9, '-', '_'" aria-label="Name of the new product type" data-error-key="name" autocomplete="off" />
+                    <button id="plKindCreateType" class="btn btn-outline-primary" type="button">Create</button>
+                    <button id="plKindNewTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
+                </span>
+                <div id="plKindStateBox" class="ms-auto d-flex align-items-center gap-2 d-none">
+                    <label for="plKindStateOf" class="small text-body-secondary mb-0">State of</label>
+                    <select id="plKindStateOf" class="form-select form-select-sm w-auto" aria-label="State of product"></select>
+                </div>
+            </div>
 
-                    <div id="plKindTree" class="d-none">
-                        <label for="plKindStateOf" class="form-label small mb-0">State of</label>
-                        <select id="plKindStateOf" class="form-select form-select-sm mb-2" aria-label="State of product"></select>
-                        <h6 class="small fw-medium mb-1">Modules and kinds</h6>
-                        <ul id="plKindModules" class="list-unstyled small mb-2"></ul>
-                        <p id="plKindOverrideHint" class="text-muted small mb-2">
-                            Kinds marked "application" are declared by a module's application through its collector, for the product chosen in
-                            "State of" or, without one, for every product of the type, and are read. A kind set here wins over a kind of the same
-                            name that an application declares for the same module: the application's kind is then not read. Override copies a
-                            declared kind here, with its mask, start pattern and VRL, to edit and Save. Switch off stops reading a declared kind on
-                            every product of the type after Save; Switch on reads it again where the hosts stopped.
-                        </p>
-                        @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
-                        <div id="plKindNotYetBox" class="mb-2"></div>
+            <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
+            <p id="plKindNoType" class="text-body-secondary">Choose a product type.</p>
+
+            <div id="plKindLayout" class="pl-kind-layout d-none">
+                <div id="plKindTree" class="card pl-card align-self-start">
+                    <div class="pl-card-head d-flex align-items-center">
+                        <span>Modules and categories</span>
+                        <span id="plKindOverrideHint" class="pl-info ms-auto" tabindex="0"
+                              title="A category marked app is declared by a module's application through its collector (for the product in &quot;State of&quot;, or for every product of the type) and is read. A category set here wins over one of the same name that an application declares for the same module. Override copies a declared category here to edit; Switch off stops reading it on every product of the type after Save.">
+                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">A category marked app is declared by a module's application and is read. A kind set here wins over a kind of the same name that an application declares for the same module. Override copies it here to edit; Switch off stops reading it after Save.</span>
+                        </span>
+                    </div>
+                    <ul id="plKindModules" class="list-unstyled mb-0 pl-tree"></ul>
+                    @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
+                    <div id="plKindNotYetBox"></div>
+                    <div class="pl-card-foot">
                         <div class="input-group input-group-sm">
                             <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
                             <button id="plKindAddModule" class="btn btn-outline-secondary" type="button">+ Module</button>
@@ -129,52 +162,60 @@
                     </div>
                 </div>
 
-                <div class="col-lg-8">
-                    <p id="plKindEmpty" class="text-muted">Choose a product type, then a kind.</p>
-                    <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
+                <div id="plKindCard" class="card pl-card pl-card-body">
+                    <p id="plKindEmpty" class="text-body-secondary mb-0">Choose a category in the tree.</p>
+
+                    @* A category an application declares (#2118 part 5c): read-only, with Override (5d) and Switch off (5e). *@
+                    <div id="plKindDeclared" class="d-none"></div>
 
                     <div id="plKind" class="d-none">
-                        <h6 id="plKindTitle" class="mb-0"></h6>
-                        <div id="plKindCounters" class="mb-2"></div>
-                        <div class="row g-2 mb-2">
-                            <div class="col-md-4">
-                                <label for="plKindName" class="form-label small mb-0">Kind (the field kind)</label>
-                                <input id="plKindName" class="form-control form-control-sm" autocomplete="off" />
-                                <div class="form-text">Renaming a kind or its module makes the hosts read its files again from the start.</div>
+                        <div class="d-flex align-items-baseline justify-content-between gap-2 mb-2">
+                            <h6 id="plKindTitle" class="mb-0 pl-card-title"></h6>
+                            <div id="plKindCounters"></div>
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-md-6">
+                                <label for="plKindName" class="form-label small text-body-secondary mb-1">Category (kind)</label>
+                                <input id="plKindName" class="form-control form-control-sm font-monospace" autocomplete="off"
+                                       title="The value of the field kind. Renaming a category or its module makes the hosts read its files again from the start." />
                             </div>
-                            <div class="col-md-8">
-                                <label for="plKindMask" class="form-label small mb-0">Files to read (under the module's folder)</label>
-                                <input id="plKindMask" class="form-control form-control-sm" placeholder="* Info.log" autocomplete="off" />
+                            <div class="col-md-6">
+                                <label for="plKindMask" class="form-label small text-body-secondary mb-1">Files to read</label>
+                                <input id="plKindMask" class="form-control form-control-sm font-monospace" placeholder="* Info.log" autocomplete="off" spellcheck="false"
+                                       title="A file mask under the module's folder; only .log and .csv files are read." />
                             </div>
                         </div>
-                        <div class="row g-2 mb-2 align-items-end">
-                            <div class="col-md-5">
-                                <label for="plKindParsing" class="form-label small mb-0">Parsing</label>
-                                <select id="plKindParsing" class="form-select form-select-sm"></select>
-                            </div>
-                            <div class="col-md-4"><span id="plKindUsedBy" class="small text-muted"></span></div>
-                            <div class="col-md-3"><button id="plKindNewParsing" class="btn btn-sm btn-outline-secondary w-100" type="button">New parsing</button></div>
+                        <hr class="my-3" />
+                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                            <label for="plKindParsing" class="small text-body-secondary mb-0">Parsing</label>
+                            <select id="plKindParsing" class="form-select form-select-sm w-auto pl-parsing-select"></select>
+                            <span id="plKindUsedBy" class="small text-body-secondary"></span>
+                            <button id="plKindNewParsing" class="btn btn-link btn-sm p-0 ms-auto pl-small-link" type="button"
+                                    title="Give this category a parsing of its own: a copy of the one it has, so the other categories keep theirs.">New parsing</button>
                         </div>
                         <div id="plKindParsingFields">
-                            <label for="plKindParsingName" class="form-label small mb-0">Parsing name</label>
-                            <input id="plKindParsingName" class="form-control form-control-sm mb-2" autocomplete="off" />
-                            <label for="plKindStart" class="form-label small mb-0">A record starts with (a regex: a line that matches starts a record, the lines up to the next match, a stack trace, join it; empty: each line is a record)</label>
-                            <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" />
-                            <label for="plKindVrl" class="form-label small mb-0">VRL</label>
-                            <textarea id="plKindVrl" class="form-control form-control-sm font-monospace mb-2" rows="10" spellcheck="false"></textarea>
+                            <div class="d-flex align-items-center gap-2 mb-2">
+                                <label for="plKindParsingName" class="small text-body-secondary mb-0 text-nowrap">Parsing name</label>
+                                <input id="plKindParsingName" class="form-control form-control-sm pl-parsing-name" autocomplete="off" />
+                            </div>
+                            <label for="plKindStart" class="form-label small text-body-secondary mb-1"
+                                   title="A regex: a line that matches starts a record, and the lines up to the next match (a stack trace) join it. Empty: each line is a record.">A record starts with</label>
+                            <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" spellcheck="false" />
+                            <label for="plKindVrl" class="form-label small text-body-secondary mb-1">VRL</label>
+                            <textarea id="plKindVrl" class="form-control form-control-sm font-monospace" rows="8" spellcheck="false"></textarea>
                         </div>
-                        <div class="d-flex gap-2">
-                            <button id="plKindRemove" class="btn btn-sm btn-outline-danger" type="button">Remove the kind</button>
+                        <div class="text-end mt-1">
+                            <button id="plKindRemove" class="btn btn-link btn-sm p-0 text-danger pl-small-link" type="button">Remove the category</button>
                         </div>
                     </div>
 
-                    <div id="plKindSaveBar" class="d-none mt-3">
+                    <div id="plKindSaveBar" class="d-flex flex-wrap align-items-center gap-2 mt-3 pt-3 border-top">
                         <button id="plKindSave" class="btn btn-sm btn-primary" type="button">Save</button>
-                        <span id="plKindDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                        <p class="text-muted small mt-2 mb-0">
-                            Save sends the configuration to the hosts of every product of the type. The VRL runs on the lines of the kinds that
-                            choose its parsing; a host that cannot compile it keeps its last good configuration and the product's page shows why.
-                        </p>
+                        <span id="plKindDirty" class="small text-body-secondary d-none">Unsaved changes</span>
+                        <span class="pl-info" tabindex="0" title="Save writes the whole tree and sends the configuration to the hosts of every product of the type. The VRL runs on the lines of the categories that choose its parsing; a host that cannot compile it keeps its last good configuration and the product's page shows why.">
+                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">Save sends the configuration to the hosts of every product of the type.</span>
+                        </span>
+                        <span id="plKindApplied" class="small text-body-secondary ms-auto"></span>
                     </div>
                 </div>
             </div>

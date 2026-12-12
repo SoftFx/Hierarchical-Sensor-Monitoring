@@ -22,6 +22,14 @@ namespace HSMServer.Model.ProductLogsPage
         // 2026-12-08); every other tab stays reachable by its own link.
         public static readonly IReadOnlyList<string> Tabs = [ModulesTab, "kinds", ProductsTab, "names", "types", "hosts"];
 
+        // The tabs in the tab strip (owner, 2026-12-12: the first version shows only the two tabs of the simple path). The
+        // others are hidden, not removed: their pane, scripts, actions and ?tab= address work as before, and a tab opened by
+        // its address shows in the strip. To show a tab again, add it here.
+        public static readonly IReadOnlyList<string> ShownTabs = [ModulesTab, "kinds"];
+
+        /// <summary>Whether the tab is in the tab strip: one of <see cref="ShownTabs"/>, or the tab the address opened.</summary>
+        public bool IsInStrip(string tab) => ShownTabs.Contains(tab) || tab == Tab;
+
         // The sections of a product type on the types tab; the values of ?section=. The first opens by default.
         public static readonly IReadOnlyList<string> TypeSections = ["rules", "sources", "masking"];
 

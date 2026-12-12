@@ -1,24 +1,27 @@
-// The simple path of product logs (#2118), two tabs of the page:
-// - "Logs of a product": the product's module table (Module | Log folder | Set by | State), the folder each module writes
-//   its logs to, entered by an administrator (one folder on every host) or reported by the module through its collector
-//   (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on every host;
-//   part 5a: with the kinds its application declared, shown read-only; part 5c: read, each with its state, or marked
-//   overridden where the type has a kind of the same name in the module; part 5e: or marked switched off on the type);
-// - "Logs of a type": the type's tree module -> kind, and the kind editor (name, file mask, parsing with its start pattern
-//   and VRL). A parsing is shared by the kinds that choose it; "New parsing" gives the kind its own copy. The kinds the
-//   applications of the type's products declare are shown read-only with the origin "application" (part 5c); a kind set
-//   here of the same module and name wins over them. Override (part 5d) copies a declared kind into the draft as such a kind;
-//   Switch off (part 5e) puts it on the draft's list of switched-off kinds, read on no product of the type, and Switch on
-//   takes it off again.
+// The simple path of product logs (#2118), two tabs of the page, laid out as the owner's prototype of 2026-12-08:
+// - "Logs of a product": the product chosen in the header, its product type, and the module table in one card (Module |
+//   Log folder | Set by | State), the folder each module writes its logs to, entered here (one folder on every host) or
+//   reported by the module through its collector (#2118 part 4: per host, shown read-only and never sent by Save; an
+//   administrator's row of a module wins on every host; part 5a: with the kinds its application declared, shown read-only;
+//   part 5c: read, each with its state, or marked overridden where the type has a kind of the same name in the module;
+//   part 5e: or marked switched off on the type); then the card of the hosts that ship the product's logs.
+// - "Logs of a type": the type chosen in the header, the tree module -> category (kind) in one card, each category with one
+//   state, and the card of the chosen category: a category set here is edited (name, file mask, parsing with its start
+//   pattern and VRL); one the applications of the type's products declare is shown read-only with Override (part 5d: copies
+//   it into the draft as a category set here, which wins over it) and Switch off (part 5e: puts it on the draft's list of
+//   switched-off kinds, read on no product of the type; Switch on takes it off again). A parsing is shared by the
+//   categories that choose it; "New parsing" gives one its own copy.
 // Each Save writes the whole table or tree (with the type's switched-off kinds) with the revision it was read at; a
 // concurrent change is refused (409).
 // Both tabs also draw the rest of the first version as placeholders (placeholders.ts): disabled, marked, doing nothing.
 // A row a module reported is not part of the draft: its Remove asks, then removes it on the server at once.
+// Two small controls keep within reach what the hidden tabs held and the simple path needs (#2118, owner 2026-12-12):
+// giving the product its type, and creating a product type; both call the actions those tabs call.
 
-import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductLogs, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
-import { reportFailure, showSummary } from './errors';
+import { DeclaredKind, failed, get, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductHosts, ProductLogs, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
+import { clearErrors, reportFailure, showSummary } from './errors';
 import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
-import { NotInTheFirstVersion, notYet, notYetButton, notYetMark, originMark } from './placeholders';
+import { appMarker, NotInTheFirstVersion, notYet, notYetButton, notYetMark } from './placeholders';
 import { loadShippingHosts } from './shipping-hosts';
 
 export interface ModuleLogsTabs {
@@ -36,45 +39,37 @@ const StateNames: Record<string, string> = {
     refused: 'Refused',
 };
 
-const StateClasses: Record<string, string> = {
-    noKinds: 'bg-secondary',
-    notAllowed: 'bg-warning text-dark',
-    problem: 'bg-danger',
-    notSent: 'bg-secondary',
-    waiting: 'bg-info text-dark',
-    read: 'bg-success',
-    refused: 'bg-danger',
-};
-
-function stateBadge(state: string | null | undefined, detail: string | null | undefined): HTMLElement {
-    const badge = el('span', { className: `badge ${StateClasses[state ?? ''] ?? 'bg-secondary'}`, text: StateNames[state ?? ''] ?? state ?? '' });
+// A state as coloured text, as the prototype draws it; the detail in its title.
+function stateText(state: string | null | undefined, detail: string | null | undefined): HTMLElement {
+    const node = el('span', { className: `pl-state pl-state-${state ?? 'muted'}`, text: StateNames[state ?? ''] ?? state ?? '' });
 
     if (detail)
-        badge.title = detail;
+        node.title = detail;
 
-    return badge;
+    return node;
 }
 
-// Who set a row: an administrator, or the module's application through its collector (#2118, part 4), from one host or,
-// when the collector had no computer name, for every host.
-function originName(origin: string | null | undefined, host?: string | null): string {
+// Who set a row: an administrator on this page, or the module's application through its collector (#2118, part 4), from
+// one host or, when the collector had no computer name, for every host.
+function originCell(origin: string | null | undefined, host?: string | null): HTMLTableCellElement {
     if (origin !== 'collector')
-        return 'Administrator';
+        return el('td', { className: 'text-body-secondary', text: 'Entered here',
+            attrs: { title: 'Entered on this page: the folder on every host of the product. Only .log and .csv files are read.' } });
 
-    return host ? `Application (${host})` : 'Application (every host)';
+    return el('td', { className: 'text-body-secondary', text: host ? `Application (${host})` : 'Application (every host)' });
 }
 
 function stateCell(state: ModuleLog | undefined): HTMLElement {
     const td = el('td');
 
     if (state) {
-        td.appendChild(stateBadge(state.state, state.detail));
+        td.appendChild(stateText(state.state, state.detail));
 
         if (state.detail)
-            td.appendChild(el('div', { className: 'small text-muted', text: state.detail }));
+            td.appendChild(el('div', { className: 'small text-body-secondary text-break', text: state.detail }));
     }
     else
-        td.appendChild(el('span', { className: 'small text-muted', text: 'Not saved' }));
+        td.appendChild(el('span', { className: 'text-body-secondary', text: 'Not saved' }));
 
     return td;
 }
@@ -91,10 +86,14 @@ function fillSelect(select: HTMLSelectElement, items: { value: string; text: str
     select.value = selected ?? '';
 }
 
+function plural(count: number, word: string): string {
+    return `${count} ${word}${count === 1 ? '' : 's'}`;
+}
+
 // === Placeholders of the first version (#2118): drawn disabled, they do nothing ===
 
 function openLogsPlaceholder(): HTMLButtonElement {
-    return notYetButton('Open logs', "Will open this module's lines in the log viewer.");
+    return notYetButton('Open logs', "Will open this product's lines in the log viewer.", 'btn btn-sm btn-outline-secondary', 'fa-solid fa-arrow-up-right-from-square');
 }
 
 const ReportedRowComesBack = 'If the module reports its folder again, the row comes back.';
@@ -105,7 +104,7 @@ const OverriddenByType = "overridden by the type's kind";
 
 // "Overridden by the type's kind": a declared kind the type's tree has a kind of the same name for, in the same module.
 function overriddenMark(text: string = OverriddenByType): HTMLElement {
-    return el('span', { className: 'badge bg-light text-dark border pl-declared-overridden', text,
+    return el('span', { className: 'pl-state-muted pl-declared-overridden', text,
         attrs: { title: `${TypeKindWins} The type's kind is read instead (its mask and parsing).` } });
 }
 
@@ -113,7 +112,7 @@ const SwitchedOffOnType = 'switched off on the type';
 
 // "Switched off": a declared kind the type switched off (#2118 part 5e), read on no product of the type.
 function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
-    return el('span', { className: 'badge bg-light text-muted border pl-declared-switched-off', text,
+    return el('span', { className: 'pl-state-muted pl-declared-switched-off', text,
         attrs: { title: 'The product type switched this kind off: it is read on no product of the type. Switch it on on "Logs of a type".' } });
 }
 
@@ -131,10 +130,10 @@ function declaredKinds(row: ModuleLog): HTMLElement {
             el('code', { className: 'small', text: kind.mask }), ' ',
             kind.overriddenByType ? overriddenMark()
                 : kind.switchedOffByType ? switchedOffMark()
-                    : read?.state ? stateBadge(read.state, read.detail) : null);
+                    : read?.state ? stateText(read.state, read.detail) : null);
 
         if (kind.startPattern || kind.vrl) {
-            const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-muted', text: 'Parsing' }));
+            const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-body-secondary', text: 'Parsing' }));
 
             if (kind.startPattern)
                 details.appendChild(el('div', { className: 'small' }, 'Start pattern: ', el('code', { text: kind.startPattern })));
@@ -149,13 +148,14 @@ function declaredKinds(row: ModuleLog): HTMLElement {
     }
 
     return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: TypeKindWins } },
-        el('div', { className: 'text-muted', text: 'Kinds declared by the application' }),
+        el('div', { className: 'text-body-secondary', text: 'Categories declared by the application' }),
         list);
 }
 
+// "lines today" in the title of a category's card: shown as a dash, never a number.
 function countersPlaceholder(): HTMLElement {
-    return notYet('div', 'Will count the lines of this kind read today, and those its parsing could not parse.', 'small pl-not-yet-counters',
-        'lines today \u2014 \u00b7 unparsed lines \u2014 ', notYetMark());
+    return notYet('span', 'Will count the lines of this category read today.', 'small text-nowrap pl-not-yet-counters',
+        '\u2014 lines today ', notYetMark());
 }
 
 // What an application's kind on the type's tree offers (#2118): Override (part 5d) copies it into the type's draft as a
@@ -176,7 +176,7 @@ const SwitchOffChangesNothing = "The type's tree has a kind of this name in the 
 const SwitchOnTitle = 'Reads this kind again on the products of the type, after Save, where the hosts stopped.';
 
 function switchOnButton(onSwitchOn: () => void): HTMLButtonElement {
-    const switchOn = button('Switch on', 'btn btn-link btn-sm p-0', onSwitchOn, SwitchOnTitle);
+    const switchOn = button('Switch on', 'btn btn-link btn-sm p-0 pl-small-link', onSwitchOn, SwitchOnTitle);
     switchOn.setAttribute('data-pl-switch-on', '');
 
     return switchOn;
@@ -184,17 +184,17 @@ function switchOnButton(onSwitchOn: () => void): HTMLButtonElement {
 
 function applicationKindActions(overridden: boolean, switchedOff: boolean, onOverride: () => void, onSwitch: () => void): HTMLElement {
     if (switchedOff)
-        return el('div', { className: 'd-flex flex-wrap gap-2 my-1 pl-kind-actions' }, switchOnButton(onSwitch));
+        return el('div', { className: 'd-flex flex-wrap gap-3 pl-kind-actions' }, switchOnButton(onSwitch));
 
-    const override = button('Override', 'btn btn-link btn-sm p-0', onOverride, overridden ? AlreadyOverridden : OverrideTitle);
+    const override = button('Override', 'btn btn-link btn-sm p-0 pl-small-link', onOverride, overridden ? AlreadyOverridden : OverrideTitle);
     override.setAttribute('data-pl-override', '');
     override.disabled = overridden;
 
-    const switchOff = button('Switch off', 'btn btn-link btn-sm p-0', onSwitch, overridden ? SwitchOffChangesNothing : SwitchOffTitle);
+    const switchOff = button('Switch off', 'btn btn-link btn-sm p-0 pl-small-link', onSwitch, overridden ? SwitchOffChangesNothing : SwitchOffTitle);
     switchOff.setAttribute('data-pl-switch-off', '');
     switchOff.disabled = overridden;
 
-    return el('div', { className: 'd-flex flex-wrap gap-2 my-1 pl-kind-actions' }, override, switchOff);
+    return el('div', { className: 'd-flex flex-wrap gap-3 pl-kind-actions' }, override, switchOff);
 }
 
 // A kind the applications of the type's products declare for one module (#2118 part 5c), as the type tab gathers it: its
@@ -215,54 +215,55 @@ function hostsOk(state: { hosts: ModuleKindHost[] } | null | undefined): string 
     return state ? `${state.hosts.filter(h => h.state === 'ok').length}/${state.hosts.length} hosts ok` : '';
 }
 
+// The one state of a category on the tree (the prototype's): "ok" when every host reads it, the count of hosts that report
+// a problem, or the row's state in a word; nothing while no product is chosen in "State of".
+function kindStateOnTree(state: (Pick<ModuleKindState, 'state' | 'detail'> & { hosts: ModuleKindHost[] }) | null | undefined): HTMLElement | null {
+    if (!state)
+        return null;
+
+    const notOk = state.hosts.filter(h => h.state !== 'ok').length;
+    const attrs = { 'data-pl-kind-state': state.state ?? '', title: [hostsOk(state), state.detail].filter(Boolean).join('. ') };
+
+    if (state.state === 'read' && notOk === 0)
+        return el('span', { className: 'pl-state pl-state-ok', text: 'ok', attrs });
+
+    if (notOk > 0)
+        return el('span', { className: 'pl-state pl-state-warn', text: String(notOk), attrs });
+
+    return el('span', { className: `pl-state pl-state-${state.state ?? 'muted'}`, text: (StateNames[state.state ?? ''] ?? state.state ?? '').toLowerCase(), attrs });
+}
+
 const MaxWhere = 5;
 
 // The base of a parsing name Override makes ("<module>-<kind>"): a parsing name is at most 64 characters, and
 // uniqueParsingName may add " <n>".
 const MaxMadeParsingName = 56;
 
-// A kind an application declares, on the type's tree: read-only, with the origin "application". Where the tree has a kind
-// of the same name in the module, it is marked overridden (the kind set here wins) and its Override and Switch off are
-// disabled. A kind switched off on the type (in the draft) is greyed, marked "switched off", and offers Switch on.
-function applicationKindItem(kind: DeclaredOnType, overridden: boolean, switchedOff: boolean, onOverride: () => void, onSwitch: () => void): HTMLElement {
-    const off = switchedOff && !overridden;
-    const where = [...kind.where];
-    const shown = where.slice(0, MaxWhere).join(', ') + (where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : '');
-    const hosts = overridden || off || !kind.hosts ? '' : hostsOk({ hosts: kind.hosts });
-    // Declared differently on several rows: Override copies the first, to be edited here.
-    const differs = !overridden && !off && kind.declarations.size > 1
-        ? el('div', { className: 'small text-muted', attrs: { 'data-pl-override-first': '' },
-            text: `declared in ${kind.declarations.size} ways: Override copies the first (mask ${kind.first.mask})` })
-        : null;
-
-    return el('li', { className: `mb-1${off ? ' pl-switched-off' : ''}`, attrs: { 'data-pl-application-kind': kind.name } },
-        el('span', { text: kind.name }), originMark('application'),
-        el('span', { className: 'text-muted ms-2', text: [...kind.masks].join(', ') }),
-        overridden ? el('span', { className: 'ms-2' }, overriddenMark('overridden: set here wins')) : null,
-        off ? el('span', { className: 'ms-2' }, switchedOffMark('switched off')) : null,
-        hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
-        el('div', { className: 'small text-muted', text: `declared by ${shown}` }),
-        differs,
-        applicationKindActions(overridden, off, onOverride, onSwitch),
-        overridden || off ? null : countersPlaceholder());
+// A module of the tree: its folder icon, its name and its controls.
+function moduleHeader(name: string, ...rest: (Node | null)[]): HTMLElement {
+    return el('div', { className: 'pl-tree-module' },
+        el('i', { className: 'fa-regular fa-folder', attrs: { 'aria-hidden': 'true' } }),
+        el('span', { className: 'pl-tree-module-name', text: name }),
+        ...rest);
 }
 
-// The parts of the type's tree that come later: the modules only a product has, and Windows events (deferred by the owner
-// past the first version).
+// The parts of the type's tree that come later: Windows events (deferred by the owner past the first version), drawn as a
+// module of the tree, and the modules only a product has.
 function typePlaceholders(): HTMLElement {
-    const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'mb-1 pl-not-yet-node',
-        el('span', { className: 'fw-medium', text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion),
-        el('ul', { className: 'list-unstyled ms-3 mb-1' }, el('li', {}, el('span', { text: 'system' }), ' ', notYetMark('example'))));
+    const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'pl-not-yet-node',
+        el('div', { className: 'pl-tree-module' },
+            el('i', { className: 'fa-brands fa-windows', attrs: { 'aria-hidden': 'true' } }),
+            el('span', { text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion)),
+        el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' },
+            el('li', { className: 'pl-tree-kind' }, el('span', { text: 'system' }), ' ', notYetMark('example'))));
 
     const onlyOnAProduct = notYet('div', 'Will list the modules a product of the type reports or has entered on its page that this tree does not hold, '
-        + 'for the product chosen in "State of".', 'mt-2 p-1 pl-not-yet-node',
-        el('h6', { className: 'small fw-medium mb-1' }, 'Modules only on a product ', notYetMark()),
-        el('ul', { className: 'list-unstyled mb-0' },
-            el('li', {}, el('span', { text: 'Scheduler' }), ' ', notYetMark('example'),
-                el('span', { className: 'ms-2', text: 'entered on the product, not in this tree' }))));
+        + 'for the product chosen in "State of".', 'pl-tree-module fw-normal pl-not-yet-node',
+        el('i', { className: 'fa-regular fa-folder-open', attrs: { 'aria-hidden': 'true' } }),
+        el('span', { text: 'Modules only on a product' }), ' ', notYetMark());
 
     return el('div', { attrs: { id: 'plKindNotYet' } },
-        el('ul', { className: 'list-unstyled small mb-1' }, windowsEvents),
+        el('ul', { className: 'list-unstyled mb-0' }, windowsEvents),
         onlyOnAProduct);
 }
 
@@ -283,12 +284,18 @@ function initProductTab(data: PageData): () => Promise<void> {
     const rowsBody = byId('plModRows');
     const summary = byId('plModSummary');
     const dirtyNote = byId('plModDirty');
+    const typeBox = byId('plModTypeBox');
+    const typeEdit = byId('plModTypeEdit');
+    const typeChange = byId('plModTypeChange');
+    const typeSelect = byId<HTMLSelectElement>('plModTypeSelect');
     let productId: string | null = data.productId ?? null;
     let answer: ProductModuleLogs | null = null;
     let rows: (ModuleFolder & { state?: ModuleLog })[] = [];
     // The rows the modules reported through their collectors (#2118, part 4): shown, never written by Save.
     let reported: ModuleLog[] = [];
     let filled = false;
+
+    byId('plModOpenLogs').appendChild(openLogsPlaceholder());
 
     function markDirty(dirty: boolean): void {
         show(dirtyNote, dirty);
@@ -330,6 +337,10 @@ function initProductTab(data: PageData): () => Promise<void> {
         });
     }
 
+    function removeButton(onClick: () => void, title?: string): HTMLButtonElement {
+        return button('Remove', 'btn btn-link btn-sm p-0 text-danger pl-small-link', onClick, title);
+    }
+
     function render(): void {
         clear(rowsBody);
 
@@ -337,37 +348,44 @@ function initProductTab(data: PageData): () => Promise<void> {
             rowsBody.appendChild(noteRow('No module folder yet.', 5));
 
         rows.forEach((row, index) => {
-            const module = el('input', { className: 'form-control form-control-sm', attrs: { placeholder: 'Api', 'data-error-key': `modules[${index}].module`, autocomplete: 'off' } });
-            const folder = el('input', { className: 'form-control form-control-sm font-monospace', attrs: { placeholder: 'D:\\Logs\\Billing\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off' } });
+            const module = el('input', { className: 'form-control form-control-sm pl-row-input', attrs: { placeholder: 'Api', 'aria-label': 'Module', 'data-error-key': `modules[${index}].module`, autocomplete: 'off' } });
+            const folder = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input', attrs: { placeholder: 'D:\\Logs\\Billing\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off', spellcheck: 'false' } });
             module.value = row.module;
             folder.value = row.folder;
+            folder.setAttribute('aria-label', `Log folder of ${row.module || 'the module'}`);
             module.addEventListener('input', () => { row.module = module.value; row.state = undefined; markDirty(true); });
             folder.addEventListener('input', () => { row.folder = folder.value; row.state = undefined; markDirty(true); });
 
             rowsBody.appendChild(el('tr', {},
                 el('td', {}, module),
                 el('td', {}, folder),
-                cell(originName(row.origin)),
+                originCell(row.origin),
                 stateCell(row.state),
-                el('td', { className: 'text-nowrap' },
-                    button('Remove', 'btn btn-sm btn-outline-danger', () => { rows.splice(index, 1); markDirty(true); render(); }),
-                    ' ', openLogsPlaceholder())));
+                el('td', { className: 'text-end' }, removeButton(() => { rows.splice(index, 1); markDirty(true); render(); }))));
         });
 
         // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
         for (const row of reported)
             rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
                 el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row) : null),
-                cell(row.folder, 'font-monospace'),
-                cell(originName(row.origin, row.host)),
+                cell(row.folder, 'font-monospace small text-break'),
+                originCell(row.origin, row.host),
                 stateCell(row),
-                el('td', { className: 'text-nowrap' },
-                    button('Remove', 'btn btn-sm btn-outline-danger', () => void removeReported(row),
-                        `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`),
-                    ' ', openLogsPlaceholder())));
+                el('td', { className: 'text-end' },
+                    removeButton(() => void removeReported(row), `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`))));
 
         // Only over a table that was read: after a failed read nothing is known about the reported rows.
         show(byId('plModNoneReported'), !!answer && reported.length === 0);
+    }
+
+    function renderType(type: string | null): void {
+        const badge = byId('plModTypeBadge');
+        setText(byId('plModProductType'), type ?? 'none');
+        badge.title = type ? 'The product type says which modules and categories are read, and how they are parsed.'
+            : 'Without a product type no module has categories: nothing is read.';
+        badge.classList.toggle('text-bg-warning', !type);
+        show(typeEdit, false);
+        show(typeChange, true);
     }
 
     // keepDraftAt: keep the unsaved administrator's rows, to be saved against this revision (after a reported row's removal).
@@ -376,6 +394,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         show(summary, false);
         show(pane, !!id);
         show(empty, !id);
+        show(typeBox, false);
 
         if (!id)
             return;
@@ -402,7 +421,8 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         answer = result.data;
         setText(byId('plModProductName'), answer.productName);
-        setText(byId('plModProductType'), answer.productType ?? '(none: no kinds, nothing is read)');
+        renderType(answer.productType);
+        show(typeBox, true);
         reported = answer.modules.filter(m => m.origin === 'collector');
 
         if (keepDraftAt !== undefined) {
@@ -437,15 +457,54 @@ function initProductTab(data: PageData): () => Promise<void> {
         await open(productId);
     }));
 
+    // The product's type, as the Products tab sets it (SetProductType): the module table is read again after it.
+    typeChange.addEventListener('click', () => {
+        fillSelect(typeSelect, data.productTypes.map(t => ({ value: t, text: t })), answer?.productType ?? null, '(none)');
+        clearErrors(typeEdit);
+        show(typeChange, false);
+        show(typeEdit, true);
+        typeSelect.focus();
+    });
+
+    byId('plModTypeCancel').addEventListener('click', () => renderType(answer?.productType ?? null));
+
+    byId('plModTypeSet').addEventListener('click', () => {
+        const id = productId;
+
+        if (!id || !answer)
+            return;
+
+        if (isDirty() && !window.confirm('Setting the type drops the unsaved changes of the table. Go on?'))
+            return;
+
+        void whileSaving(typeEdit, async () => {
+            const value = typeSelect.value || null;
+            const result = await post<ProductLogs>('SetProductType', { productId: id }, { productType: value });
+
+            if (failed(result)) {
+                reportFailure(typeEdit, result, summary);
+                return;
+            }
+
+            const item = data.products.find(p => p.productId === id);
+
+            if (item)
+                item.productType = result.data.productType;
+
+            if (productId === id)
+                await open(id);
+        });
+    });
+
     select.addEventListener('change', () => void open(select.value || null));
 
     // Reopening the tab keeps an unsaved table.
     return async () => {
-        if (!dirtyNote.classList.contains('d-none'))
+        if (isDirty())
             return;
 
         if (!filled) {
-            fillSelect(select, data.products.map(p => ({ value: p.productId, text: p.productName })), productId);
+            fillSelect(select, data.products.map(p => ({ value: p.productId, text: p.productName })), productId, 'Choose a product');
             filled = true;
         }
 
@@ -458,15 +517,22 @@ function initProductTab(data: PageData): () => Promise<void> {
 
 function initTypeTab(data: PageData): () => Promise<void> {
     const typeSelect = byId<HTMLSelectElement>('plKindTypeSelect');
+    const layout = byId('plKindLayout');
+    const noType = byId('plKindNoType');
     const tree = byId('plKindTree');
+    const card = byId('plKindCard');
+    const stateBox = byId('plKindStateBox');
     const stateOf = byId<HTMLSelectElement>('plKindStateOf');
+    const typeBadge = byId('plKindTypeBadge');
     const modulesList = byId('plKindModules');
     const newModule = byId<HTMLInputElement>('plKindNewModule');
     const emptyNote = byId('plKindEmpty');
     const summary = byId('plKindSummary');
     const editor = byId('plKind');
+    const declaredView = byId('plKindDeclared');
     const saveBar = byId('plKindSaveBar');
     const dirtyNote = byId('plKindDirty');
+    const applied = byId('plKindApplied');
     const name = byId<HTMLInputElement>('plKindName');
     const mask = byId<HTMLInputElement>('plKindMask');
     const parsingSelect = byId<HTMLSelectElement>('plKindParsing');
@@ -475,10 +541,15 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const parsingName = byId<HTMLInputElement>('plKindParsingName');
     const start = byId<HTMLInputElement>('plKindStart');
     const vrl = byId<HTMLTextAreaElement>('plKindVrl');
+    const newTypeBox = byId('plKindNewTypeBox');
+    const newTypeToggle = byId('plKindNewTypeToggle');
+    const newTypeName = byId<HTMLInputElement>('plKindNewTypeName');
     let type: ProductType | null = null;
     let modules: TypeModule[] = [];
     let parsings: Parsing[] = [];
+    // The category open in the card: one set here (indexes into the draft), or one an application declares (by name).
     let selected: { module: number; kind: number } | null = null;
+    let selectedDeclared: { module: string; kind: string } | null = null;
     let states: Map<string, ModuleLog> = new Map();
     // The kinds the applications declare, per module and kind name (#2118 part 5c): of the product chosen in "State of",
     // or of every product of the type.
@@ -486,6 +557,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     // The declared kinds switched off on the type (#2118 part 5e), in the draft: Save writes them with the tree.
     let switchedOff: SwitchedOffKind[] = [];
     let filled = false;
+    let appliedRead = 0;
 
     // Drawn once: they do not depend on the type.
     byId('plKindNotYetBox').appendChild(typePlaceholders());
@@ -493,6 +565,10 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
     function markDirty(dirty: boolean): void {
         show(dirtyNote, dirty);
+    }
+
+    function isDirty(): boolean {
+        return !dirtyNote.classList.contains('d-none');
     }
 
     function currentKind(): TypeKind | null {
@@ -516,68 +592,90 @@ function initTypeTab(data: PageData): () => Promise<void> {
         }
     }
 
+    function isOverridden(moduleName: string, kindName: string): boolean {
+        return modules.some(m => m.name === moduleName && m.kinds.some(k => k.name === kindName));
+    }
+
+    function pick(next: { module: number; kind: number } | null, nextDeclared: { module: string; kind: string } | null = null): void {
+        selected = next;
+        selectedDeclared = nextDeclared;
+        renderAll();
+    }
+
+    // A category an application declares, on the tree: quietly marked "app", with one state: "overridden" where a category
+    // set here of the name wins, "off" when switched off on the type, else its hosts' state for the product in "State of".
+    function applicationKindRow(moduleName: string, kind: DeclaredOnType): HTMLElement {
+        const overridden = isOverridden(moduleName, kind.name);
+        const off = !overridden && isSwitchedOff(moduleName, kind.name);
+        const active = selectedDeclared?.module === moduleName && selectedDeclared?.kind === kind.name;
+        const where = [...kind.where];
+        const state = overridden ? el('span', { className: 'pl-state pl-state-muted', text: 'overridden', attrs: { title: AlreadyOverridden } })
+            : off ? el('span', { className: 'pl-state pl-state-muted', text: 'off', attrs: { title: 'Switched off on the type: read on no product of the type.' } })
+                : kind.hosts ? kindStateOnTree({ state: kind.hosts.every(h => h.state === 'ok') && kind.hosts.length > 0 ? 'read' : 'waiting', detail: null, hosts: kind.hosts })
+                    : null;
+
+        return el('li', {
+            className: `pl-tree-kind${active ? ' pl-selected' : ''}${off ? ' pl-switched-off' : ''}${overridden ? ' pl-overridden' : ''}`,
+            attrs: { 'data-pl-application-kind': kind.name },
+        },
+            button(kind.name, 'pl-tree-pick', () => pick(null, { module: moduleName, kind: kind.name })),
+            appMarker(`Declared by the application of ${where.slice(0, MaxWhere).join(', ')}${where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : ''}`),
+            state);
+    }
+
     function renderTree(): void {
         clear(modulesList);
 
-        if (modules.length === 0)
-            modulesList.appendChild(el('li', { className: 'text-muted', text: 'No module yet.' }));
+        if (modules.length === 0 && declared.size === 0)
+            modulesList.appendChild(el('li', { className: 'pl-tree-note', text: 'No module yet.' }));
 
         modules.forEach((module, m) => {
             const state = states.get(module.name);
-            const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
+            const kinds = el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' });
+            const declaredHere = [...declared.get(module.name)?.values() ?? []];
 
-            if (module.kinds.length === 0)
-                kinds.appendChild(el('li', { className: 'text-muted', text: 'No kind: the module is not read.' }));
+            if (module.kinds.length === 0 && declaredHere.length === 0)
+                kinds.appendChild(el('li', { className: 'pl-tree-note', text: 'No categories, not read' }));
 
             module.kinds.forEach((kind, k) => {
                 const active = selected?.module === m && selected?.kind === k;
                 const kindState = state?.kinds.find(s => s.kind === kind.name && s.origin !== 'application');
-                const hosts = hostsOk(kindState);
 
-                kinds.appendChild(el('li', { className: 'mb-1' },
-                    button(kind.name || '(unnamed)', `btn btn-link btn-sm p-0 ${active ? 'fw-bold' : ''}`, () => { selected = { module: m, kind: k }; renderAll(); }),
-                    originMark('set here'),
-                    el('span', { className: 'text-muted ms-2', text: kind.mask }),
-                    hosts ? el('span', { className: 'text-muted ms-2', text: hosts }) : null,
-                    countersPlaceholder()));
+                kinds.appendChild(el('li', { className: `pl-tree-kind${active ? ' pl-selected' : ''}`, attrs: { 'data-pl-kind': kind.name } },
+                    button(kind.name || '(unnamed)', 'pl-tree-pick', () => pick({ module: m, kind: k })),
+                    kindStateOnTree(kindState)));
             });
 
             // The kinds the applications declare for this module; one of the name of a kind set here is overridden by it.
-            for (const kind of declared.get(module.name)?.values() ?? [])
-                kinds.appendChild(applicationKindItem(kind, module.kinds.some(k => k.name === kind.name), isSwitchedOff(module.name, kind.name),
-                    () => override(module.name, kind), () => toggleSwitchedOff(module.name, kind.name)));
+            for (const kind of declaredHere)
+                kinds.appendChild(applicationKindRow(module.name, kind));
 
-            modulesList.appendChild(el('li', { className: 'mb-1' },
-                el('span', { className: 'fw-medium', text: module.name }),
-                originMark('set here'), ' ',
-                state ? stateBadge(state.state, state.detail) : null,
-                button('+ Kind', 'btn btn-link btn-sm p-0 ms-2', () => {
-                    module.kinds.push({ name: '', mask: '', parsing: null });
-                    selected = { module: m, kind: module.kinds.length - 1 };
-                    markDirty(true);
-                    renderAll();
-                }),
-                button('Remove', 'btn btn-link btn-sm p-0 ms-2 text-danger', () => {
-                    modules.splice(m, 1);
-                    selected = null;
-                    markDirty(true);
-                    renderAll();
-                }),
+            const addKind = button('+ category', 'btn btn-link btn-sm p-0 pl-small-link', () => {
+                module.kinds.push({ name: '', mask: '', parsing: null });
+                markDirty(true);
+                pick({ module: m, kind: module.kinds.length - 1 });
+            }, 'Add a category to this module');
+            const remove = button('', 'btn btn-link btn-sm p-0 text-body-secondary pl-small-link', () => {
+                modules.splice(m, 1);
+                markDirty(true);
+                pick(null);
+            }, `Remove the module ${module.name} and its categories`);
+            remove.appendChild(el('i', { className: 'fa-solid fa-xmark', attrs: { 'aria-hidden': 'true' } }));
+            remove.setAttribute('aria-label', `Remove the module ${module.name}`);
+
+            modulesList.appendChild(el('li', { attrs: { 'data-pl-module': module.name } },
+                moduleHeader(module.name, el('span', { className: 'pl-tree-actions' }, addKind, remove)),
                 kinds));
         });
 
-        // A module only the applications declare kinds for: read-only, with the origin "application".
-        for (const [name, moduleKinds] of declared) {
-            if (modules.some(m => m.name === name))
+        // A module only the applications declare kinds for: read-only, quietly marked "app".
+        for (const [moduleName, moduleKinds] of declared) {
+            if (modules.some(m => m.name === moduleName))
                 continue;
 
-            const kinds = el('ul', { className: 'list-unstyled ms-3 mb-1' });
-
-            for (const kind of moduleKinds.values())
-                kinds.appendChild(applicationKindItem(kind, false, isSwitchedOff(name, kind.name), () => override(name, kind), () => toggleSwitchedOff(name, kind.name)));
-
-            modulesList.appendChild(el('li', { className: 'mb-1', attrs: { 'data-pl-application-module': name } },
-                el('span', { className: 'fw-medium', text: name }), originMark('application'), kinds));
+            modulesList.appendChild(el('li', { attrs: { 'data-pl-application-module': moduleName } },
+                moduleHeader(moduleName, appMarker('Only an application declares this module; Override adds it to the tree.')),
+                el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' }, ...[...moduleKinds.values()].map(kind => applicationKindRow(moduleName, kind)))));
         }
 
         // The switched-off kinds not drawn above: no product shown declares them now (the module may declare them later), or
@@ -585,15 +683,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const others = switchedOff.filter(k => !shownSwitchedOff(k));
 
         if (others.length > 0)
-            modulesList.appendChild(el('li', { className: 'mt-2', attrs: { 'data-pl-switched-off-others': '' } },
-                el('div', { className: 'small text-muted', text: 'Also switched off (no product shown declares them now, or a kind set here of the name wins):' }),
-                el('ul', { className: 'list-unstyled ms-3 mb-1' },
-                    ...others.map(k => el('li', { className: 'pl-switched-off', attrs: { 'data-pl-switched-off-kind': `${k.module}/${k.kind}` } },
-                        el('span', { text: `${k.module} / ${k.kind}` }), ' ', switchedOffMark('switched off'),
-                        modules.some(m => m.name === k.module && m.kinds.some(x => x.name === k.kind))
-                            ? el('span', { className: 'small text-muted ms-2', text: 'a kind set here of this name is read' })
-                            : null,
-                        el('div', { className: 'pl-kind-actions' }, switchOnButton(() => toggleSwitchedOff(k.module, k.kind))))))));
+            modulesList.appendChild(el('li', { className: 'pl-tree-module fw-normal d-block', attrs: { 'data-pl-switched-off-others': '' } },
+                el('div', { className: 'small text-body-secondary', text: 'Also switched off (no product shown declares them now, or a kind set here of the name wins):' }),
+                el('ul', { className: 'list-unstyled mb-0 mt-1' },
+                    ...others.map(k => el('li', { className: 'pl-switched-off d-flex flex-wrap gap-2 align-items-center', attrs: { 'data-pl-switched-off-kind': `${k.module}/${k.kind}` } },
+                        el('span', { text: `${k.module} / ${k.kind}` }), switchedOffMark('switched off'),
+                        isOverridden(k.module, k.kind) ? el('span', { className: 'small text-body-secondary', text: 'a kind set here of this name is read' }) : null,
+                        el('span', { className: 'pl-kind-actions' }, switchOnButton(() => toggleSwitchedOff(k.module, k.kind))))))));
     }
 
     function isSwitchedOff(moduleName: string, kindName: string): boolean {
@@ -602,8 +698,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
     // Whether a switched-off kind is drawn as a declared kind above: declared by a product shown and not overridden.
     function shownSwitchedOff(kind: SwitchedOffKind): boolean {
-        return !!declared.get(kind.module)?.has(kind.kind)
-            && !modules.some(m => m.name === kind.module && m.kinds.some(k => k.name === kind.kind));
+        return !!declared.get(kind.module)?.has(kind.kind) && !isOverridden(kind.module, kind.kind);
     }
 
     // Switch off and Switch on (#2118 part 5e) change the draft only; Save writes the list with the tree.
@@ -612,7 +707,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             ? switchedOff.filter(k => k.module !== moduleName || k.kind !== kindName)
             : [...switchedOff, { module: moduleName, kind: kindName }];
         markDirty(true);
-        renderTree();
+        renderAll();
     }
 
     // Override (#2118 part 5d): the declared kind becomes a kind set here of the same module and name, in the draft, with
@@ -650,33 +745,87 @@ function initTypeTab(data: PageData): () => Promise<void> {
         }
 
         module.kinds.push({ name: kind.name, mask: kind.first.mask, parsing });
-        selected = { module: m, kind: module.kinds.length - 1 };
         markDirty(true);
-        renderAll();
+        pick({ module: m, kind: module.kinds.length - 1 });
+    }
+
+    // The card of a category an application declares: read-only, where it is declared, its masks and parsing, and what the
+    // type may do with it (Override, Switch off or Switch on).
+    function renderDeclared(moduleName: string, kind: DeclaredOnType): void {
+        const overridden = isOverridden(moduleName, kind.name);
+        const off = !overridden && isSwitchedOff(moduleName, kind.name);
+        const where = [...kind.where];
+        const shown = where.slice(0, MaxWhere).join(', ') + (where.length > MaxWhere ? ` and ${where.length - MaxWhere} more` : '');
+        const readOnly = (label: string, value: string) => el('div', { className: 'col-md-6' },
+            el('div', { className: 'small text-body-secondary mb-1', text: label }),
+            el('div', { className: 'form-control form-control-sm font-monospace bg-body-tertiary text-break', text: value, attrs: { 'aria-readonly': 'true' } }));
+
+        clear(declaredView);
+        declaredView.setAttribute('data-pl-declared-card', kind.name);
+        declaredView.append(
+            el('div', { className: 'd-flex align-items-baseline justify-content-between gap-2 mb-1' },
+                el('h6', { className: 'mb-0 pl-card-title' }, moduleName, el('span', { className: 'text-body-secondary fw-normal', text: ' / ' }), kind.name),
+                overridden || off ? null : countersPlaceholder()),
+            el('div', { className: 'small text-body-secondary mb-2', attrs: { 'data-pl-declared-where': '' }, text: `Declared by the application: ${shown}` }),
+            overridden ? el('div', { className: 'small mb-2' }, overriddenMark('overridden: set here wins')) : null,
+            off ? el('div', { className: 'small mb-2' }, switchedOffMark('switched off')) : null,
+            !overridden && !off && kind.hosts ? el('div', { className: 'small text-body-secondary mb-2', text: hostsOk({ hosts: kind.hosts }) }) : null,
+            !overridden && !off && kind.declarations.size > 1
+                ? el('div', { className: 'small text-body-secondary mb-2', attrs: { 'data-pl-override-first': '' },
+                    text: `declared in ${kind.declarations.size} ways: Override copies the first (mask ${kind.first.mask})` })
+                : null,
+            el('div', { className: 'row g-2' }, readOnly('Category (kind)', kind.name), readOnly('Files to read', [...kind.masks].join(', '))),
+            el('hr', { className: 'my-3' }),
+            kind.first.startPattern ? el('div', { className: 'small text-body-secondary mb-1', text: 'A record starts with' }) : null,
+            kind.first.startPattern ? el('pre', { className: 'small pl-declared-vrl', text: kind.first.startPattern }) : null,
+            kind.first.vrl ? el('div', { className: 'small text-body-secondary mb-1', text: 'VRL' }) : null,
+            kind.first.vrl ? el('pre', { className: 'small pl-declared-vrl', text: kind.first.vrl }) : null,
+            !kind.first.startPattern && !kind.first.vrl ? el('div', { className: 'small text-body-secondary mb-2', text: 'No parsing: lines are stored as they are.' }) : null,
+            applicationKindActions(overridden, off, () => override(moduleName, kind), () => toggleSwitchedOff(moduleName, kind.name)));
     }
 
     function renderEditor(): void {
         const kind = currentKind();
+        const declaredKind = !kind && selectedDeclared ? declared.get(selectedDeclared.module)?.get(selectedDeclared.kind) ?? null : null;
+
+        if (!declaredKind)
+            selectedDeclared = null;
+
         show(editor, !!kind);
-        show(emptyNote, !kind);
+        show(declaredView, !!declaredKind);
+        show(emptyNote, !kind && !declaredKind);
+
+        if (declaredKind && selectedDeclared)
+            renderDeclared(selectedDeclared.module, declaredKind);
 
         if (!kind || !selected)
             return;
 
-        setText(byId('plKindTitle'), `${modules[selected.module].name} / ${kind.name || '(new kind)'}`);
+        renderTitle();
         name.value = kind.name;
         mask.value = kind.mask;
         fillSelect(parsingSelect, parsings.map(p => ({ value: p.name, text: p.name })), kind.parsing, '(no parsing: lines are stored as they are)');
 
         const parsing = parsingOf(kind);
         show(parsingFields, !!parsing);
-        setText(usedBy, parsing ? `used by ${usersOf(parsing.name)} kind(s)` : '');
+        const users = parsing ? usersOf(parsing.name) : 0;
+        setText(usedBy, parsing ? `used by ${users} ${users === 1 ? 'category' : 'categories'}` : '');
 
         if (parsing) {
             parsingName.value = parsing.name;
             start.value = parsing.startPattern ?? '';
             vrl.value = parsing.vrl ?? '';
         }
+    }
+
+    // "<module> / <category>" over the card of a category set here, following its name as it is typed.
+    function renderTitle(): void {
+        const kind = currentKind();
+        const title = byId('plKindTitle');
+        clear(title);
+
+        if (kind && selected)
+            title.append(modules[selected.module].name, el('span', { className: 'text-body-secondary fw-normal', text: ' / ' }), kind.name || '(new category)');
     }
 
     function renderAll(): void {
@@ -691,6 +840,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             kind.name = name.value;
             markDirty(true);
             renderTree();
+            renderTitle();
         }
     });
 
@@ -775,9 +925,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
             return;
 
         modules[selected.module].kinds.splice(selected.kind, 1);
-        selected = null;
         markDirty(true);
-        renderAll();
+        pick(null);
     });
 
     byId('plKindAddModule').addEventListener('click', () => {
@@ -798,7 +947,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     });
 
     // The whole tree with the parsings some kind chose (a parsing no kind chooses is dropped) and the switched-off kinds.
-    byId('plKindSave').addEventListener('click', () => void whileSaving([tree, editor, saveBar], async () => {
+    byId('plKindSave').addEventListener('click', () => void whileSaving([tree, card], async () => {
         if (!type)
             return;
 
@@ -825,20 +974,46 @@ function initTypeTab(data: PageData): () => Promise<void> {
         parsings = (next.parsings ?? []).map(p => ({ ...p }));
         switchedOff = (next.switchedOffKinds ?? []).map(k => ({ ...k }));
         selected = null;
+        selectedDeclared = null;
         show(summary, false);
         markDirty(false);
+        setText(typeBadge, `Product type \u00b7 ${plural(next.productIds.length, 'product')}`);
+        show(typeBadge, true);
 
         const products = data.products.filter(p => next.productIds.includes(p.productId));
         const keep = products.some(p => p.productId === stateOf.value) ? stateOf.value : null;
         fillSelect(stateOf, products.map(p => ({ value: p.productId, text: p.productName })), keep, '(no product)');
         void loadStates();
+        void loadApplied();
         renderAll();
+    }
+
+    // "Applied on N of M products": the products of the type whose every host that ships their logs runs the configuration
+    // composed now (the hosts card of "Logs of a product", read for each product).
+    const StatesReadsAtOnce = 4;
+
+    async function loadApplied(): Promise<void> {
+        const read = ++appliedRead;
+        const products = type?.productIds ?? [];
+        setText(applied, products.length === 0 ? 'No product has this type yet' : '');
+        applied.title = 'Products whose every host that ships their logs runs the configuration composed now.';
+
+        if (products.length === 0)
+            return;
+
+        const results: Awaited<ReturnType<typeof get<ProductHosts>>>[] = [];
+        for (let i = 0; i < products.length; i += StatesReadsAtOnce)
+            results.push(...await Promise.all(products.slice(i, i + StatesReadsAtOnce).map(id => get<ProductHosts>('Hosts', { productId: id }))));
+
+        if (read !== appliedRead)
+            return;
+
+        const count = results.filter(r => !failed(r) && (r.data.shippingHosts ?? []).length > 0 && r.data.shippingHosts.every(h => h.state === 'applied')).length;
+        setText(applied, `Applied on ${count} of ${plural(products.length, 'product')}`);
     }
 
     // The states of the product chosen in "State of", and the kinds the applications declare: of that product, or, with
     // none chosen, of every product of the type (#2118 part 5c).
-    const StatesReadsAtOnce = 4;
-
     async function loadStates(): Promise<void> {
         const productId = stateOf.value;
         const typeName = type?.name;
@@ -893,12 +1068,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
             }
         }
 
-        renderTree();
+        renderAll();
     }
 
     async function openType(typeName: string | null): Promise<void> {
-        show(tree, !!typeName);
-        show(saveBar, !!typeName);
+        show(layout, !!typeName);
+        show(noType, !typeName);
+        show(stateBox, !!typeName);
         show(summary, false);
 
         if (!typeName) {
@@ -907,6 +1083,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
             parsings = [];
             switchedOff = [];
             selected = null;
+            selectedDeclared = null;
+            show(typeBadge, false);
             renderAll();
             return;
         }
@@ -924,16 +1102,61 @@ function initTypeTab(data: PageData): () => Promise<void> {
         apply(result.data);
     }
 
+    function fillTypes(selectedType: string | null): void {
+        fillSelect(typeSelect, data.productTypes.map(t => ({ value: t, text: t })), selectedType, 'Choose a product type');
+    }
+
+    // A product type made here, as the Product types tab makes it (CreateProductType), and opened.
+    newTypeToggle.addEventListener('click', () => {
+        clearErrors(newTypeBox);
+        show(newTypeToggle, false);
+        show(newTypeBox, true);
+        newTypeName.focus();
+    });
+
+    byId('plKindNewTypeCancel').addEventListener('click', () => {
+        newTypeName.value = '';
+        clearErrors(newTypeBox, summary);
+        show(newTypeBox, false);
+        show(newTypeToggle, true);
+    });
+
+    byId('plKindCreateType').addEventListener('click', () => {
+        if (isDirty() && !window.confirm('The open type has unsaved changes. Drop them?'))
+            return;
+
+        void whileSaving(newTypeBox, async () => {
+            const result = await post<ProductType>('CreateProductType', {}, { name: newTypeName.value.trim(), description: null });
+
+            if (failed(result)) {
+                reportFailure(newTypeBox, result, summary);
+                return;
+            }
+
+            clearErrors(newTypeBox, summary);
+            newTypeName.value = '';
+            show(newTypeBox, false);
+            show(newTypeToggle, true);
+
+            if (!data.productTypes.includes(result.data.name))
+                data.productTypes = [...data.productTypes, result.data.name].sort();
+
+            fillTypes(result.data.name);
+            markDirty(false);
+            await openType(result.data.name);
+        });
+    });
+
     typeSelect.addEventListener('change', () => void openType(typeSelect.value || null));
     stateOf.addEventListener('change', () => void loadStates());
 
     // Reopening the tab keeps an unsaved tree.
     return async () => {
-        if (!dirtyNote.classList.contains('d-none'))
+        if (isDirty())
             return;
 
         if (!filled) {
-            fillSelect(typeSelect, data.productTypes.map(t => ({ value: t, text: t })), data.typeName, '(choose a product type)');
+            fillTypes(data.typeName);
             filled = true;
         }
 

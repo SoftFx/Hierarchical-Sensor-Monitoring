@@ -3,8 +3,9 @@ import { testConfig } from '../config.ts';
 import { login } from '../login.ts';
 import { type Locator, type Page } from '@playwright/test';
 
-// #2118: the two simple tabs draw the rest of the first version as placeholders. Each is disabled, carries the class
-// pl-not-yet, aria-disabled="true", a title and a visible mark, and a click on it sends nothing to the server. Remove on
+// #2118: the two simple tabs draw the rest of the first version as placeholders, at the places of the owner's prototype
+// (Open logs in the product's header, "lines today" in a category's card). Each is disabled, carries the class pl-not-yet,
+// aria-disabled="true", a title and one small visible mark, and a click on it sends nothing to the server. Remove on
 // a row a module reported is no placeholder: it works (reported_rows.spec.ts).
 // Override on a kind an application declares is no placeholder either since part 5d, nor its Switch off since part 5e
 // (reported_rows.spec.ts).
@@ -85,16 +86,23 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await write(page, 'SetProductModules', `productId=${productId}`, { modules: [{ module: 'Worker', folder: 'E:\\Work\\Logs' }], expectedRevision: modules.revision });
   });
 
-  test('Logs of a product: Open logs is drawn disabled, the working controls stay, and no example row is drawn', async ({ adminPage: page }) => {
+  test('Logs of a product: Open logs is drawn disabled in the header, the working controls stay, and no example row is drawn', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs?tab=modules');
     await page.locator('#plModProductSelect').selectOption(productId);
     await expect(page.locator('#plModProductName')).toHaveText(productName);
+    await expect(page.locator('#plModProductType')).toHaveText(typeName);
 
-    // The administrator's row keeps its working Remove; Open logs next to it is a placeholder.
+    // Open logs is one placeholder in the product's header, as in the prototype; the rows have none.
+    await expect(page.locator('#plModOpenLogs button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
+    await expect(page.locator('#plModOpenLogs .pl-not-yet-mark')).toHaveText('not working yet');
+    await expect(page.locator('#plModRows [data-pl-not-yet]')).toHaveCount(0);
+
+    // The administrator's row keeps its working Remove, and its folder is an input of the row.
     const adminRow = page.locator('#plModRows tr').filter({ has: page.locator('input') });
     await expect(adminRow).toHaveCount(1);
     await expect(adminRow.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' })).toBeEnabled();
-    await expect(adminRow.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
+    await expect(adminRow.locator('input.font-monospace')).toHaveValue('E:\\Work\\Logs');
+    await expect(adminRow).toContainText('Entered here');
 
     // No module reported its folder here: one sentence says that an application can.
     await expect(page.locator('#plModRows tr')).toHaveCount(1);
@@ -105,32 +113,34 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await expect(page.locator('#plModEmpty')).toBeHidden();
   });
 
-  test('Logs of a type: origin marks, counters, product-only modules and Windows events', async ({ adminPage: page }) => {
+  test('Logs of a type: "lines today" in the category card, product-only modules and Windows events', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs?tab=kinds');
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await expect(page.locator('#plKindTree')).toBeVisible();
+    await expect(page.locator('#plKindTypeBadge')).toHaveText('Product type · 1 product');
 
-    // What exists today is set on the type.
-    const worker = page.locator('#plKindModules > li').filter({ hasText: 'Worker' });
-    await expect(worker.locator('.pl-origin-here')).toHaveCount(2);
-    await expect(worker.locator('.pl-not-yet-counters')).toContainText('lines today —');
-    await expect(worker.locator('.pl-not-yet-counters')).toContainText('unparsed lines —');
+    // The tree draws a category set here without an origin badge and without counters: one state at most.
+    const worker = page.locator('#plKindModules > li[data-pl-module="Worker"]');
+    await expect(worker.locator('[data-pl-kind="event"]')).toBeVisible();
+    await expect(worker.locator('.badge, .pl-app-marker, [data-pl-not-yet]')).toHaveCount(0);
 
-    // The application's sample module is gone (#2118 part 5c): the kinds applications declare are real now
-    // (reported_rows.spec.ts), and the rule that a kind set here wins is a hint on the tab.
+    // The kinds applications declare are real (reported_rows.spec.ts), and the rule that a kind set here wins is a hint
+    // on the tree's card.
     const notYet = page.locator('#plKindNotYet');
-    await expect(notYet.locator('.pl-origin-application')).toHaveCount(0);
+    await expect(notYet.locator('.pl-app-marker')).toHaveCount(0);
     await expect(page.locator('#plKindOverrideHint')).toContainText('A kind set here wins over a kind of the same name that an application declares for the same module');
     await expect(notYet).toContainText('Modules only on a product');
     const windowsEvents = notYet.locator('li', { hasText: 'Windows events' });
     await expect(windowsEvents).toContainText('not in the first version');
     // Its kind is a sample: marked as an example, with no origin label that could pass for a real one.
     await expect(windowsEvents.locator('li', { hasText: 'system' })).toContainText('example');
-    await expect(windowsEvents.locator('.pl-origin')).toHaveCount(0);
+    await expect(windowsEvents.locator('.pl-app-marker')).toHaveCount(0);
 
-    // The kind editor shows the counters of the open kind as placeholders too.
+    // The card of the open category shows "lines today" as a dash, a placeholder.
     await worker.getByRole('button', { name: 'event', exact: true }).click();
+    await expect(page.locator('#plKindTitle')).toHaveText('Worker / event');
     await expect(page.locator('#plKindCounters .pl-not-yet-counters')).toBeVisible();
+    await expect(page.locator('#plKindCounters .pl-not-yet-counters')).toContainText('— lines today');
 
     // Override (part 5d) and Switch off (part 5e) are not drawn as placeholders anywhere on the tab.
     await expect(page.locator('#pl-pane-kinds [data-pl-not-yet]', { hasText: 'Override' })).toHaveCount(0);
