@@ -112,7 +112,7 @@ function sourceMarker(productName: string): HTMLElement {
 function readOnlyField(label: string, value: Node | string, monospace = true): HTMLElement {
     return el('div', { className: 'col-md-6' },
         el('div', { className: 'pl-label', text: label }),
-        el('div', { className: `form-control form-control-sm bg-body-tertiary text-break pl-readonly${monospace ? ' font-monospace' : ''}`, attrs: { 'aria-readonly': 'true' } }, value));
+        el('div', { className: `text-break pl-readonly${monospace ? ' font-monospace' : ''}`, attrs: { 'aria-readonly': 'true' } }, value));
 }
 
 function fillSelect(select: HTMLSelectElement, items: { value: string; text: string }[], selected: string | null, placeholder?: string): void {
@@ -674,6 +674,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
     function markDirty(dirty: boolean): void {
         show(dirtyNote, dirty);
+        showSaveBar();
+    }
+
+    // Save writes the type's tree. A source's card is read-only, so the bar (Save, "Applied on") shows there only while
+    // the tree has unsaved changes that still need it.
+    function showSaveBar(): void {
+        show(saveBar, !selectedSource || isDirty());
     }
 
     function isDirty(): boolean {
@@ -963,6 +970,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         show(declaredView, !!declaredKind);
         show(sourceView, !!sourceRow);
         show(emptyNote, !kind && !declaredKind && !sourceRow);
+        showSaveBar();
 
         if (sourceRow)
             renderSource(sourceRow);

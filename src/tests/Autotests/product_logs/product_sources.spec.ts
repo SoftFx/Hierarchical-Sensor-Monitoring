@@ -124,6 +124,9 @@ test.describe('Product logs page: a product\'s own sources on the two simple tab
     await expect(card.locator('[data-pl-source-advanced]')).toHaveAttribute('href', `/ProductLogs?tab=products&product=${productId}`);
     await expect(page.locator('#plKind')).toBeHidden();
     await expect(page.locator('#plKindDirty')).toBeHidden();
+    // Save writes the type's tree, not a source: with nothing unsaved the card has no Save and no "Applied on".
+    await expect(page.locator('#plKindSaveBar')).toBeHidden();
+    await expect(card.locator('.form-control')).toHaveCount(0);
 
     // "+ Add module" is a quiet row that opens the name in place.
     await expect(page.locator('#plKindNewModule')).toBeHidden();

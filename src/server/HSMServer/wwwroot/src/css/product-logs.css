@@ -232,9 +232,14 @@
     font-family: var(--hsm-font-mono, var(--bs-font-monospace));
 }
 
+/* A read-only value: plain text, not a field (nothing to type in). */
 #productLogsPage .pl-readonly {
+    font-size: 13px;
+    padding: 2px 0 6px;
+}
+
+#productLogsPage .pl-readonly.font-monospace {
     font-size: 12px;
-    min-height: 28px;
 }
 
 #productLogsPage .pl-col-module {
