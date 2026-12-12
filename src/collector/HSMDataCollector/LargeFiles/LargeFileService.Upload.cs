@@ -1279,7 +1279,12 @@ namespace HSMDataCollector.LargeFiles
             {
                 job.Stored = true;
 
-                if (!deleted)
+                // A deleted file is gone from the watch now, not at its next scan: picked again before it, it would begin
+                // an upload that finds nothing while the file connection is still open, and a Stop the owner makes on the
+                // stored count would cut that connection.
+                if (deleted)
+                    job.Watch.Observations.Remove(job.Path);
+                else
                     job.Work.Observation.KnownEntryConfirmed = true;
             }
         }

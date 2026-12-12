@@ -68,6 +68,10 @@ longer the one in progress (its file handle is closed too), so a host that stops
 file is stored finds nothing to cut: the file connection is closed with 1000. Before 5.0.1 the result could come a
 moment earlier, and such a stop aborted the connection. The native collector has always told it after its upload is
 over (conformance `large_file_contract:a_stop_on_a_stored_result_closes_the_file_connection_with_1000`).
+A watched file that is stored and deleted leaves the watch at once. Before 5.3.2 the managed collector forgot it only at
+the next scan, so an upload that ended within the scan interval was followed by an upload of the deleted file: it
+found nothing, but it held the still-open file connection, and a stop on `FilesStored` in that moment aborted the
+connection. The native collector never takes a file again in the run that stored it.
 
 Duplicates: two calls for one sensor path with different options — the first registration stands, the second is said
 once. A path also created by `CreateFileSensor` — allowed; the last registration sent sets the sensor (give both the same
