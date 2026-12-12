@@ -403,6 +403,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Hosts = [.. states.Hosts.Select(h => new ProductLogHostStateDto
                 {
                     Host = h.Host,
+                    Name = h.Label,
                     Platform = h.Platform?.Name(),
                     Version = h.Version,
                     Applied = h.Applied,

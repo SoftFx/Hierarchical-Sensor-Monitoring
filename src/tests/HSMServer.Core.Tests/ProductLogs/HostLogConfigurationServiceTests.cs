@@ -982,6 +982,72 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("not applied", Assert.Single(web2.Sources).State);
         }
 
+        // #2118, found on a field host: a host listed 19 sources, all ok, while it read 11. A source sensor stays in the tree
+        // after its source is gone, and an agent may still name a source it no longer runs (one whose read positions are left
+        // on the host): only what the host's last report says it reads, among the configuration's sources, is shown.
+        [Fact]
+        public async Task AHostsSources_AreThoseOfItsLastReport_AndOfTheConfiguration()
+        {
+            var (logs, hosts) = CreateServices();
+            var a = await AddProductAsync(logs, CreateType(logs));
+            var key = AddKey(a, LogKey);
+            var version = Composed(hosts, a).Version;
+            var components = hosts.GetStates(a.Id).Compositions[HostPlatform.Linux].Sources.Select(s => s.ComponentId).Where(c => c is not null).Distinct().ToList();
+            Assert.True(components.Count >= 2, string.Join(", ", components));
+
+            // An earlier report named two sources of the configuration.
+            var earlier = DateTime.UtcNow - TimeSpan.FromHours(1);
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Configuration", $"{version} applied", time: earlier);
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Sources/{components[0]}", "ok", time: earlier);
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Sources/{components[1]}", "ok", time: earlier);
+
+            // The last report names one of them, and a source the configuration no longer has.
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Configuration", $"{version} applied");
+            await AddValueAsync(key, a, $"web-1/.module/Product logs/Sources/{components[0]}", "ok");
+            await AddValueAsync(key, a, "web-1/.module/Product logs/Sources/src-0123456789abcdef0123456789abcdef", "ok");
+
+            var states = hosts.GetStates(a.Id);
+            var host = Assert.Single(states.Hosts);
+            Assert.Equal([components[0]], host.Sources.Select(s => s.ComponentId));
+
+            // The product's hosts answer (the host details on the page, REST and MCP) carries the same list.
+            Assert.Equal([components[0]], Assert.Single(ProductLogsDtoMapper.ToDto(states).Hosts).Sources.Select(s => s.ComponentId));
+        }
+
+        // #2118, found on a field host: the Hosts tab and the Products tab showed a host by its agent's path (.probe) where
+        // "Logs of a product" showed its name. Every view names it by its name, by the path only when the name is not known.
+        [Fact]
+        public async Task AHost_IsShownByItsName_EverywhereItIsShown_AndByItsPathWithoutOne()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            Assert.True(logs.SetTypeModules(type, [new LogTypeModule { Name = "Api", Kinds = [new LogTypeKind { Name = "event", Mask = "*.log" }] }], [], null, Admin).Success);
+            var billing = await AddProductAsync(logs, type);
+            var key = AddKey(billing, LogKey);
+            Assert.True(logs.SetModuleFolders(billing.Id, ApiFolder, Admin).Success);
+            var states = hosts.GetStates(billing.Id);
+            var component = states.Compositions[HostPlatform.Linux].Sources.Single(s => s.ModuleFolder).ComponentId;
+            var version = Composed(hosts, billing).Version;
+
+            await AddValueAsync(key, billing, $".probe/{Configuration}", $"{version} applied");
+            await AddValueAsync(key, billing, $".probe/Product logs/Sources/{component}", "ok");
+            await AddValueAsync(key, billing, $"db-1/.module/{Configuration}", $"{version} applied");
+            await AddValueAsync(key, billing, $"db-1/.module/Product logs/Sources/{component}", "ok");
+
+            // Without a name the path is all the server knows.
+            states = hosts.GetStates(billing.Id);
+            Assert.Equal([".probe", "db-1"], ProductLogsDtoMapper.ToDto(states).Hosts.Select(h => h.Name));
+
+            await AddValueAsync(key, billing, $".probe/{HostName}", "garage-server");
+            states = hosts.GetStates(billing.Id);
+
+            Assert.Equal([".probe", "db-1/.module"], ProductLogsDtoMapper.ToDto(states).Hosts.Select(h => h.Host));
+            Assert.Equal(["garage-server", "db-1"], ProductLogsDtoMapper.ToDto(states).Hosts.Select(h => h.Name));
+
+            var row = ModuleLogStates.Of(logs.GetProduct(billing.Id).Value.Model, logs.GetProductType(type).Value, states, hosts.GetProductHosts(states, ApiFolder)).Single();
+            Assert.Equal(["garage-server", "db-1"], row.Kinds.Single().Hosts.Select(h => h.Host));
+        }
+
         [Theory]
         [InlineData("0123456789abcdef applied", "0123456789abcdef", true, null)]
         [InlineData("0123456789abcdef not fully applied: pipeline.json refused", "0123456789abcdef", false, "pipeline.json refused")]
@@ -1350,10 +1416,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             return key;
         }
 
-        private async Task AddValueAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null)
+        private async Task AddValueAsync(AccessKeyModel key, ProductModel product, string path, string value, string comment = null, DateTime? time = null)
         {
             var result = await _valuesCache.AddSensorValueAsync(key.Id, product.Id,
-                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = DateTime.UtcNow });
+                new StringSensorValue { Path = path, Value = value, Comment = comment, Time = time ?? DateTime.UtcNow });
 
             Assert.True(result.IsOk, result.Error);
         }

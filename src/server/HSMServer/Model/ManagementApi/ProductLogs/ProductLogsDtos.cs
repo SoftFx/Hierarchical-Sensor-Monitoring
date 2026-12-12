@@ -749,6 +749,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The path of the agent's sensors under the product.
         public string Host { get; init; }
 
+        // How a person knows the host (#2118): its name, else the path above when the agent does not say its name.
+        public string Name { get; init; }
+
         // The platform whose configuration has the reported version; null when none has it.
         public string Platform { get; init; }
 

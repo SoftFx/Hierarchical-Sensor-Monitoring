@@ -260,7 +260,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // A source sensor last posted this long before the host's last report is one the host no longer runs (removed or
         // renamed; the server keeps its sensor): the agents post every source with the configuration, every minute (#2113).
-        public static readonly TimeSpan StaleSourceReport = TimeSpan.FromMinutes(5);
+        // The host's sources come filtered by it already (HostLogConfigurationService.GetStates, #2118).
+        public static readonly TimeSpan StaleSourceReport = HostLogConfigurationService.StaleSourceReport;
 
         // The values of ?state= and ?platform= of the hosts list.
         public static readonly IReadOnlyList<string> HostStates = ["current", "behind", "notApplied", "unknown"];
@@ -316,6 +317,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             ProductId = product.ProductId,
                             ProductName = product.ProductName,
                             Host = host.Host,
+                            Name = host.Label,
                             Platform = host.Platform?.Name(),
                             Version = host.Version,
                             CurrentVersion = current ? host.Version : composition?.Version,
