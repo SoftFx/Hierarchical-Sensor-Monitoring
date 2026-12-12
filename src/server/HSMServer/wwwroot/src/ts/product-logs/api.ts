@@ -246,7 +246,9 @@ export interface LogHostsList {
 export interface LogHostsItem {
     productId: string;
     productName: string | null;
+    // The path of the agent's sensors; name: the host's name, else that path (#2118).
     host: string;
+    name?: string | null;
     platform: string | null;
     version: string | null;
     currentVersion: string | null;
@@ -292,7 +294,9 @@ export interface HostSourceState {
 }
 
 export interface HostState {
+    // The path of the agent's sensors; name: the host's name, else that path (#2118).
     host: string;
+    name?: string | null;
     platform: string | null;
     version: string | null;
     applied: boolean;

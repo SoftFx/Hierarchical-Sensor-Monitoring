@@ -11,16 +11,22 @@ test.describe('Product logs page: access', () => {
 
     await expect(page).toHaveURL(/\/ProductLogs/);
     await expect(page.getByRole('heading', { name: 'Product logs' })).toBeVisible();
-    // #2118: the page opens on "Logs of a product", and the tab strip starts with the two simple tabs.
+    // #2118: the page opens on "Logs of a product", and the tab strip holds the two simple tabs only (owner, 2026-12-12).
     await expect(page.locator('#pl-tab-modules')).toHaveClass(/active/);
     await expect(page.locator('#plModProductSelect')).toBeVisible();
+    await expect(page.locator('#plTabs [data-pl-tab]:visible')).toHaveCount(2);
     await expect(page.locator('#plTabs [data-pl-tab]').nth(0)).toHaveAttribute('data-pl-tab', 'modules');
     await expect(page.locator('#plTabs [data-pl-tab]').nth(1)).toHaveAttribute('data-pl-tab', 'kinds');
+    for (const hidden of ['products', 'names', 'types', 'hosts'])
+      await expect(page.locator(`#pl-tab-${hidden}`), hidden).toBeHidden();
 
-    // The older tabs stay one click away.
-    await page.locator('#pl-tab-products').click();
+    // The hidden tabs are kept: each opens by its address, and is then in the strip.
+    await page.goto('/ProductLogs?tab=products');
+    await expect(page.locator('#pl-tab-products')).toBeVisible();
+    await expect(page.locator('#pl-tab-products')).toHaveClass(/active/);
     await expect(page.locator('#plProductSelect')).toBeVisible();
     await expect(page).toHaveURL(/tab=products/);
+    await expect(page.locator('#pl-tab-names')).toBeHidden();
 
     // The Store and Deletion tabs left the page (#2034).
     await expect(page.locator('#pl-tab-store')).toHaveCount(0);

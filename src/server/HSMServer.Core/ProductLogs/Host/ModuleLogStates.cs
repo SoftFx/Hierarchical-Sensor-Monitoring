@@ -205,10 +205,10 @@ namespace HSMServer.Core.ProductLogs.Host
                         foreach (var host in hosts.Hosts)
                             foreach (var source in host.Sources.Where(s => s.ComponentId == component))
                             {
-                                reports.Add(new ModuleKindHostState(host.Host, source.State, source.Detail));
+                                reports.Add(new ModuleKindHostState(host.Label, source.State, source.Detail));
 
                                 if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
-                                    NoteRefusal(host.Host, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
+                                    NoteRefusal(host.Label, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
                                         source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
                             }
 

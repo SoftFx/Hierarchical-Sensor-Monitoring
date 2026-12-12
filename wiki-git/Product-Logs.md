@@ -1,6 +1,6 @@
 # Product Logs
 
-> You need HSMServer 3.46.13 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
+> You need HSMServer 3.46.14 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
 
 The log files of your applications, from all your hosts, end up in one place where you can search them. You say once, in HSM, what each application writes and how to read it. HSM then sets up the hosts.
 
@@ -11,7 +11,7 @@ This page is for the administrator of HSM and of the hosts. A developer whose ap
 | **Store** | The log database that keeps the lines, VictoriaLogs. HSM can run it for you. |
 | **Agent** | The HSM agent on a host. It runs **Vector**, the program that reads the files and sends the lines to the store. |
 | **Module** | One part of a product that writes logs, such as `Api`. It has one log folder on a host. |
-| **Kind** | One sort of log file in that folder, such as `event`: a name and a file mask. |
+| **Kind** | One sort of log file in that folder, such as `event`: a name and a file mask. The page calls it a **category**. |
 | **Parsing** | How the lines of a kind are read: where a record starts, and which fields to take out of it. Optional. |
 | **Product type** | A named set of modules and kinds. Products that run the same software share one. |
 
@@ -43,17 +43,17 @@ On the HSM server, in the folder with `docker-compose.yml`:
 
 Open **Configuration → Product logs**.
 
-1. Tab **Product types**: under **New product type** enter `billing` (lowercase) and click **Create**.
-2. Tab **Logs of a type**: choose `billing`. Enter `Api` in **Module name**, click **+ Module**, then **+ Kind** at the module.
-3. Enter the name `event` and, in **Files to read**, the mask `*.log`. Only `.log` and `.csv` files are read.
+1. Tab **Logs of a type**: click **+ New type**, enter `billing` (lowercase) and click **Create**. The new type opens.
+2. Enter `Api` in **Module name** under the tree and click **+ Module**, then **+ category** at the module.
+3. In the card on the right enter the category `event` and, in **Files to read**, the mask `*.log`. Only `.log` and `.csv` files are read.
 4. Click **Save**.
 
 Leave **Parsing** for later: without it every line is stored as it is. When you want it, **A record starts with** takes a regular expression for the first line of a record, so that a stack trace stays with its error. **VRL** takes a short script in [Vector's language](https://vector.dev/docs/reference/vrl/) that fills fields. The [developer's page](DataCollector-Product-Logs#net) has an example of both.
 
 ### 3. Give the product its type and the folder
 
-1. Tab **Products**: choose `Billing`. In **Product type** choose `billing` and click **Set**.
-2. Tab **Logs of a product**: choose `Billing` and click **+ Add module folder**. Enter the module `Api` and the folder `/srv/billing/api`. Click **Save**.
+1. Tab **Logs of a product**: choose `Billing` at the top. Next to **Product type** click **change**, choose `billing` and click **Set**.
+2. Click **+ Add module folder**. Enter the module `Api` and the folder `/srv/billing/api`. Click **Save**.
 
 The row now says `Waiting for hosts`.
 
@@ -73,7 +73,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 ```
 
 - The token: user menu, **Personal tokens**, with **Read-only** not ticked.
-- The product's id: choose `Billing` on the tab **Products**; the address bar ends with `product=<id>`.
+- The product's id: open `/ProductLogs?tab=products` (the tab **Products**, hidden for now, see [Where you manage it](#where-you-manage-it)) and choose `Billing`; the address bar ends with `product=<id>`.
 
 The `id` in the answer is the key. Keep it like a password: with it, anyone can get the store's login for writing logs.
 
@@ -267,20 +267,26 @@ For something HSM does not offer, put Vector configuration files of your own int
 
 Everything is on the page **Configuration → Product logs**. Only administrators see it. The same can be done through the management API under `/api/v1` and through the [MCP](MCP) tools.
 
+The page shows two tabs, **Logs of a product** and **Logs of a type**. The other tabs (**Products**, **Names**, **Product types**, **Hosts**) are hidden for now: they still work, and open by their address, `/ProductLogs?tab=products`, `?tab=names`, `?tab=types` and `?tab=hosts`. The sections below that name them mean those addresses.
+
+Under the card **Hosts that ship this product's logs**, **Host details** (folded) shows the agents of the product itself: each one's platform, version, whether it applied the configuration, its problem and the state of each source, and for each platform the sources its configuration leaves out.
+
 Every change is recorded in the **Journal**, under the kind `productLogs`.
 
 A change reaches the hosts usually within a minute. Until a host has applied it, the card **Hosts that ship this product's logs** shows it as `Waiting`.
 
 ### Shown on the page, but not working yet
 
-Four things on the tabs **Logs of a product** and **Logs of a type** are drawn in grey with a dashed border and do nothing. They show what may come later. The names under them are examples, not your data.
+Four things on the tabs **Logs of a product** and **Logs of a type** are drawn in grey with a small italic mark and do nothing. They show what may come later. The name under **Windows events** is an example, not your data.
 
 | On the page | Its mark | Until it works |
 |---|---|---|
-| The button **Open logs** in a module's row | `not working yet` | Use the links in the product's info panel, see [Read the logs](#read-the-logs) |
-| `lines today —` and `unparsed lines —` under a kind | `not working yet` | Nothing is counted. The dash means "not known", not zero |
-| **Modules only on a product**, with the example module `Scheduler` | `not working yet`, `example` | Open **Logs of a product** for each product of the type |
-| **Windows events**, with the example kind `system` | `not in the first version`, `example` | This version has no setting for it on the page |
+| The button **Open logs** next to the product's name | `not working yet` | Use the links in the product's info panel, see [Read the logs](#read-the-logs) |
+| `— lines today` in the title of a category's card | `not working yet` | Nothing is counted. The dash means "not known", not zero |
+| **Modules only on a product**, under the tree | `not working yet` | Open **Logs of a product** for each product of the type |
+| **Windows events**, with the example category `system`, in the tree | `not in the first version`, `example` | This version has no setting for it on the page |
+
+The page has no **Check** button for a parsing: a start pattern or VRL that does not work is found by the hosts, which report it per source.
 
 ---
 
@@ -545,18 +551,18 @@ An agent reports in full about its **own** product: on the **Hosts** tab, and wi
 
 ### The Hosts tab
 
-**Configuration → Product logs**, tab **Hosts**, lists every agent that reads logs for its own product. A healthy Linux server looks like this:
+**Configuration → Product logs**, tab **Hosts** (`/ProductLogs?tab=hosts`, hidden for now), lists every agent that reads logs for its own product, by its host name. A healthy Linux server looks like this:
 
 | Host | Product | Platform | Version | State | Problems | Skipped sources | Last seen |
 |---|---|---|---|---|---|---|---|
 | web-1 | web-1 | linux | 3f2a9c1d0e8b7a65 | current |  | convention:containers: No container names to include: the Linux agent ships only containers given by name (or name prefix). | 07.12.2026, 10:42:00 |
 
 - **State** `current`: the host runs the latest configuration. `behind`: it runs an older one. `not applied`: it got a configuration it could not apply; **Problems** says why. `unknown`: it has not reported a version.
-- **Problems**: why a configuration was not applied, and every source of the host that is not `ok`, as `<source>: <state> — <reason>`, in red for `error`. A source the host stopped reporting more than 5 minutes ago is not shown.
+- **Problems**: why a configuration was not applied, and every source of the host that is not `ok`, as `<source>: <state> — <reason>`, in red for `error`. A source the host stopped reporting more than 5 minutes before its last report is not shown, nor one the current configuration no longer has.
 - **Skipped sources**: sources the host's configuration leaves out, with the reason: a source of the other platform, or one that is not complete yet. Here the containers source is left out because no container names are set, which is expected.
 - A host that never fetched its configuration is not listed. Check the key's `canSendLogs` and `productLogs` in the agent's config; on Linux, that `hsm-linux-probe-logs` is enabled. A host whose policy does not list the store's host in `sinkHosts` is listed as `not applied`, and **Problems** names the host.
 
-The **Products** tab, card **Hosts**, shows the same for one product, plus the configuration HSM composed for each platform.
+The **Products** tab, card **Hosts**, shows the same for one product, plus the configuration HSM composed for each platform; so does **Host details** under the hosts card on **Logs of a product**.
 
 ### Read the host's sensors
 

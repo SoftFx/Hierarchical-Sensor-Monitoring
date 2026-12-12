@@ -250,6 +250,31 @@ namespace HSMServer.Core.Tests.Views
             Assert.DoesNotContain("coming in a later step", html);
         }
 
+        // The first version shows the two tabs of the simple path (#2118, owner 2026-12-12); the others are hidden, not
+        // removed: their buttons and panes stay, so their address and the links between tabs open them, and the tab the
+        // address opened is in the strip.
+        [Theory]
+        [InlineData("modules")]
+        [InlineData("products")]
+        [InlineData("hosts")]
+        public async Task ProductLogsPage_ShowsTheTwoSimpleTabs_AndKeepsTheHiddenOnes(string tab)
+        {
+            var model = new HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel(tab, null, [], []);
+
+            var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
+
+            foreach (var each in HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel.Tabs)
+            {
+                var button = html.IndexOf($"id=\"pl-tab-{each}\"", StringComparison.Ordinal);
+                Assert.True(button > 0, each);
+                Assert.Contains($"id=\"pl-pane-{each}\"", html);
+
+                var item = html.LastIndexOf("<li", button, StringComparison.Ordinal);
+                var hidden = html[item..button].Contains("d-none", StringComparison.Ordinal);
+                Assert.Equal(each is not ("modules" or "kinds") && each != tab, hidden);
+            }
+        }
+
         [Fact]
         public async Task ProductLogsPage_CarriesTheHostsFiltersOfItsLink_InItsJsonBlock()
         {

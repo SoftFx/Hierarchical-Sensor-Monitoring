@@ -142,7 +142,7 @@ export function initHosts(data: PageData, products: ProductsTab, openProduct: (p
             skipped.appendChild(el('div', { text: `${source.sourceId}: ${source.reason}` }));
 
         return el('tr', {},
-            cell(host.host, 'text-break'),
+            cell(host.name ?? host.host, 'text-break'),
             product,
             cell(host.platform ?? 'unknown'),
             version,

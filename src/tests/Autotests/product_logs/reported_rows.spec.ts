@@ -105,12 +105,12 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(row).toHaveCount(1);
     await expect(row).toContainText(`Application (${host})`);
 
-    // Remove is a working control now; Open logs next to it is still a placeholder.
+    // Remove is a working control now; Open logs, in the product's header, is still a placeholder.
     const remove = row.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' });
     await expect(remove).toBeEnabled();
     await expect(remove).not.toHaveAttribute('aria-disabled', 'true');
     await expect(row.locator('button.pl-not-yet', { hasText: 'Remove' })).toHaveCount(0);
-    await expect(row.locator('button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
+    await expect(page.locator('#plModOpenLogs button.pl-not-yet', { hasText: 'Open logs' })).toBeDisabled();
     // While a module reported its folder, the page does not say that one can.
     await expect(page.locator('#plModNoneReported')).toBeHidden();
 
@@ -165,7 +165,7 @@ test.describe('Product logs page: removing a reported row', () => {
 
     const declared = row.locator('[data-pl-declared-kinds]');
     await expect(declared).toBeVisible();
-    await expect(declared).toContainText('Kinds declared by the application');
+    await expect(declared).toContainText('Categories declared by the application');
     // Read now: no "not read yet" mark.
     await expect(declared.locator('.pl-not-yet-mark')).toHaveCount(0);
     await expect(declared).not.toContainText('not read yet', { ignoreCase: true });
@@ -177,7 +177,7 @@ test.describe('Product logs page: removing a reported row', () => {
 
     // The type has a kind "event" in the module: it wins, and the declared one says so. "counters" is read: it has a state.
     await expect(event.locator('.pl-declared-overridden')).toHaveText("overridden by the type's kind");
-    await expect(declared.locator('[data-pl-declared-kind="counters"] .badge')).toHaveCount(1);
+    await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-state')).toHaveCount(1);
     await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-declared-overridden')).toHaveCount(0);
 
     // The parsing is behind an expander: closed at first, it shows the start pattern and the VRL when opened.
@@ -196,32 +196,39 @@ test.describe('Product logs page: removing a reported row', () => {
     expect(modules.modules[0].declaredKinds.map((k: { name: string; overriddenByType: boolean }) => [k.name, k.overriddenByType])).toEqual([['event', true], ['counters', false]]);
     expect(modules.modules[0].kinds.map((k: { kind: string; origin: string }) => [k.kind, k.origin])).toEqual([['event', 'type'], ['counters', 'application']]);
 
-    // On the type's tab, the declared kinds show with the origin "application", grouped under their module: "counters"
-    // read-only with its Override (working since part 5d) and Switch off (working since part 5e), "event" overridden by the
-    // kind set here, its Override and Switch off disabled, each saying why.
+    // On the type's tab, the declared kinds show under their module, quietly marked "app"; the card of the one chosen shows
+    // it read-only: "counters" with its Override (working since part 5d) and Switch off (working since part 5e), "event"
+    // overridden by the kind set here, its Override and Switch off disabled, each saying why.
     await page.goto('/ProductLogs?tab=kinds');
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await expect(page.locator('#plKindTree')).toBeVisible();
-    const api = page.locator('#plKindModules > li').filter({ hasText: 'Api' });
+    const api = page.locator('#plKindModules > li[data-pl-module="Api"]');
+    const card = page.locator('#plKindDeclared');
     const counters = api.locator('[data-pl-application-kind="counters"]');
-    await expect(counters.locator('.pl-origin-application')).toHaveText('application');
-    await expect(counters).toContainText('*.csv');
-    await expect(counters).toContainText(`declared by ${productName} (${host})`);
-    await expect(counters.locator('button[data-pl-override]')).toBeEnabled();
-    await expect(counters.locator('button.pl-not-yet', { hasText: 'Override' })).toHaveCount(0);
-    await expect(counters.locator('button[data-pl-switch-off]')).toBeEnabled();
-    await expect(counters.locator('button.pl-not-yet', { hasText: 'Switch off' })).toHaveCount(0);
+    await expect(counters.locator('.pl-app-marker')).toHaveText('app');
+    await counters.getByRole('button', { name: 'counters', exact: true }).click();
+    await expect(counters).toHaveClass(/pl-selected/);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('*.csv');
+    await expect(card).toContainText(`Declared by the application: ${productName} (${host})`);
+    await expect(card.locator('button[data-pl-override]')).toBeEnabled();
+    await expect(card.locator('button.pl-not-yet', { hasText: 'Override' })).toHaveCount(0);
+    await expect(card.locator('button[data-pl-switch-off]')).toBeEnabled();
+    await expect(card.locator('button.pl-not-yet', { hasText: 'Switch off' })).toHaveCount(0);
     const eventHere = api.locator('[data-pl-application-kind="event"]');
-    await expect(eventHere.locator('.pl-declared-overridden')).toHaveText('overridden: set here wins');
-    await expect(eventHere.locator('button[data-pl-override]')).toBeDisabled();
-    await expect(eventHere.locator('button[data-pl-override]')).toHaveAttribute('title', /has a kind of this name in the module already/);
-    await expect(eventHere.locator('button[data-pl-switch-off]')).toBeDisabled();
-    await expect(eventHere.locator('button[data-pl-switch-off]')).toHaveAttribute('title', /switching the declared one off changes nothing/);
+    await expect(eventHere).toContainText('overridden');
+    await eventHere.getByRole('button', { name: 'event', exact: true }).click();
+    await expect(card.locator('.pl-declared-overridden')).toHaveText('overridden: set here wins');
+    await expect(card.locator('button[data-pl-override]')).toBeDisabled();
+    await expect(card.locator('button[data-pl-override]')).toHaveAttribute('title', /has a kind of this name in the module already/);
+    await expect(card.locator('button[data-pl-switch-off]')).toBeDisabled();
+    await expect(card.locator('button[data-pl-switch-off]')).toHaveAttribute('title', /switching the declared one off changes nothing/);
     await expect(page.locator('#plKindDirty')).toBeHidden();
 
     // With the product chosen in "State of", the same kinds, with their hosts' state.
     await page.locator('#plKindStateOf').selectOption(productId);
-    await expect(api.locator('[data-pl-application-kind="counters"]')).toContainText('hosts ok');
+    await counters.getByRole('button', { name: 'counters', exact: true }).click();
+    await expect(card).toContainText('hosts ok');
 
     // A report without kinds leaves the row none.
     await report();
@@ -244,9 +251,11 @@ test.describe('Product logs page: removing a reported row', () => {
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await expect(page.locator('#plKindTree')).toBeVisible();
 
-    const moduleHere = (name: string) => page.locator(`#plKindModules > li:has(> span.fw-medium:text-is("${name}"))`);
+    const moduleHere = (name: string) => page.locator(`#plKindModules > li[data-pl-module="${name}"]`);
+    const card = page.locator('#plKindDeclared');
     const counters = moduleHere('Api').locator('[data-pl-application-kind="counters"]');
-    await expect(counters.locator('button[data-pl-override]')).toBeEnabled();
+    await counters.getByRole('button', { name: 'counters', exact: true }).click();
+    await expect(card.locator('button[data-pl-override]')).toBeEnabled();
     await expect(page.locator('#plKindModules > li[data-pl-application-module="Billing"]')).toHaveCount(1);
 
     // Override changes the draft only: nothing is sent until Save.
@@ -254,21 +263,24 @@ test.describe('Product logs page: removing a reported row', () => {
     const listener = (request: { url(): string }) => { if (request.url().includes('/ProductLogs/SetProductTypeModules')) sent.push(request.url()); };
     page.on('request', listener);
 
-    await counters.locator('button[data-pl-override]').click();
+    await card.locator('button[data-pl-override]').click();
     await expect(page.locator('#plKindDirty')).toBeVisible();
     await expect(page.locator('#plKindName')).toHaveValue('counters');
     await expect(page.locator('#plKindMask')).toHaveValue('*.csv');
     await expect(page.locator('#plKindParsing')).toHaveValue('Api-counters');
     await expect(page.locator('#plKindStart')).toHaveValue('^\\[');
     await expect(page.locator('#plKindVrl')).toHaveValue('.kind = "counters"');
-    await expect(moduleHere('Api').getByRole('button', { name: 'counters', exact: true })).toBeVisible();
-    await expect(counters.locator('.pl-declared-overridden')).toHaveText('overridden: set here wins');
-    await expect(counters.locator('button[data-pl-override]')).toBeDisabled();
+    await expect(moduleHere('Api').locator('[data-pl-kind="counters"]')).toHaveClass(/pl-selected/);
+    await expect(counters).toContainText('overridden');
+    await counters.getByRole('button', { name: 'counters', exact: true }).click();
+    await expect(card.locator('.pl-declared-overridden')).toHaveText('overridden: set here wins');
+    await expect(card.locator('button[data-pl-override]')).toBeDisabled();
 
     // A module only the application declares: Override adds the module too, the kind without a parsing.
-    await page.locator('#plKindModules > li[data-pl-application-module="Billing"] [data-pl-application-kind="audit"] button[data-pl-override]').click();
+    await page.locator('#plKindModules > li[data-pl-application-module="Billing"] [data-pl-application-kind="audit"]').getByRole('button', { name: 'audit', exact: true }).click();
+    await card.locator('button[data-pl-override]').click();
     await expect(page.locator('#plKindModules > li[data-pl-application-module="Billing"]')).toHaveCount(0);
-    await expect(moduleHere('Billing').getByRole('button', { name: 'audit', exact: true })).toBeVisible();
+    await expect(moduleHere('Billing').locator('[data-pl-kind="audit"]')).toBeVisible();
     await expect(page.locator('#plKindMask')).toHaveValue('audit*.log');
     await expect(page.locator('#plKindParsing')).toHaveValue('');
 
@@ -281,9 +293,10 @@ test.describe('Product logs page: removing a reported row', () => {
     await page.locator('#plKindSave').click();
     expect((await saved).status()).toBe(200);
     await expect(page.locator('#plKindDirty')).toBeHidden();
-    await expect(moduleHere('Api').locator('[data-pl-application-kind="counters"] .pl-declared-overridden')).toHaveText('overridden: set here wins');
-    await expect(moduleHere('Api').locator('[data-pl-application-kind="counters"] button[data-pl-override]')).toBeDisabled();
-    await expect(moduleHere('Billing').locator('[data-pl-application-kind="audit"] .pl-declared-overridden')).toHaveText('overridden: set here wins');
+    await expect(moduleHere('Api').locator('[data-pl-application-kind="counters"]')).toContainText('overridden');
+    await moduleHere('Api').locator('[data-pl-application-kind="counters"]').getByRole('button', { name: 'counters', exact: true }).click();
+    await expect(card.locator('button[data-pl-override]')).toBeDisabled();
+    await expect(moduleHere('Billing').locator('[data-pl-application-kind="audit"]')).toContainText('overridden');
 
     // The type's kinds are read now, the declarations marked overridden.
     const modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
@@ -309,22 +322,27 @@ test.describe('Product logs page: removing a reported row', () => {
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await expect(page.locator('#plKindTree')).toBeVisible();
 
-    const moduleHere = (name: string) => page.locator(`#plKindModules > li:has(> span.fw-medium:text-is("${name}"))`);
+    const moduleHere = (name: string) => page.locator(`#plKindModules > li[data-pl-module="${name}"]`);
+    const card = page.locator('#plKindDeclared');
     const metrics = () => moduleHere('Api').locator('[data-pl-application-kind="metrics"]');
-    await expect(metrics().locator('button[data-pl-switch-off]')).toBeEnabled();
+    const openMetrics = () => metrics().getByRole('button', { name: 'metrics', exact: true }).click();
     // "event" has a kind set here: Switch off would change nothing, so it is disabled and says why.
-    await expect(moduleHere('Api').locator('[data-pl-application-kind="event"] button[data-pl-switch-off]')).toBeDisabled();
+    await moduleHere('Api').locator('[data-pl-application-kind="event"]').getByRole('button', { name: 'event', exact: true }).click();
+    await expect(card.locator('button[data-pl-switch-off]')).toBeDisabled();
+    await openMetrics();
+    await expect(card.locator('button[data-pl-switch-off]')).toBeEnabled();
 
     // Switch off changes the draft only: nothing is sent until Save.
     const sent: string[] = [];
     const listener = (request: { url(): string }) => { if (request.url().includes('/ProductLogs/SetProductTypeModules')) sent.push(request.url()); };
     page.on('request', listener);
-    await metrics().locator('button[data-pl-switch-off]').click();
+    await card.locator('button[data-pl-switch-off]').click();
     await expect(page.locator('#plKindDirty')).toBeVisible();
     await expect(metrics()).toHaveClass(/pl-switched-off/);
-    await expect(metrics().locator('.pl-declared-switched-off')).toHaveText('switched off');
-    await expect(metrics().locator('button[data-pl-override]')).toHaveCount(0);
-    await expect(metrics().locator('button[data-pl-switch-on]')).toBeEnabled();
+    await expect(metrics()).toContainText('off');
+    await expect(card.locator('.pl-declared-switched-off')).toHaveText('switched off');
+    await expect(card.locator('button[data-pl-override]')).toHaveCount(0);
+    await expect(card.locator('button[data-pl-switch-on]')).toBeEnabled();
     await page.waitForTimeout(300);
     page.off('request', listener);
     expect(sent).toEqual([]);
@@ -336,14 +354,16 @@ test.describe('Product logs page: removing a reported row', () => {
     expect((await answered).status()).toBe(200);
     await expect(page.locator('#plKindDirty')).toBeHidden();
     // Read again after Save: still shown, switched off, with Switch on.
-    await expect(metrics().locator('.pl-declared-switched-off')).toHaveText('switched off');
-    await expect(metrics().locator('button[data-pl-switch-on]')).toBeEnabled();
+    await expect(metrics()).toHaveClass(/pl-switched-off/);
+    await openMetrics();
+    await expect(card.locator('.pl-declared-switched-off')).toHaveText('switched off');
+    await expect(card.locator('button[data-pl-switch-on]')).toBeEnabled();
 
     // On the product's tab: the declared kind is switched off on the type and not read.
     await openTab(page);
     const apiRow = page.locator('#plModRows tr[data-pl-reported]').filter({ hasText: folder }).filter({ hasNotText: `${folder}-billing` });
     await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveText('switched off on the type');
-    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .badge:not(.pl-declared-switched-off)')).toHaveCount(0);
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-state')).toHaveCount(0);
     let modules = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
     let api = modules.modules.find((m: { module: string }) => m.module === 'Api');
     expect(api.declaredKinds.map((k: { name: string; switchedOffByType: boolean }) => [k.name, k.switchedOffByType])).toEqual([['event', false], ['metrics', true]]);
@@ -366,10 +386,11 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(others.locator('[data-pl-switched-off-kind="Api/gone"]')).toContainText('switched off');
 
     // Switch on both, Save: the kind is read again.
-    await metrics().locator('button[data-pl-switch-on]').click();
+    await openMetrics();
+    await card.locator('button[data-pl-switch-on]').click();
     await others.locator('[data-pl-switched-off-kind="Api/gone"] button[data-pl-switch-on]').click();
     await expect(metrics()).not.toHaveClass(/pl-switched-off/);
-    await expect(metrics().locator('button[data-pl-switch-off]')).toBeEnabled();
+    await expect(card.locator('button[data-pl-switch-off]')).toBeEnabled();
     await expect(page.locator('#plKindModules [data-pl-switched-off-others]')).toHaveCount(0);
 
     const switchedOn = page.waitForRequest(r => r.url().includes('/ProductLogs/SetProductTypeModules'));
@@ -384,7 +405,7 @@ test.describe('Product logs page: removing a reported row', () => {
 
     await openTab(page);
     await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveCount(0);
-    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .badge')).toHaveCount(1);
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-state')).toHaveCount(1);
   });
 
   // #2118: the conventional log folder is no application's to report. The server refuses such a report, so no API stores the
@@ -423,7 +444,7 @@ test.describe('Product logs page: removing a reported row', () => {
     const row = reportedRow(page);
     await expect(row).toHaveCount(1);
     await expect(row).toContainText(conventional);
-    await expect(row.locator('.badge.bg-danger', { hasText: 'Refused' })).toBeVisible();
+    await expect(row.locator('.pl-state-refused', { hasText: 'Refused' })).toBeVisible();
     await expect(row).toContainText(detail);
     // It is removed as any reported row.
     await expect(row.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' })).toBeEnabled();

@@ -1,4 +1,5 @@
-// The product logs administration page (#2043; the tabs modules and kinds are the simple path of #2118): reads the page's JSON block, starts its tabs and keeps the address in
+// The product logs administration page (#2043; the tabs modules and kinds are the simple path of #2118, the only ones in the
+// tab strip of the first version; the others open by their address): reads the page's JSON block, starts its tabs and keeps the address in
 // step with the open tab, product, type and section, so ?tab=products&product=<id>, ?tab=names and
 // ?tab=types&type=<name>&section=rules|sources|masking and
 // ?tab=hosts&product=<id>&platform=<p>&state=<s> deep-link. Runs only on that page.
@@ -101,6 +102,9 @@ function start(): void {
 
     document.querySelectorAll<HTMLElement>('#plTabs [data-pl-tab]').forEach(trigger =>
         trigger.addEventListener('shown.bs.tab', () => {
+            // A tab hidden in the first version (ProductLogsPageViewModel.ShownTabs) that a link between tabs opened shows in
+            // the strip from now on, as one opened by its address does.
+            trigger.parentElement?.classList.remove('d-none');
             currentTab = trigger.dataset.plTab ?? 'products';
             syncAddress();
             opened(currentTab);

@@ -636,7 +636,7 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
                 sources.appendChild(el('div', { className: 'text-break', text: [source.sourceId ?? source.componentId, source.state, source.detail].filter(Boolean).join(': ') }));
 
             body.appendChild(el('tr', {},
-                cell(host.host, 'text-break'),
+                cell(host.name ?? host.host, 'text-break'),
                 cell(host.platform ?? 'unknown'),
                 cell([host.version, host.current ? 'current' : 'not current'].filter(Boolean).join(', ')),
                 cell(host.applied ? 'yes' : 'no'),

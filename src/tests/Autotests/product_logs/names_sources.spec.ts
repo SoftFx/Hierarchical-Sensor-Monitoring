@@ -80,8 +80,8 @@ test.describe('Product logs page: names and sources', () => {
     await expect(row.locator('td').first()).toHaveText(markupName);
     await expect(page.locator('#plNames img')).toHaveCount(0);
 
-    // The Names tab shows it as text too.
-    await page.locator('#pl-tab-names').click();
+    // The Names tab shows it as text too (hidden in the first version, #2118: opened by its address).
+    await page.goto('/ProductLogs?tab=names');
     await expect(page).toHaveURL(/tab=names/);
     const listed = page.locator('#plAllNames tr').filter({ hasText: markupName });
     await expect(listed).toHaveCount(1);
