@@ -535,23 +535,35 @@ namespace HSMServer.Core.ProductLogs
             {
                 var typeId = TypeEntityId(type.Name);
                 var path = $"product type {type.Name}";
+                bool restored;
 
                 if (typeIsNew)
                 {
-                    if (TryWrite(() => _database.RemoveLogProductType(type.Name), $"The product type {type.Name} could not be removed after a refused product write"))
+                    if (restored = TryWrite(() => _database.RemoveLogProductType(type.Name), $"The product type {type.Name} could not be removed after a refused product write"))
+                    {
                         _types.Remove(type.Name);
-
-                    Journal(typeId, null, path, initiator, [new("Product type", type.Name, "")]);
+                        Journal(typeId, null, path, initiator, [new("Product type", type.Name, "")]);
+                    }
                 }
-                else
+                else if (restored = TryWrite(() => _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(type)), $"The product type {type.Name} could not be put back after a refused product write"))
                 {
-                    if (TryWrite(() => _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(type)), $"The product type {type.Name} could not be put back after a refused product write"))
-                        _types[type.Name] = type;
-
+                    _types[type.Name] = type;
                     Journal(typeId, null, path, initiator, SourceChanges(typeSources, type.Sources, [], []));
                 }
 
-                return ProductLogsResult<ProductLogsView>.Conflict(failure);
+                if (restored)
+                    return ProductLogsResult<ProductLogsView>.Conflict(failure);
+
+                // The type keeps the copies (stored and journaled as written); the product keeps its own sources under the
+                // same ids, which the composition reads once, from the product (EffectiveSources).
+                foreach (var productId in ProductsOfType(type.Name))
+                    SourcesChanged?.Invoke(productId);
+
+                var ids = string.Join(", ", movedIds.Order(StringComparer.Ordinal));
+
+                return ProductLogsResult<ProductLogsView>.Conflict(typeIsNew
+                    ? $"{failure} The product type '{type.Name}' made for it could not be removed again: it is left with copies of the product's sources ({ids}), and the product is not of that type. Remove the type, or delete these sources from it."
+                    : $"{failure} The product type '{type.Name}' could not be put back: it is left with copies of the product's own sources ({ids}) under the same ids. The product's hosts read each of them once, from the product; delete them from the type or from the product to finish.");
             }
 
             foreach (var productId in ProductsOfType(type.Name))
@@ -1832,8 +1844,11 @@ namespace HSMServer.Core.ProductLogs
 
             var type = typeOverride ?? TypeOfModel(model);
 
+            // A type source under an id the product's own sources hold is read once, from the product: a write refuses such an
+            // id, and a move whose product write failed and whose type could not be put back leaves one (MoveOwnSources).
             if (type is not null)
-                result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => new EffectiveLogSource(s, true, false)));
+                result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id) && !own.Any(o => o.Id == s.Id))
+                    .Select(s => new EffectiveLogSource(s, true, false)));
 
             result.AddRange(ModuleSources(model, type));
 

@@ -181,6 +181,65 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal([OwnJournal], service.GetProduct(product.Id).Value.Model.Sources);
         }
 
+        // The product write fails and the type cannot be put back either: the type keeps the copies, the product its own
+        // sources under the same ids, each read once (from the product), no rollback is journaled, and the answer names the type.
+        [Fact]
+        public async Task MoveToType_AProductWriteRefused_AndATypeThatCannotBePutBack_ReadsEachSourceOnce_AndNamesTheType()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var type = Unique("type").ToLowerInvariant();
+            Assert.True(service.CreateType(type, null, Admin).Success);
+            Assert.True(service.SetProductType(product.Id, type, Admin).Success);
+            Assert.True(service.SetProductSources(product.Id, [OwnJournal, OwnFolder], null, Admin).Success);
+            _records.Clear();
+
+            var typeWrites = 0;
+            _database.ShouldFailProductLogsOp = op => op == nameof(FailingDatabaseCore.PutProductLogs) ||
+                (op == nameof(FailingDatabaseCore.PutLogProductType) && ++typeWrites > 1);
+            var moved = service.MoveSourcesToType(product.Id, Admin);
+            _database.ShouldFailProductLogsOp = null;
+
+            Assert.Equal(ProductLogsOutcome.Conflict, moved.Outcome);
+            Assert.Contains($"'{type}' could not be put back", moved.Message);
+            Assert.Contains(OwnJournal.Id, moved.Message);
+
+            Assert.Equal([OwnJournal, OwnFolder], service.GetProductType(type).Value.Sources);
+            Assert.Equal([OwnJournal.Id, OwnFolder.Id], CreateService().GetProductType(type).Value.Sources.Select(s => s.Id));
+
+            var view = service.GetProduct(product.Id).Value;
+            Assert.Equal([OwnJournal, OwnFolder], view.Model.Sources);
+            Assert.False(Assert.Single(view.EffectiveSources, e => e.Source.Id == OwnJournal.Id).FromProductType);
+            Assert.False(Assert.Single(view.EffectiveSources, e => e.Source.Id == OwnFolder.Id).FromProductType);
+
+            // The move's type write is journaled; no rollback of it, as there was none.
+            Assert.Contains(_records, r => r.PropertyName == $"Log source {OwnJournal.Id}" && r.OldValue == "" && r.ProductId is null);
+            Assert.DoesNotContain(_records, r => r.PropertyName == $"Log source {OwnJournal.Id}" && r.NewValue == "" && r.ProductId is null);
+        }
+
+        [Fact]
+        public async Task MakeType_AProductWriteRefused_AndATypeThatCannotBeRemoved_LeavesTheProductWithoutIt_AndNamesTheType()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            Assert.True(service.SetProductSources(product.Id, [OwnJournal], null, Admin).Success);
+            var name = Unique("made").ToLowerInvariant();
+            _records.Clear();
+
+            _database.ShouldFailProductLogsOp = op => op is nameof(FailingDatabaseCore.PutProductLogs) or nameof(FailingDatabaseCore.RemoveLogProductType);
+            var made = service.MakeTypeFromProduct(product.Id, name, null, Admin);
+            _database.ShouldFailProductLogsOp = null;
+
+            Assert.Equal(ProductLogsOutcome.Conflict, made.Outcome);
+            Assert.Contains($"'{name}' made for it could not be removed again", made.Message);
+
+            Assert.Equal([OwnJournal], service.GetProductType(name).Value.Sources);
+            var view = service.GetProduct(product.Id).Value;
+            Assert.Null(view.Model.ProductType);
+            Assert.Single(view.EffectiveSources, e => e.Source.Id == OwnJournal.Id);
+            Assert.DoesNotContain(_records, r => r.PropertyName == "Product type" && r.OldValue == name && r.NewValue == "");
+        }
+
         [Fact]
         public async Task MoveToType_IntoATypeOtherProductsHave_IsRefused_SoNoHostReadsAHostWideSourceTwice()
         {
