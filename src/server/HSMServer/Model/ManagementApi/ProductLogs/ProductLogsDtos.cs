@@ -183,6 +183,30 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
+    /// <summary>Moves a product's own sources into its product type, under the same ids (#2118).</summary>
+    public sealed record MoveProductLogSourcesToTypeRequestDto
+    {
+        // The revision of the product's log model (ProductLogsDto.Revision) read; a newer stored one answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
+
+        // The revision of the product's type (ProductLogsDto.ProductTypeRevision) read; a newer one answers 409. Null: no check.
+        public long? ExpectedTypeRevision { get; init; }
+    }
+
+
+    /// <summary>Makes a product type from a product without one: the type takes the product's own sources (#2118).</summary>
+    public sealed record MakeLogProductTypeRequestDto
+    {
+        // The new type's name: lower-case letters, digits, '-' and '_', up to 64.
+        public string Name { get; init; }
+
+        public string Description { get; init; }
+
+        // The revision of the product's log model (ProductLogsDto.Revision) read; a newer stored one answers 409. Null: no check.
+        public long? ExpectedRevision { get; init; }
+    }
+
+
     /// <summary>A product type: the log format of its products, with their shared sources and rules.</summary>
     public sealed record LogProductTypeDto
     {

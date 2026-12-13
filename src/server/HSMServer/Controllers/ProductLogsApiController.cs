@@ -110,6 +110,43 @@ namespace HSMServer.Controllers
             _service.SetProductSources(productId, request, User).ToActionResult();
 
         /// <summary>
+        /// Moves the product's own sources (the convention entries excepted) into the source list of its product type,
+        /// under the same ids, and takes them off the product: the hosts keep their read positions and the product's host
+        /// configuration stays the same; every product of the type reads them from now on. Nothing to move changes nothing.
+        /// A product without a type answers 422. Pass expectedRevision and expectedTypeRevision (revision and
+        /// productTypeRevision, from GET) to refuse a move over a newer product or type (409). Administrators only.
+        /// </summary>
+        [HttpPost("products/{productId:guid}/logs/moveSourcesToType")]
+        [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult MoveLogSourcesToType(Guid productId, [FromBody] MoveProductLogSourcesToTypeRequestDto request) =>
+            _service.MoveSourcesToType(productId, request, User).ToActionResult();
+
+        /// <summary>
+        /// Makes a product type from a product without one: a new type of the given name takes the product's own sources
+        /// (the convention entries excepted) under the same ids, and becomes the product's type, in one write. A product
+        /// with a type answers 422, a name taken 409. Pass expectedRevision (revision, from GET) to refuse a change made over
+        /// a newer one (409). Administrators only.
+        /// </summary>
+        [HttpPost("products/{productId:guid}/logs/makeType")]
+        [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status403Forbidden)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status404NotFound)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status409Conflict)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status422UnprocessableEntity)]
+        [ProducesResponseType(typeof(ManagementApiErrorDto), StatusCodes.Status500InternalServerError)]
+        public IActionResult MakeLogProductType(Guid productId, [FromBody] MakeLogProductTypeRequestDto request) =>
+            _service.MakeProductType(productId, request, User).ToActionResult();
+
+        /// <summary>
         /// The product's module table (#2118) with the state of each module: its kinds in the product's type, what the server
         /// composed for the folder's platform and what each host reports, and the kinds a module declared on its reported row (read-only; read unless the type has a kind of the same name in the module). Administrators only.
         /// </summary>

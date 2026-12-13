@@ -119,6 +119,16 @@ namespace HSMServer.Controllers
 
         [HttpPost]
         [ValidateAntiForgeryToken]
+        public IActionResult MoveSourcesToType(Guid productId, [FromBody] MoveProductLogSourcesToTypeRequestDto request) =>
+            _service.MoveSourcesToType(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult MakeProductType(Guid productId, [FromBody] MakeLogProductTypeRequestDto request) =>
+            _service.MakeProductType(productId, request, CurrentUser, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
         public IActionResult SetProductModules(Guid productId, [FromBody] SetProductLogModulesRequestDto request) =>
             _service.SetProductModules(productId, request, CurrentUser, Access).ToActionResult();
 

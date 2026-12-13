@@ -47,7 +47,7 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// canSendLogs and only with the logins of the folder's tenant, refused while a row or login cannot be read, named by
     /// the directive the agents get, and the state the agents report.
     /// </summary>
-    public sealed class HostLogConfigurationServiceTests : MonitoringCoreTestsBase<HostLogConfigurationFixture>, IDisposable
+    public sealed partial class HostLogConfigurationServiceTests : MonitoringCoreTestsBase<HostLogConfigurationFixture>, IDisposable
     {
         private const string AgentVersion = "0.13.0";
 

@@ -400,6 +400,168 @@ namespace HSMServer.Core.ProductLogs
 
 
         /// <summary>
+        /// Moves the product's own sources (the convention entries excepted) into the source list of its product type,
+        /// under the same ids, first in the list, and takes them off the product, in one write (#2118): what to read has
+        /// one owner, the type when the product has one. The ids are the hosts' read positions and the effective order
+        /// stays, so the product's host configuration stays byte for byte. Nothing to move is a success that changes
+        /// nothing. A type that other products have refuses the move (they would read the sources too, and a host shipping
+        /// two of them would store each line twice), and so does a source id the type has already. Pass expectedRevision
+        /// (of the product's log model) and expectedTypeRevision (of its type) to refuse a move over a newer one.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> MoveSourcesToType(Guid productId, InitiatorInfo initiator, long? expectedRevision = null,
+            long? expectedTypeRevision = null)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                var current = ModelOf(product);
+
+                if (RefusedWrite(product, current, expectedRevision) is { } refused)
+                    return refused;
+
+                if (current.ProductType is null)
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType",
+                        $"Product '{product.DisplayName}' has no product type: make a type from it instead.");
+
+                if (RefusedType(current.ProductType, expectedTypeRevision, out var type) is { } refusedType)
+                    return ProductLogsResult<ProductLogsView>.Conflict(refusedType.Outcome == ProductLogsOutcome.NotFound
+                        ? $"The product type '{current.ProductType}' of product '{product.DisplayName}' cannot be read."
+                        : refusedType.Message);
+
+                if (!current.Sources.Any(s => !LogSource.IsConventionId(s.Id)))
+                    return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+
+                // A journal, /var/log or the containers cover a whole host: moved into a type that other products have, they
+                // would be read for each of them, and a host that ships two of them would store every line once per product.
+                if (ModelsOfType(type.Name).Where(p => p.ProductId != product.Id).Select(NameOf).Order(StringComparer.Ordinal).ToList() is { Count: > 0 } others)
+                    return ProductLogsResult<ProductLogsView>.Conflict(
+                        $"The product type '{type.Name}' is the type of other products too ({string.Join(", ", others.Take(10))}): they would read these sources as well, " +
+                        "and a host that ships two of them would store each line once per product. Move them while the product is the type's only product.");
+
+                return MoveOwnSources(product, current, type, typeIsNew: false, initiator);
+            }
+        }
+
+        /// <summary>
+        /// Makes a product type from a product without one (#2118): a new type of the given name (checked as
+        /// <see cref="CreateType"/> checks it), the product's own sources moved into its source list as
+        /// <see cref="MoveSourcesToType"/> moves them, and the type set on the product, in one write. A product write the
+        /// database refuses removes the new type again. Pass expectedRevision (of the product's log model) to refuse a
+        /// change made over a newer one.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> MakeTypeFromProduct(Guid productId, string typeName, string description, InitiatorInfo initiator,
+            long? expectedRevision = null)
+        {
+            var errors = new ProductLogsValidator.Errors();
+
+            if (ProductLogsValidator.CheckTypeName(typeName) is { } problem)
+                errors.Add("name", problem);
+
+            CheckDescription(description, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                var current = ModelOf(product);
+
+                if (RefusedWrite(product, current, expectedRevision) is { } refused)
+                    return refused;
+
+                if (current.ProductType is not null)
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType",
+                        $"Product '{product.DisplayName}' has the product type '{current.ProductType}' already: a type is made from a product without one.");
+
+                if (UnreadableType(typeName) is { } unreadable)
+                    return ProductLogsResult<ProductLogsView>.Conflict(unreadable.Message);
+
+                if (_types.ContainsKey(typeName))
+                    return ProductLogsResult<ProductLogsView>.Conflict($"The product type '{typeName}' exists already.");
+
+                return MoveOwnSources(product, current, new LogProductType { Name = typeName, Description = description }, typeIsNew: true, initiator);
+            }
+        }
+
+        // Under the lock: the type with the product's own sources first in its list (same ids), and the product of that type
+        // with its convention entries only; the type is written first, and put back as it was (a new one removed) when the
+        // product's write is refused.
+        private ProductLogsResult<ProductLogsView> MoveOwnSources(ProductModel product, ProductLogs current, LogProductType type, bool typeIsNew,
+            InitiatorInfo initiator)
+        {
+            var moved = current.Sources.Where(s => !LogSource.IsConventionId(s.Id)).ToList();
+            var movedIds = moved.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+
+            if (type.Sources.FirstOrDefault(s => movedIds.Contains(s.Id)) is { } clash)
+                return ProductLogsResult<ProductLogsView>.Invalid("sources",
+                    $"The product type '{type.Name}' has a source with the id '{clash.Id}' already: change one of them first.");
+
+            var errors = new ProductLogsValidator.Errors();
+            var typeSources = ProductLogsValidator.NormalizeSources([.. moved, .. type.Sources], ofType: true, errors);
+
+            if (errors.Any)
+                return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
+
+            var nextType = type with { Sources = typeSources };
+            var kept = current.Sources.Where(s => LogSource.IsConventionId(s.Id)).ToList();
+            var disabled = current.DisabledTypeSourceIds.Where(id => !movedIds.Contains(id)).ToList();
+            var next = current with { ProductType = type.Name, Sources = kept, DisabledTypeSourceIds = disabled };
+
+            if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next, nextType).Select(s => s.Source)) is { Count: > 0 } conflicts)
+                return ProductLogsResult<ProductLogsView>.Invalid("sources", [.. conflicts]);
+
+            List<JournalAppender.Change> typeChanges = typeIsNew
+                ? [new("Product type", "", type.Name), .. SourceChanges([], typeSources, [], [])]
+                : SourceChanges(type.Sources, typeSources, [], []);
+
+            var saved = SaveType(nextType, initiator, typeChanges, rulesChanged: typeIsNew);
+
+            if (!saved.Success)
+                return ProductLogsResult<ProductLogsView>.Conflict(saved.Message);
+
+            var changes = new List<JournalAppender.Change>();
+
+            if (typeIsNew)
+                changes.Add(new("Product type", "", type.Name));
+
+            changes.AddRange(SourceChanges(current.Sources, kept, current.DisabledTypeSourceIds, disabled));
+
+            if (Save(product, next, initiator, changes) is { } failure)
+            {
+                var typeId = TypeEntityId(type.Name);
+                var path = $"product type {type.Name}";
+
+                if (typeIsNew)
+                {
+                    if (TryWrite(() => _database.RemoveLogProductType(type.Name), $"The product type {type.Name} could not be removed after a refused product write"))
+                        _types.Remove(type.Name);
+
+                    Journal(typeId, null, path, initiator, [new("Product type", type.Name, "")]);
+                }
+                else
+                {
+                    if (TryWrite(() => _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(type)), $"The product type {type.Name} could not be put back after a refused product write"))
+                        _types[type.Name] = type;
+
+                    Journal(typeId, null, path, initiator, SourceChanges(typeSources, type.Sources, [], []));
+                }
+
+                return ProductLogsResult<ProductLogsView>.Conflict(failure);
+            }
+
+            foreach (var productId in ProductsOfType(type.Name))
+                SourcesChanged?.Invoke(productId);
+
+            return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+        }
+
+
+        /// <summary>
         /// Replaces the product's module table (#2118): module to log folder, rows an administrator enters. Pass
         /// expectedRevision (of the product's log model) to refuse a change made over a newer one. Each row is read through
         /// the kinds its module has in the product's type (one folder source per kind); a module without kinds is not read.

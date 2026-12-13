@@ -54,6 +54,9 @@ namespace HSMServer.Core.Tests.Controllers
         private readonly string _legacyName = $"legacy_{Guid.NewGuid():N}";
         private Guid _deletedProductId = Guid.NewGuid();
         private string _spareType = "none";
+
+        // A product without a type: a type is made from it.
+        private Guid _typelessProductId;
         private readonly Mock<IJournalService> _journal = new();
         private readonly ConcurrentQueue<JournalRecordModel> _records = new();
         private readonly Mock<IApiTokenAuthorizationService> _authorization = new();
@@ -609,6 +612,8 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.AddLogName), true, c => c.AddLogName(product, new AddLogNameRequestDto { Name = _legacyName })),
             new(nameof(ProductLogsController.RemoveLogName), true, c => c.RemoveLogName(product, new ProductLogNameRequest { Name = _legacyName })),
             new(nameof(ProductLogsController.SetProductSources), true, c => c.SetProductSources(product, new SetProductLogSourcesRequestDto())),
+            new(nameof(ProductLogsController.MoveSourcesToType), true, c => c.MoveSourcesToType(product, new MoveProductLogSourcesToTypeRequestDto())),
+            new(nameof(ProductLogsController.MakeProductType), true, c => c.MakeProductType(_typelessProductId, new MakeLogProductTypeRequestDto { Name = UniqueType() })),
             new(nameof(ProductLogsController.SetFolderTenant), true, c => c.SetFolderTenant(_folderId, new SetFolderLogTenantRequestDto { Tenant = "3:7" })),
             new(nameof(ProductLogsController.ReleaseOrphanedNames), true, c => c.ReleaseOrphanedNames(_deletedProductId)),
 
@@ -634,6 +639,8 @@ namespace HSMServer.Core.Tests.Controllers
 
             _spareType = UniqueType();
             Assert.True(_model.CreateType(_spareType, null, InitiatorInfo.AsUser("setup")).Success);
+
+            _typelessProductId = (await AddProductAsync()).Id;
 
             // A deleted product whose names stay reserved until released.
             var deleted = await AddProductAsync();
