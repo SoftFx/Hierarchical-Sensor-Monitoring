@@ -16,7 +16,8 @@ export interface SourceHostState {
     detail: string | null;
 }
 
-// The state of a source: read, problem, notAllowed, waiting, notSent or off; worded as the module rows' states are.
+// The state of a source: read, problem, notAllowed, applied (by another product's agent), waiting, notSent or off;
+// worded as the module rows' states are.
 export interface SourceState {
     state: string;
     detail: string | null;
@@ -71,7 +72,7 @@ function kindOf(source: LogSource): string {
 // state (ModuleLogStates), read from the same Hosts answer the hosts card reads.
 export function sourceState(source: LogSource, hosts: ProductHosts | null): SourceState {
     if (source.enabled === false)
-        return { state: 'off', detail: 'Switched off for this product (Advanced settings).', hosts: [] };
+        return { state: 'off', detail: 'Switched off for this product.', hosts: [] };
 
     if (!hosts)
         return { state: 'notSent', detail: "The product's hosts could not be read.", hosts: [] };
@@ -96,8 +97,21 @@ export function sourceState(source: LogSource, hosts: ProductHosts | null): Sour
     const composed = (hosts.platforms ?? []).filter(p => p.state === 'composed');
     const entries = composed.flatMap(p => p.sources.filter(s => s.sourceId === source.id).map(s => ({ platform: p.platform, skipped: s.skipped })));
 
-    if (entries.some(e => !e.skipped))
+    if (entries.some(e => !e.skipped)) {
+        // A host that ships several products (#2118 part 6c): another product's agent applies this product's configuration,
+        // but reports a state per source for its own product only. Its row says it applied; that is all that is known.
+        const own = new Set((hosts.hosts ?? []).map(host => host.name ?? host.host));
+        const through = (hosts.shippingHosts ?? []).filter(host => host.state === 'applied' && !own.has(host.host ?? ''));
+
+        if (through.length > 0)
+            return {
+                state: 'applied',
+                detail: `Applied on ${through.map(host => host.host ?? 'an unnamed host').join(', ')} by another product's agent, which reports no state per source for this product.`,
+                hosts: [],
+            };
+
         return { state: 'waiting', detail: 'Sent to the hosts; no host reports it yet.', hosts: [] };
+    }
 
     if (entries.length > 0)
         return { state: 'notSent', detail: entries.map(e => `${e.platform}: ${e.skipped}`).join(' '), hosts: [] };
@@ -147,11 +161,11 @@ export function setByText(row: SourceRow): string {
 export function setByTitle(row: SourceRow, productType: string | null): string {
     switch (row.from) {
         case 'convention':
-            return 'Read by HSM convention, without a setting; it can be changed or switched off in Advanced settings.';
+            return 'Read by HSM convention, without a setting.';
         case 'type':
-            return `A source of the product type ${productType ?? ''}, set on the server (Advanced settings of the type).`;
+            return `A source of the product type ${productType ?? ''}, set on the server (Logs of a type).`;
         default:
-            return 'A source of this product, set on the server (Advanced settings).';
+            return 'A source of this product, set on the server (Logs of a type).';
     }
 }
 

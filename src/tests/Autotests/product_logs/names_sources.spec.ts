@@ -4,8 +4,8 @@ import { login } from '../login.ts';
 import { type Page } from '@playwright/test';
 
 // #2043: the Products and Names tabs of the product logs page. Log names come from outside (any holder of a write login
-// can write any name to the store), so a name made of markup must arrive as text; the sources are a whole-list write
-// whose 422 keys land on their fields and whose 409 keeps the draft.
+// can write any name to the store), so a name made of markup must arrive as text. The sources are edited on "Logs of a
+// type" (#2118, owner 2026-12-13), their 422 keys landing on their fields; the Products tab shows them read-only.
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: names and sources', () => {
@@ -98,66 +98,44 @@ test.describe('Product logs page: names and sources', () => {
     expect(dialogs.filter(d => d.startsWith('alert'))).toEqual([]);
   });
 
+  // What a product reads is edited on "Logs of a type" (#2118, owner 2026-12-13): this product has no type, so it is its
+  // own owner there. A refused source shows the error on its field of the card; the fixed one is saved and read.
   test('A refused source shows the error on its field; a fixed one is saved and read by the hosts', async ({ adminPage: page }) => {
-    await openProduct(page);
+    await page.goto(`/ProductLogs?tab=kinds&type=${encodeURIComponent(`product:${productId}`)}`);
+    await expect(page.locator('#plKindTypeBadge')).toHaveText('Product without a type');
 
-    await page.locator('#plNewSourceKind').selectOption('folder');
-    await page.locator('#plAddSource').click();
-    await page.locator('#plSource0_module').fill('plapp');
-    await page.locator('#plSource0_logKind').fill('main');
-    await page.locator('#plSource0_path').fill('/var/log/plapp');
-    await expect(page.locator('#plSourcesDirty')).toBeVisible();
+    await page.locator('#plKindAddSource').click();
+    const card = page.locator('#plKindOwn');
+    await card.locator('[data-pl-own-kind-select]').selectOption('folder');
+    await card.getByLabel('Module').fill('plapp');
+    await card.getByLabel('Category (kind)').fill('main');
+    await card.getByLabel('Folder').fill('/var/log/plapp');
+    await expect(page.locator('#plKindDirty')).toBeVisible();
 
     // No file mask: the 422 key sources[0].include lands on its field.
-    await page.locator('#plSourcesSave').click();
-    await expect(page.locator('#plSource0_include')).toHaveClass(/is-invalid/);
+    await page.locator('#plKindSave').click();
+    await expect(card.getByLabel('Files to read')).toHaveClass(/is-invalid/);
 
-    await page.locator('#plSource0_include').fill('*.log');
-    await page.locator('#plSourcesSave').click();
+    await card.getByLabel('Files to read').fill('*.log');
+    await page.locator('#plKindSave').click();
+    await expect(page.locator('#plKindDirty')).toBeHidden();
 
-    await expect(page.locator('#plSourcesDirty')).toBeHidden();
-    await expect(page.locator('#plSource0_include')).not.toHaveClass(/is-invalid/);
+    await openProduct(page);
     await expect(page.locator('#plEffective')).toContainText('/var/log/plapp');
   });
 
-  test('A draft saved after someone else changed the sources is refused with 409, and the draft is kept', async ({ adminPage: page }) => {
+  test('The Products tab shows the sources read-only and points to "Logs of a type"', async ({ adminPage: page }) => {
     await openProduct(page);
 
-    await page.locator('#plSource0_logKind').fill('changed-here');
-
-    // Someone else saves the product's sources meanwhile (an empty list), with the page's own antiforgery token.
-    const token = await page.locator('#productLogsPage input[name="__RequestVerificationToken"]').inputValue();
-    const other = await page.request.post(`/ProductLogs/SetProductSources?productId=${encodeURIComponent(productId)}`, {
-      headers: { RequestVerificationToken: token },
-      data: { sources: [] },
-    });
-    expect(other.status()).toBe(200);
-
-    await page.locator('#plSourcesSave').click();
-
-    await expect(page.locator('#plSourcesConflict')).toBeVisible();
-    await expect(page.locator('#plSourcesConflict')).toContainText('Changed by someone else');
-    await expect(page.locator('#plSource0_logKind')).toHaveValue('changed-here');
-
-    await page.locator('#plSourcesReload').click();
-    await expect(page.locator('#plSourcesConflict')).toBeHidden();
-    await expect(page.locator('#plSource0_logKind')).toHaveCount(0);
-  });
-
-  test('The conventional root is switched off from the kind select', async ({ adminPage: page }) => {
-    await openProduct(page);
-
-    await page.locator('#plNewSourceKind').selectOption('convention:root');
-    await page.locator('#plAddSource').click();
-    await expect(page.locator('#plSources')).toContainText('id convention:root');
-    await expect(page.locator('#plSource0_path')).toHaveCount(0);
-
-    await page.locator('#plSourcesSave').click();
-    await expect(page.locator('#plSourcesDirty')).toBeHidden();
-
-    const root = page.locator('#plEffective tr').filter({ hasText: 'convention:root' });
-    await expect(root).toHaveCount(1);
-    await expect(root.locator('td').last()).toHaveText('no');
+    await expect(page.locator('#plSourcesEditor')).toHaveAttribute('disabled', '');
+    await expect(page.locator('#plSources input').first()).toBeDisabled();
+    await expect(page.locator('#plSourcesSave')).toBeHidden();
+    await expect(page.locator('#plAddSource')).toBeHidden();
+    await expect(page.locator('#plSource0_path')).toHaveValue('/var/log/plapp');
+    await expect(page.locator('#plSource0_path')).toBeDisabled();
+    await expect(page.locator('#plSourcesKindsLink')).toHaveAttribute('href', `/ProductLogs?tab=kinds&type=${encodeURIComponent(`product:${productId}`)}`);
+    await page.locator('#plSourcesKindsLink').click();
+    await expect(page.locator('#plKindTypeSelect')).toHaveValue(`product:${productId}`);
   });
 
   test('A slow answer for the product picked before does not land on the one picked after', async ({ adminPage: page }) => {
@@ -205,14 +183,7 @@ test.describe('Product logs page: names and sources', () => {
     await expect(page.locator('#plProductName')).toHaveText(otherName);
     await expect(page.locator('#plSources')).not.toContainText('from-first');
     await expect(page.locator('#plBanner')).toBeHidden();
-
-    // A save goes to the product on the page, with its own (empty) list.
-    const save = page.waitForRequest(r => new URL(r.url()).pathname === '/ProductLogs/SetProductSources');
-    await page.locator('#plSourcesSave').click();
-    const request = await save;
-
-    expect(new URL(request.url()).searchParams.get('productId')).toBe(otherId);
-    expect(request.postDataJSON().sources).toEqual([]);
+    await expect(page.locator('#plSourcesKindsLink')).toHaveAttribute('href', `/ProductLogs?tab=kinds&type=${encodeURIComponent(`product:${otherId}`)}`);
   });
 
   test('Releasing the names of a deleted product says what the next product of the name can read', async ({ adminPage: page }) => {

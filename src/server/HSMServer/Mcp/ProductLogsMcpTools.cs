@@ -99,6 +99,25 @@ namespace HSMServer.Mcp
                 ExpectedTypeRevision = expectedTypeRevision,
             }, User));
 
+        [McpServerTool(Name = "move_product_log_sources_to_type", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Moves the own sources of a root product that has a product type (the convention entries excepted) into the type's sources, under the same ids, and takes them off the product: what to read has one owner, the type. The product's host configuration stays the same and its hosts keep their read positions; every other product of the type reads the moved sources from now on. Nothing to move changes nothing. A source id the type has already, or a Windows Event Log channel another product of the type reads, is refused. Pass expectedRevision and expectedTypeRevision (revision and productTypeRevision from get_product_logs) to refuse a move over a newer product or type." + Admin)]
+        public ProductLogsDto MoveProductLogSourcesToType(
+            [Description("Root product id.")] Guid productId,
+            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null,
+            [Description("The revision of the product's type (productTypeRevision from get_product_logs).")] long? expectedTypeRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.MoveSourcesToType(productId,
+                new MoveProductLogSourcesToTypeRequestDto { ExpectedRevision = expectedRevision, ExpectedTypeRevision = expectedTypeRevision }, User));
+
+        [McpServerTool(Name = "make_log_product_type_from_product", ReadOnly = false, Idempotent = false, OpenWorld = false, UseStructuredContent = true)]
+        [Description("Makes a product type from a root product without one: a new type of the given name takes the product's own sources (the convention entries excepted) under the same ids and becomes the product's type, in one write. The hosts keep their read positions; their lines carry the new product_type from then on. A product with a type, or a name taken, is refused. Parsing is set on the type afterwards (set_log_product_type_modules, set_log_product_type_rules). Pass expectedRevision (revision from get_product_logs) to refuse a change made over a newer one." + Admin)]
+        public ProductLogsDto MakeLogProductTypeFromProduct(
+            [Description("Root product id.")] Guid productId,
+            [Description("The new type's name: lower-case letters, digits, '-' and '_', up to 64.")] string name,
+            [Description("What the products of the type are.")] string description = null,
+            [Description("The revision the product's log model was read at (from get_product_logs).")] long? expectedRevision = null) =>
+            McpToolWriteErrors.Unwrap(_service.MakeProductType(productId,
+                new MakeLogProductTypeRequestDto { Name = name, Description = description, ExpectedRevision = expectedRevision }, User));
+
         [McpServerTool(Name = "get_product_log_host_rules", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
         [Description("Gets the Vector transforms the product's rules make for its hosts (masking first, then parsing, then the class routes) and their revision: what each host configuration of the product carries." + Admin)]
         public ProductLogHostRulesDto GetProductLogHostRules([Description("Root product id.")] Guid productId) =>

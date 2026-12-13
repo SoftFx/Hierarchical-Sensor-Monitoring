@@ -426,6 +426,8 @@ namespace HSMServer.Core.Tests.Swagger
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.AddLogName))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.RemoveLogName))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.SetProductLogSources))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.MoveLogSourcesToType))] = [400, 401, 403, 404, 409, 422, 500],
+            [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.MakeLogProductType))] = [400, 401, 403, 404, 409, 422, 500],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogHostRules))] = [401, 403, 404, 500, 503],
             [(typeof(ProductLogsApiController), nameof(ProductLogsApiController.GetProductLogHosts))] = [401, 403, 404, 500, 503],
             // The module-folder path (#2118).

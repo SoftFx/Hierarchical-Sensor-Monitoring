@@ -130,6 +130,7 @@ test.describe('Product logs page: placeholders of the first version', () => {
     await expect(notYet.locator('.pl-app-marker')).toHaveCount(0);
     await expect(page.locator('#plKindOverrideHint')).toContainText('A kind set here wins over a kind of the same name that an application declares for the same module');
     await expect(notYet).toContainText('Modules only on a product');
+    await expect(page.locator('#plKindOnlyOnProduct')).toBeVisible();
     const windowsEvents = notYet.locator('li', { hasText: 'Windows events' });
     await expect(windowsEvents).toContainText('not in the first version');
     // Its kind is a sample: marked as an example, with no origin label that could pass for a real one.

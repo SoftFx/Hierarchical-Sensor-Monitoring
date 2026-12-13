@@ -204,6 +204,9 @@ export function initProducts(data: PageData, globalBanner: HTMLElement, onSelect
         state.product = product;
         state.productType = productType;
 
+        // Its sources are edited on "Logs of a type": on its type, or on the product itself without one (#2118).
+        byId<HTMLAnchorElement>('plSourcesKindsLink').href = `/ProductLogs?tab=kinds&type=${encodeURIComponent(product.productType ?? `product:${product.productId}`)}`;
+
         if (!keepDraft || !state.dirty) {
             state.draft = (product.sources ?? []).map(source => ({ ...source }));
             state.disabled = new Set(product.disabledTypeSourceIds ?? []);

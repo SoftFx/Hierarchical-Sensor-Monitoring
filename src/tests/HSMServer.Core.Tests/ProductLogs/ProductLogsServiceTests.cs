@@ -33,7 +33,7 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// names and log names, the rename that keeps the old name, the names a deleted product leaves, the folder tenant, the
     /// rule checks and the journal.
     /// </summary>
-    public sealed class ProductLogsServiceTests : MonitoringCoreTestsBase<ProductLogsFixture>, IDisposable
+    public sealed partial class ProductLogsServiceTests : MonitoringCoreTestsBase<ProductLogsFixture>, IDisposable
     {
         private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
 

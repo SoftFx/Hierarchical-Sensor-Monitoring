@@ -1139,6 +1139,22 @@ defence is its input.
   the rounds are the shared crate's (`hsm_linux_probe_logs::shipper`), which the Windows agent runs
   too, and the helper tries the own files before any other product's: of two configurations that
   claim what Vector lets only one component have, the other product's is refused, never the own one.
+- **One container, read once** (#2118, 0.18.17): a container two products' `docker_logs` sources name
+  is read once (`claims.rs`, in `additional::merge`). A product's containers convention
+  (`src-containers`, `<tag>-src-containers`) adds to its `excludeContainers` what another product's
+  explicit containers source names, and says nothing. Of two explicit sources of different products,
+  the first in a stable order reads (the agent's own product, then the other products by tag, the
+  first 8 hex digits of the product's id); the other adds those names to its `excludeContainers`
+  and turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
+  source` (`read by the agent's own product: …` for the own one), counted in `Not read`. Names are
+  Vector's prefixes: two meet when one begins with the other, and the source that yields leaves out
+  the longer one. A source narrowed by `includeImages` or `includeLabels` takes none. A source
+  whose own `excludeContainers` cuts into those names (`app-` but `app-worker-x` against
+  `app-worker-`) yields them all instead, convention or not: it leaves out the shorter name and
+  reports `read by …`, and the other source reads all of them, `app-worker-x` too. When the other
+  does not read them whole either (narrowed, or its own excludes cut in), both read them, as
+  before. No container is read twice that one source could read whole, and none is left unread. A host with one product is unchanged. Not covered: two conventions,
+  folders and journal units.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

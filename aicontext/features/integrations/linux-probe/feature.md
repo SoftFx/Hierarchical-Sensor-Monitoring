@@ -1,6 +1,6 @@
 # Feature: Linux Probe (`hsm-linux-probe`)
 
-> Owner: integrations | Last reviewed: 2026-12-08 | Canonical: yes
+> Owner: integrations | Last reviewed: 2026-12-13 | Canonical: yes
 > Scope: The systemd-hosted Linux host probe in `src/probe-linux/` — a Rust process that hosts the native collector through its stable C ABI. Owns the host wiring (config, secrets, logging, lifecycle, packaging), the sensor set it registers, and the acquisition of its probe-only sensors; owns no wire semantics.
 
 ---
@@ -869,6 +869,23 @@ Modules:
     file that cannot be read or written is a problem; one that does not parse is written anew at
     once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
     narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
+  - *One container, two products (#2118, 0.18.17).* On a host whose agent ships several products
+    (part 6c) the server composes each product alone, so a container two products' `docker_logs`
+    sources name would be read twice. `claims::resolve`, run by `additional::merge` on the own
+    configuration with the other products beside it, reads it once: a containers convention
+    (`src-containers`, `<tag>-src-containers`) leaves out (`excludeContainers`) what another
+    product's explicit containers source names, silently; of two explicit sources of different
+    products the first reads (the own product, then the others by tag: the first 8 hex digits of
+    the product's id), and the other leaves the names out and is `notRead` with `read by product
+    <name>: containers '<prefix>*' are read there, not by this source` (its source `error`, counted
+    in `Not read`). Names compare as Vector's prefixes (one begins with the other; the longer is
+    left out). A source narrowed by images or labels takes none. A source whose own excludes cut
+    into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, to
+    a convention too: it leaves out `app-worker-` and is `notRead` naming the other product, which
+    reads all of `app-worker-*`; when the other does not read them whole either (narrowed, or its
+    own excludes cut in), both read them, as before. Nothing goes unread; the decision is the same on a configuration it already
+    decided, so the status is read off the configuration in effect (`InEffect::claims_not_read`).
+    One product alone is unchanged. Not covered: two conventions, folders, journal units.
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
     (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows
     agent `file` and `windows_event_log`; only the docker loop was reproduced end to end. *Not

@@ -116,6 +116,18 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     ProductLogsDtoMapper.ToDto);
             });
 
+        /// <summary>Moves the product's own sources into its product type, under the same ids (#2118).</summary>
+        public PolicyWriteResult<ProductLogsDto> MoveSourcesToType(Guid productId, MoveProductLogSourcesToTypeRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.MoveSourcesToType(productId, initiator, request?.ExpectedRevision, request?.ExpectedTypeRevision), ProductLogsDtoMapper.ToDto));
+
+        /// <summary>Makes a product type from a product without one; the type takes the product's own sources (#2118).</summary>
+        public PolicyWriteResult<ProductLogsDto> MakeProductType(Guid productId, MakeLogProductTypeRequestDto request, ClaimsPrincipal caller,
+            IProductLogsAccess access = null) =>
+            Write(caller, access, initiator =>
+                ToWrite(_model.MakeTypeFromProduct(productId, request?.Name, request?.Description, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+
         /// <summary>Replaces the product's module table (#2118): module to log folder, rows an administrator enters.</summary>
         public PolicyWriteResult<ProductLogsDto> SetProductModules(Guid productId, SetProductLogModulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>

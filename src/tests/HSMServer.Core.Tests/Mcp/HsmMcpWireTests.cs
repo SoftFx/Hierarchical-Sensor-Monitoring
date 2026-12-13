@@ -136,6 +136,8 @@ namespace HSMServer.Core.Tests.Mcp
             "remove_reported_product_log_module",
             "set_log_product_type_modules",
             "set_product_log_modules",
+            "make_log_product_type_from_product",
+            "move_product_log_sources_to_type",
 
             // Sensors from logs (#2041).
             "get_product_log_sensors",
@@ -790,7 +792,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(78, tools.Count);
+                Assert.Equal(80, tools.Count);
 
                 foreach (var tool in tools)
                 {
