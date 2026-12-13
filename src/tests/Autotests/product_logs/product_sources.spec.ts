@@ -241,8 +241,13 @@ test.describe('Product logs page: the sources of a type on "Logs of a type"', ()
     await expect(notice).toBeVisible();
     await expect(notice).toContainText('1 source of its own');
     await expect(notice).toContainText('backup / jobs');
+    // Read until moved (the composition is unchanged): the notice says so.
+    await expect(notice).toContainText(`Its hosts still read them; move them into the type ${typeName} to edit them here.`);
     // Not mixed into the type's categories.
     await expect(page.locator('#plKindModules [data-pl-own-module="backup"]')).toHaveCount(0);
+    // No category chosen and nothing unsaved: no Save bar under "Choose a category in the tree".
+    await expect(page.locator('#plKindEmpty')).toBeVisible();
+    await expect(page.locator('#plKindSaveBar')).toBeHidden();
     await page.setViewportSize({ width: 1300, height: 900 });
     await page.screenshot({ path: test.info().outputPath('move-notice.png'), fullPage: true });
 
@@ -310,6 +315,9 @@ test.describe('Product logs page: a product without a type on "Logs of a type"',
     await expect(page.locator('#plKindStateOf')).toHaveValue(productId);
     await expect(page.locator('#plKindStateOf')).toBeDisabled();
     await expect(page.locator('#plKindAddModuleToggle')).toBeHidden();
+    // A product without a type has its own categories: the type's placeholder for them is not drawn.
+    await expect(page.locator('#plKindOnlyOnProduct')).toBeHidden();
+    await expect(page.locator('#plKindSaveBar')).toBeHidden();
 
     const journal = page.locator('#plKindModules > li[data-pl-own-module="journal"]');
     await expect(journal.locator('.pl-tree-module .pl-app-marker')).toHaveText('on this product');

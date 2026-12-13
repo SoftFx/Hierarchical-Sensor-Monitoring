@@ -366,6 +366,8 @@ function typePlaceholders(): HTMLElement {
         + 'for the product chosen in "State of".', 'pl-tree-module fw-normal pl-not-yet-node',
         el('i', { className: 'fa-regular fa-folder-open', attrs: { 'aria-hidden': 'true' } }),
         el('span', { text: 'Modules only on a product' }), ' ', notYetMark());
+    // A type's placeholder: a product without a type has its own categories (hidden for one, openProductAnswer).
+    onlyOnAProduct.id = 'plKindOnlyOnProduct';
 
     return el('div', { attrs: { id: 'plKindNotYet' } },
         el('ul', { className: 'list-unstyled mb-0' }, windowsEvents),
@@ -763,10 +765,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
         showSaveBar();
     }
 
-    // Save writes the type's tree and the owner's sources. A convention's card is read-only, so the bar (Save, "Applied
-    // on") shows there only while something unsaved still needs it.
+    // Save writes the type's tree and the owner's sources. The bar (Save, "Applied on") shows with a category open in an
+    // editable card, and otherwise (nothing chosen, a convention's read-only card) only while something unsaved needs it.
     function showSaveBar(): void {
-        show(saveBar, !selectedSource || isDirty());
+        const editable = !selectedSource && (currentKind() !== null || selectedDeclared !== null || selectedOwn !== null);
+        show(saveBar, editable || isDirty());
     }
 
     function isDirty(): boolean {
@@ -1416,6 +1419,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         setText(typeBadge, `Product type \u00b7 ${plural(next.productIds.length, 'product')}`);
         show(typeBadge, true);
         show(productBox, false);
+        show(byId('plKindOnlyOnProduct'), true);
         showNewModule(false);
         stateOf.disabled = false;
 
@@ -1548,8 +1552,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
         }
 
         setText(byId('plKindMoveNoticeText'), `${product.productName} still has ${plural(own.length, 'source')} of its own `
-            + `(${own.map(source => `${source.module ?? ''} / ${source.logKind ?? source.kind}`).join(', ')}), not shown here: `
-            + `a product with a type reads what its type reads. Move them into the type ${type.name}; its hosts read on as before.`);
+            + `(${own.map(source => `${source.module ?? ''} / ${source.logKind ?? source.kind}`).join(', ')}). `
+            + `Its hosts still read them; move them into the type ${type.name} to edit them here.`);
         moveNotice.setAttribute('data-pl-move-product', product.productId);
         show(moveNotice, true);
     }
@@ -1596,6 +1600,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         show(productBox, true);
         show(makeTypeBox, false);
         show(makeTypeToggle, true);
+        show(byId('plKindOnlyOnProduct'), false);
         showNewModule(false);
         show(newModuleToggle, false);
         setText(applied, '');
