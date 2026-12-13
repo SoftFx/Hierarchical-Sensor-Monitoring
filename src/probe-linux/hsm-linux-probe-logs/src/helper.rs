@@ -271,9 +271,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             self.deletion.as_ref().map(|(report, _)| report),
         );
 
-        // 6. What Vector does not read: the containers held, and the sources it reported read
-        // errors for (#2101).
+        // 6. What Vector does not read: the containers held, the sources it reported read errors
+        // for (#2101), and the containers another product's source reads (#2118).
         let mut not_read = self.containers.not_read(now_ms);
+        not_read.extend(self.in_effect.claims_not_read());
         not_read.extend(
             self.not_read
                 .judge(&read_errors, &self.containers.held_ids(now_ms), mono),

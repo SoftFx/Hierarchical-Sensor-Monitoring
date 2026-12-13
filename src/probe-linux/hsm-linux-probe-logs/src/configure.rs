@@ -68,6 +68,20 @@ pub struct InEffect {
 }
 
 impl InEffect {
+    /// The explicit containers sources of the configuration in effect that leave containers out
+    /// because another product's source reads them ([`crate::claims`]), for the status.
+    pub fn claims_not_read(&self) -> Vec<crate::status::NotRead> {
+        let Some((configuration, _, _, _)) = &self.applied else {
+            return Vec::new();
+        };
+        let names = self
+            .additional
+            .as_ref()
+            .map(additional::product_names)
+            .unwrap_or_default();
+        crate::claims::resolve(configuration, &names).1
+    }
+
     /// The step: apply when something changed (or a retry is due), sweep the read positions of
     /// sources that are gone, and write the own product's and each additional product's state
     /// into `status`. `for_host`: what of a configuration is this host's (the sources marked for

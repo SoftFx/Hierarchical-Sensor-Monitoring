@@ -30,10 +30,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             AssertSeveralProductsOnOneHost(HostShapedSources(), HostShapedSources());
 
 
-        // One agent ships three products (#2118 part 6): A, its own, with a type and own sources; B, an additional one, on a
-        // type of its own with the type's sources; C, an additional one, without a type and with own sources. A's sources move
-        // into its type and a type is made from C. Every answer of A and B stays byte for byte; C's answers change only in the
-        // stamp of product_type. What the agent loads together (A's own answer, B's and C's additional ones) shares no name.
+        // One agent ships four products (#2118 part 6): A, its own, with a type and own sources (the host's: its containers
+        // convention lists several prefixes); B, an additional one, on a type of its own with the type's sources; C, an
+        // additional one, without a type and with own sources; D, an additional application product with several modules, on
+        // a type whose explicit containers source names containers A's convention names too. A's sources move into its type
+        // and a type is made from C. Every answer of A, B and D stays byte for byte; C's answers change only in the stamp of
+        // product_type. What the agent loads together (A's own answer, B's, C's and D's additional ones) shares no name. The
+        // server composes each product alone: both A's convention and D's source name D's containers, and the Linux agent
+        // reads them once, under D (its helper's rule, src/probe-linux claims.rs).
         internal async Task AssertSeveralProductsOnOneHost(IReadOnlyList<LogSource> aSources, IReadOnlyList<LogSource> cSources)
         {
             var (logs, hosts) = CreateServices();
@@ -55,11 +59,31 @@ namespace HSMServer.Core.Tests.ProductLogs
             var c = await AddProductAsync(logs, null);
             Assert.True(logs.SetProductSources(c.Id, cSources, null, Admin).Success);
 
-            var products = new[] { a, b, c };
+            var dType = CreateType(logs);
+            var dSources = logs.SetTypeSources(dType,
+            [
+                new() { Id = "app-workers", Kind = LogSourceKind.Containers, Module = "workers", LogKind = "main", IncludeNames = ["billing-api", "jobs-worker-"] },
+                new() { Id = "app-api", Kind = LogSourceKind.Folder, Module = "api", LogKind = "main", Path = "/srv/app/api/logs", Include = ["*.log"] },
+                new() { Id = "app-web", Kind = LogSourceKind.Folder, Module = "web", LogKind = "main", Path = "/srv/app/web/logs", Include = ["*.log"] },
+            ], Admin);
+            Assert.True(dSources.Success, dSources.Message);
+            var d = await AddProductAsync(logs, dType);
+
+            var products = new[] { a, b, c, d };
             var before = products.ToDictionary(p => p.Id, p => Compositions(hosts, p));
-            var hostBefore = OneAgent(before[a.Id], before[b.Id], before[c.Id]);
+            var hostBefore = OneAgent(before[a.Id], before[b.Id], before[c.Id], before[d.Id]);
 
             Assert.Equal(hostBefore.Select(f => f.Name).Distinct().Count(), hostBefore.Count);
+
+            // Both name D's containers: the server leaves them to the agent, which reads them once.
+            var containers = DockerIncludes(hostBefore);
+            var dTag = HostNaming.TagOf(d.Id);
+            var convention = containers["src-containers"];
+            var workers = containers[$"{dTag}-src-app-workers"];
+            Assert.Contains("billing-", convention.Include);
+            Assert.Contains("jobs-", convention.Include);
+            Assert.Equal(["billing-api", "jobs-worker-"], workers.Include);
+            Assert.DoesNotContain(convention.Exclude, x => workers.Include.Contains(x));
 
             Assert.True(logs.MoveSourcesToType(a.Id, Admin).Success);
             var made = logs.MakeTypeFromProduct(c.Id, Unique("made").ToLowerInvariant(), null, Admin);
@@ -67,7 +91,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var after = products.ToDictionary(p => p.Id, p => Compositions(hosts, p));
 
-            foreach (var product in new[] { a, b })
+            foreach (var product in new[] { a, b, d })
                 foreach (var (key, was) in before[product.Id])
                 {
                     var now = after[product.Id][key];
@@ -88,7 +112,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
 
             // What the one agent loads: the same names, and the same text but the stamp of C's lines.
-            var hostAfter = OneAgent(after[a.Id], after[b.Id], after[c.Id]);
+            var hostAfter = OneAgent(after[a.Id], after[b.Id], after[c.Id], after[d.Id]);
             var cTag = HostNaming.TagOf(c.Id);
 
             Assert.Equal(hostBefore.Select(f => f.Name), hostAfter.Select(f => f.Name));
@@ -105,6 +129,23 @@ namespace HSMServer.Core.Tests.ProductLogs
             }
 
             Assert.Contains(hostBefore.Zip(hostAfter), p => p.First.Spec.ToJsonString() != p.Second.Spec.ToJsonString());
+        }
+
+        // The docker_logs sources of the files, by component id: what each names and leaves out.
+        private static Dictionary<string, (List<string> Include, List<string> Exclude)> DockerIncludes(IEnumerable<HostConfigurationFile> files)
+        {
+            static List<string> Strings(System.Text.Json.Nodes.JsonNode node) =>
+                node is System.Text.Json.Nodes.JsonArray array ? [.. array.Select(v => v!.GetValue<string>())] : [];
+
+            var found = new Dictionary<string, (List<string>, List<string>)>();
+
+            foreach (var file in files)
+                if (file.Spec["sources"] is System.Text.Json.Nodes.JsonObject sources)
+                    foreach (var (id, source) in sources)
+                        if (source?["type"]?.GetValue<string>() == "docker_logs")
+                            found[id] = (Strings(source["includeContainers"]), Strings(source["excludeContainers"]));
+
+            return found;
         }
 
         // The files one Linux agent loads: its own product's answer and the additional answers of the others.
