@@ -136,6 +136,17 @@
                     <span class="text-body-secondary fw-normal">/ Logs</span>
                 </h5>
                 <span id="plKindTypeBadge" class="badge rounded-pill pl-badge d-none"></span>
+                @* A product without a type owns what it reads (#2118, owner 2026-12-13): a type is made from it here. *@
+                <span id="plKindProductBox" class="d-inline-flex flex-wrap align-items-center gap-2 d-none">
+                    <button id="plKindMakeTypeToggle" class="btn btn-sm btn-outline-primary" type="button"
+                            title="A new product type takes this product's categories under the same ids, so its hosts keep reading where they are">Make a type from this product</button>
+                    <span id="plKindMakeTypeBox" class="input-group input-group-sm w-auto d-none">
+                        <input id="plKindMakeTypeName" class="form-control" placeholder="a-z, 0-9, '-', '_'" aria-label="Name of the type made from the product" data-error-key="name" autocomplete="off" />
+                        <button id="plKindMakeType" class="btn btn-outline-primary" type="button">Make</button>
+                        <button id="plKindMakeTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
+                    </span>
+                    <span class="pl-muted small" data-pl-parsing-on-type>Parsing is set on a type</span>
+                </span>
                 <button id="plKindNewTypeToggle" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Create a product type">+ New type</button>
                 @* The type's rules, sources and masking live on the Product types tab, hidden in the first version (#2118, owner 2026-12-12). *@
                 <a id="plKindAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=types" title="The type's rules, sources and masking, on the Product types tab">Advanced settings</a>
@@ -151,7 +162,15 @@
             </div>
 
             <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
-            <p id="plKindNoType" class="text-body-secondary">Choose a product type.</p>
+            <p id="plKindNoType" class="text-body-secondary">Choose a product type, or a product without a type.</p>
+            @* A product with a type has no sources of its own (#2118, owner 2026-12-13): one that still has some is told so here. *@
+            <div id="plKindMoveNotice" class="alert alert-warning d-none" role="status">
+                <div class="d-flex flex-wrap align-items-center gap-2">
+                    <span id="plKindMoveNoticeText"></span>
+                    <button id="plKindMoveToType" class="btn btn-sm btn-outline-primary ms-auto" type="button"
+                            title="Moves them into the type's categories under the same ids: the product's hosts read on as before">Move to the type</button>
+                </div>
+            </div>
 
             <div id="plKindLayout" class="pl-kind-layout d-none">
                 <div id="plKindTree" class="card pl-card align-self-start">
@@ -166,7 +185,10 @@
                     @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
                     <div id="plKindNotYetBox"></div>
                     @* A quiet last row, as the product card's "+ Add module folder"; the name is typed in place. *@
-                    <button id="plKindAddModuleToggle" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
+                    <div class="d-flex flex-wrap">
+                        <button id="plKindAddModuleToggle" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
+                        <button id="plKindAddSource" class="pl-card-link" type="button" title="A category that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
+                    </div>
                     <div id="plKindNewModuleBox" class="pl-card-foot d-none">
                         <div class="input-group input-group-sm">
                             <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
@@ -182,8 +204,11 @@
                     @* A category an application declares (#2118 part 5c): read-only, with Override (5d) and Switch off (5e). *@
                     <div id="plKindDeclared" class="d-none"></div>
 
-                    @* A source of the product in "State of" (#2118, owner 2026-12-12): read-only; changed in Advanced settings. *@
+                    @* A convention source of the product in "State of" (#2118, owner 2026-12-12): read-only. *@
                     <div id="plKindSource" class="d-none"></div>
+
+                    @* A source of the owner (the type's, or a product's without a type), edited (#2118, owner 2026-12-13). *@
+                    <div id="plKindOwn" class="d-none"></div>
 
                     <div id="plKind" class="d-none">
                         <div class="d-flex align-items-baseline justify-content-between gap-2 mb-2">
@@ -307,12 +332,19 @@
                         <div class="card mb-3" id="plSourcesCard">
                             <div class="card-body">
                                 <h6 class="card-title">Own sources</h6>
+                                @* What to read has one owner (#2118, owner 2026-12-13): the type, or the product without a type, both
+                                   edited on "Logs of a type". This card only shows the product's sources. *@
+                                <p class="small text-body-secondary" id="plSourcesReadOnlyNote">
+                                    Read-only here: what a product reads is edited on <a href="/ProductLogs?tab=kinds" id="plSourcesKindsLink">Logs of a type</a>,
+                                    on its product type, or on the product itself when it has no type.
+                                </p>
+                                <fieldset id="plSourcesEditor" disabled>
                                 <div id="plSourcesConflict" class="alert alert-warning d-none" role="alert">
                                     <span id="plSourcesConflictText">Changed by someone else. Your draft is kept below.</span>
                                     <button id="plSourcesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
                                 </div>
                                 <div id="plSources"></div>
-                                <div class="d-flex gap-2 mb-3">
+                                <div class="d-flex gap-2 mb-3 d-none">
                                     <select id="plNewSourceKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new source">
                                         <option value="folder">folder</option>
                                         <option value="windowsEventLog">windowsEventLog</option>
@@ -321,15 +353,16 @@
                                         <option value="convention:root">the conventional root (change or switch off)</option>
                                         <option value="convention:containers">all containers (change or switch off)</option>
                                     </select>
-                                    <button id="plAddSource" class="btn btn-sm btn-outline-secondary" type="button">Add source</button>
+                                    <button id="plAddSource" class="btn btn-sm btn-outline-secondary d-none" type="button">Add source</button>
                                 </div>
 
                                 <h6>Sources of the product type</h6>
                                 <p class="text-muted small mb-1">Unchecked: this product does not read the source.</p>
                                 <div id="plTypeSources" class="mb-3"></div>
                                 <div class="invalid-feedback d-block" data-error-for="disabledTypeSourceIds"></div>
+                                </fieldset>
 
-                                <button id="plSourcesSave" class="btn btn-sm btn-primary" type="button">Save sources</button>
+                                <button id="plSourcesSave" class="btn btn-sm btn-primary d-none" type="button">Save sources</button>
                                 <span id="plSourcesDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
                             </div>
                         </div>

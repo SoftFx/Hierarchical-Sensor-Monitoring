@@ -43,8 +43,11 @@ namespace HSMServer.Model.ProductLogsPage
         // The product to select on the products tab, and the product filter of the hosts tab.
         public Guid? ProductId { get; }
 
-        // The product type to open on the types tab: one of the types (compared exactly, as names are), or null.
+        // The product type to open on the types tab: one of the types (compared exactly, as names are), or null. On the tab
+        // "Logs of a type" also a product without a type, "product:<id>" (#2118): it owns what it reads.
         public string TypeName { get; }
+
+        public const string TypelessProductPrefix = "product:";
 
         public string Section { get; }
 
@@ -52,6 +55,10 @@ namespace HSMServer.Model.ProductLogsPage
         public string HostPlatform { get; }
 
         public string HostState { get; }
+
+        private static bool IsTypelessProduct(string value, IReadOnlyList<ProductLogsListItemDto> products) =>
+            value.StartsWith(TypelessProductPrefix, StringComparison.Ordinal) && Guid.TryParse(value.AsSpan(TypelessProductPrefix.Length), out var id) &&
+            products.Any(p => p.ProductId == id && p.ProductType is null);
 
         public string InitialJson { get; }
 
@@ -61,7 +68,7 @@ namespace HSMServer.Model.ProductLogsPage
         {
             Tab = Tabs.FirstOrDefault(t => string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) ?? ModulesTab;
             ProductId = productId is Guid id && products.Any(p => p.ProductId == id) ? id : null;
-            TypeName = typeName is not null && productTypes.Contains(typeName, StringComparer.Ordinal) ? typeName : null;
+            TypeName = typeName is not null && (productTypes.Contains(typeName, StringComparer.Ordinal) || IsTypelessProduct(typeName, products)) ? typeName : null;
             Section = TypeSections.FirstOrDefault(s => string.Equals(s, section, StringComparison.OrdinalIgnoreCase)) ?? TypeSections[0];
             HostPlatform = ProductLogsAdministrationService.HostPlatformFilters.FirstOrDefault(p => p == hostPlatform);
             HostState = ProductLogsAdministrationService.HostStates.FirstOrDefault(s => s == hostState);
