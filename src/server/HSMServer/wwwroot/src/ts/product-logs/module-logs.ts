@@ -45,9 +45,51 @@ const StateNames: Record<string, string> = {
     off: 'Switched off',
 };
 
+// The colour of a state, as the prototype draws it: green (Bootstrap's text-success) when it is read, red (text-danger)
+// when a host refuses it or reports a problem, or it is not sent because the product's host configuration is refused;
+// muted for the rest (not sent by the server's choice, such as no log store; waiting; no kinds; switched off; unknown).
+// Display only: which state it is stays the server's.
+type Tone = 'good' | 'bad' | 'muted';
+
+const ToneClasses: Record<Tone, string> = { good: 'text-success', bad: 'text-danger', muted: 'text-body-secondary' };
+
+// `refused`: the reasons the product's host configuration is refused for (refusedReasons): a "Not sent" that gives one
+// of them failed.
+function stateTone(state: string | null | undefined, detail: string | null | undefined, refused: readonly string[]): Tone {
+    switch (state) {
+        case 'read':
+        case 'ok':
+            return 'good';
+        case 'problem':
+        case 'refused':
+        case 'notAllowed':
+            return 'bad';
+        case 'notSent':
+            return detail && refused.includes(detail) ? 'bad' : 'muted';
+        default:
+            return 'muted';
+    }
+}
+
+// What a product's hosts report for a kind or a source: green when every host reports ok, red when one reports another
+// state, muted while none reports (or what they report is unknown).
+function hostsTone(hosts: readonly { state: string | null }[]): Tone {
+    if (hosts.length > 0 && hosts.every(h => h.state === 'ok'))
+        return 'good';
+
+    return hosts.some(h => h.state !== null && h.state !== 'ok') ? 'bad' : 'muted';
+}
+
+// The reasons the product's host configuration is refused for, per platform, from its Hosts answer: the server gives the
+// same text as the detail of what it does not send because of it.
+function refusedReasons(hosts: ProductHosts | null): string[] {
+    return (hosts?.platforms ?? []).filter(p => p.state === 'refused' && !!p.reason).map(p => p.reason!);
+}
+
 // A state as coloured text, as the prototype draws it; the detail in its title.
-function stateText(state: string | null | undefined, detail: string | null | undefined): HTMLElement {
-    const node = el('span', { className: `pl-state pl-state-${state ?? 'muted'}`, text: StateNames[state ?? ''] ?? state ?? '' });
+function stateText(state: string | null | undefined, detail: string | null | undefined, refused: readonly string[]): HTMLElement {
+    const node = el('span', { className: `pl-state pl-state-${state ?? 'muted'} ${ToneClasses[stateTone(state, detail, refused)]}`,
+        text: StateNames[state ?? ''] ?? state ?? '' });
 
     if (detail)
         node.title = detail;
@@ -65,11 +107,11 @@ function originCell(origin: string | null | undefined, host?: string | null): HT
     return el('td', { className: 'text-body-secondary', text: host ? `Application (${host})` : 'Application (every host)' });
 }
 
-function stateCell(state: ModuleLog | undefined): HTMLElement {
+function stateCell(state: ModuleLog | undefined, refused: readonly string[]): HTMLElement {
     const td = el('td');
 
     if (state) {
-        td.appendChild(stateText(state.state, state.detail));
+        td.appendChild(stateText(state.state, state.detail, refused));
 
         if (state.detail)
             td.appendChild(el('div', { className: 'small text-body-secondary text-break', text: state.detail }));
@@ -81,25 +123,31 @@ function stateCell(state: ModuleLog | undefined): HTMLElement {
 }
 
 // The state of a source row: the word, its detail in the title; what a person must act on also under it.
-function sourceStateCell(state: SourceState): HTMLElement {
-    return el('td', {}, stateText(state.state, state.detail),
+function sourceStateCell(state: SourceState, refused: readonly string[]): HTMLElement {
+    return el('td', {}, stateText(state.state, state.detail, refused),
         state.detail && (state.state === 'problem' || state.state === 'notAllowed')
             ? el('div', { className: 'pl-muted pl-small text-break', text: state.detail }) : null);
 }
 
+// The count of hosts not ok, as the tree shows it: red when one of them reports a problem (or the state is one), else muted.
+function countTone(state: string | null | undefined, detail: string | null | undefined, hosts: readonly { state: string | null }[], refused: readonly string[]): Tone {
+    return hostsTone(hosts) === 'bad' || stateTone(state, detail, refused) === 'bad' ? 'bad' : 'muted';
+}
+
 // The one state of a source on the tree, as a category's: "ok" when every host reads it, the count of hosts that report a
 // problem, else the state in a word.
-function sourceStateOnTree(state: SourceState): HTMLElement {
+function sourceStateOnTree(state: SourceState, refused: readonly string[]): HTMLElement {
     const notOk = state.hosts.filter(h => h.state !== 'ok').length;
     const attrs = { 'data-pl-kind-state': state.state, title: state.detail ?? '' };
 
     if (state.state === 'read')
-        return el('span', { className: 'pl-state pl-state-ok', text: 'ok', attrs });
+        return el('span', { className: `pl-state pl-state-ok ${ToneClasses.good}`, text: 'ok', attrs });
 
     if (notOk > 0)
-        return el('span', { className: 'pl-state pl-state-warn', text: String(notOk), attrs });
+        return el('span', { className: `pl-state pl-state-count ${ToneClasses[countTone(state.state, state.detail, state.hosts, refused)]}`, text: String(notOk), attrs });
 
-    return el('span', { className: `pl-state pl-state-${state.state}`, text: (StateNames[state.state] ?? state.state).toLowerCase(), attrs });
+    return el('span', { className: `pl-state pl-state-${state.state} ${ToneClasses[stateTone(state.state, state.detail, refused)]}`,
+        text: (StateNames[state.state] ?? state.state).toLowerCase(), attrs });
 }
 
 // The quiet mark of a kind that is a source of the product in "State of", on the type's tree.
@@ -145,7 +193,7 @@ const OverriddenByType = "overridden by the type's kind";
 
 // "Overridden by the type's kind": a declared kind the type's tree has a kind of the same name for, in the same module.
 function overriddenMark(text: string = OverriddenByType): HTMLElement {
-    return el('span', { className: 'pl-state-muted pl-declared-overridden', text,
+    return el('span', { className: `pl-declared-overridden ${ToneClasses.muted}`, text,
         attrs: { title: `${TypeKindWins} The type's kind is read instead (its mask and parsing).` } });
 }
 
@@ -153,7 +201,7 @@ const SwitchedOffOnType = 'switched off on the type';
 
 // "Switched off": a declared kind the type switched off (#2118 part 5e), read on no product of the type.
 function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
-    return el('span', { className: 'pl-state-muted pl-declared-switched-off', text,
+    return el('span', { className: `pl-declared-switched-off ${ToneClasses.muted}`, text,
         attrs: { title: 'The product type switched this kind off: it is read on no product of the type. Switch it on on "Logs of a type".' } });
 }
 
@@ -161,7 +209,7 @@ function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
 // its start pattern and VRL behind an expander. Read from part 5c: each shows its own state (from the row's kinds), or
 // the mark that the type's kind of that name wins, or (part 5e) that the type switched it off. A row that is not read (an
 // administrator's row of the module, the set-aside rule) says why in its own state.
-function declaredKinds(row: ModuleLog): HTMLElement {
+function declaredKinds(row: ModuleLog, refused: readonly string[]): HTMLElement {
     const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
 
     for (const kind of row.declaredKinds ?? []) {
@@ -171,7 +219,7 @@ function declaredKinds(row: ModuleLog): HTMLElement {
             el('code', { className: 'small', text: kind.mask }), ' ',
             kind.overriddenByType ? overriddenMark()
                 : kind.switchedOffByType ? switchedOffMark()
-                    : read?.state ? stateText(read.state, read.detail) : null);
+                    : read?.state ? stateText(read.state, read.detail, refused) : null);
 
         if (kind.startPattern || kind.vrl) {
             const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-body-secondary', text: 'Parsing' }));
@@ -258,7 +306,8 @@ function hostsOk(state: { hosts: ModuleKindHost[] } | null | undefined): string 
 
 // The one state of a category on the tree (the prototype's): "ok" when every host reads it, the count of hosts that report
 // a problem, or the row's state in a word; nothing while no product is chosen in "State of".
-function kindStateOnTree(state: (Pick<ModuleKindState, 'state' | 'detail'> & { hosts: ModuleKindHost[] }) | null | undefined): HTMLElement | null {
+function kindStateOnTree(state: (Pick<ModuleKindState, 'state' | 'detail'> & { hosts: ModuleKindHost[] }) | null | undefined,
+    refused: readonly string[]): HTMLElement | null {
     if (!state)
         return null;
 
@@ -266,12 +315,13 @@ function kindStateOnTree(state: (Pick<ModuleKindState, 'state' | 'detail'> & { h
     const attrs = { 'data-pl-kind-state': state.state ?? '', title: [hostsOk(state), state.detail].filter(Boolean).join('. ') };
 
     if (state.state === 'read' && notOk === 0)
-        return el('span', { className: 'pl-state pl-state-ok', text: 'ok', attrs });
+        return el('span', { className: `pl-state pl-state-ok ${ToneClasses.good}`, text: 'ok', attrs });
 
     if (notOk > 0)
-        return el('span', { className: 'pl-state pl-state-warn', text: String(notOk), attrs });
+        return el('span', { className: `pl-state pl-state-count ${ToneClasses[countTone(state.state, state.detail, state.hosts, refused)]}`, text: String(notOk), attrs });
 
-    return el('span', { className: `pl-state pl-state-${state.state ?? 'muted'}`, text: (StateNames[state.state ?? ''] ?? state.state ?? '').toLowerCase(), attrs });
+    return el('span', { className: `pl-state pl-state-${state.state ?? 'muted'} ${ToneClasses[stateTone(state.state, state.detail, refused)]}`,
+        text: (StateNames[state.state ?? ''] ?? state.state ?? '').toLowerCase(), attrs });
 }
 
 const MaxWhere = 5;
@@ -338,6 +388,8 @@ function initProductTab(data: PageData): () => Promise<void> {
     let reported: ModuleLog[] = [];
     // The product's effective sources but the module-folder ones, by module (null: not read); or why the read failed.
     let groups: SourceGroup[] | null = null;
+    // Why the product's host configuration is refused, per platform (refusedReasons): colours a "Not sent" it causes.
+    let refused: string[] = [];
     let sourcesFailure: string | null = null;
     let filled = false;
 
@@ -409,17 +461,17 @@ function initProductTab(data: PageData): () => Promise<void> {
                 el('td', {}, module),
                 el('td', {}, folder),
                 originCell(row.origin),
-                stateCell(row.state),
+                stateCell(row.state, refused),
                 el('td', { className: 'text-end' }, removeButton(() => { rows.splice(index, 1); markDirty(true); render(); }))));
         });
 
         // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
         for (const row of reported)
             rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
-                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row) : null),
+                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row, refused) : null),
                 cell(row.folder, 'font-monospace small text-break'),
                 originCell(row.origin, row.host),
-                stateCell(row),
+                stateCell(row, refused),
                 el('td', { className: 'text-end' },
                     removeButton(() => void removeReported(row), `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`))));
 
@@ -449,7 +501,7 @@ function initProductTab(data: PageData): () => Promise<void> {
                 el('td', { text: answer.productName, attrs: { title: DefaultModuleTitle } }),
                 el('td', { className: 'pl-muted', text: 'Nothing is read for this product yet.' }),
                 el('td'),
-                el('td', {}, stateText('notSent', 'No source of the product is read.')),
+                el('td', {}, stateText('notSent', 'No source of the product is read.', refused)),
                 el('td')));
             return;
         }
@@ -465,7 +517,7 @@ function initProductTab(data: PageData): () => Promise<void> {
                 tr.append(
                     el('td', { className: 'pl-source-cell' }, el('span', { className: 'pl-source-kind', text: row.kind }), ' ', readsNode(row.source)),
                     el('td', { className: 'pl-muted', text: setByText(row), attrs: { title: setByTitle(row, answer?.productType ?? null) } }),
-                    sourceStateCell(row.state),
+                    sourceStateCell(row.state, refused),
                     el('td'));
                 sourceBody.appendChild(tr);
             });
@@ -506,6 +558,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             return;
 
         groups = failed(product) ? null : sourceGroups(product.data, hosts);
+        refused = refusedReasons(hosts);
         sourcesFailure = failed(product) ? product.message : null;
 
         if (failed(result)) {
@@ -664,9 +717,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
     // The effective sources of the product chosen in "State of", by module (owner, 2026-12-12), and the one open in the card.
     let sources: SourceGroup[] = [];
     let sourcesOf: { id: string; name: string } | null = null;
+    // Why the host configuration of the product in "State of" is refused, per platform (refusedReasons).
+    let refused: string[] = [];
     let selectedSource: string | null = null;
     let filled = false;
     let appliedRead = 0;
+    // The type the tab shows or is opening: a change of the select to it again (one a script makes) opens nothing.
+    let shownType: string | null = null;
 
     // Drawn once: they do not depend on the type.
     byId('plKindNotYetBox').appendChild(typePlaceholders());
@@ -725,7 +782,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         return el('li', { className: `pl-tree-kind${selectedSource === row.id ? ' pl-selected' : ''}`, attrs: { 'data-pl-source-kind': row.kind, 'data-pl-source': row.id } },
             button(row.kind, 'pl-tree-pick', () => pick(null, null, row.id)),
             marked ? sourceMarker(sourcesOf?.name ?? 'the product') : null,
-            sourceStateOnTree(row.state));
+            sourceStateOnTree(row.state, refused));
     }
 
     function sourceRows(): SourceRow[] {
@@ -739,9 +796,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const off = !overridden && isSwitchedOff(moduleName, kind.name);
         const active = selectedDeclared?.module === moduleName && selectedDeclared?.kind === kind.name;
         const where = [...kind.where];
-        const state = overridden ? el('span', { className: 'pl-state pl-state-muted', text: 'overridden', attrs: { title: AlreadyOverridden } })
-            : off ? el('span', { className: 'pl-state pl-state-muted', text: 'off', attrs: { title: 'Switched off on the type: read on no product of the type.' } })
-                : kind.hosts ? kindStateOnTree({ state: kind.hosts.every(h => h.state === 'ok') && kind.hosts.length > 0 ? 'read' : 'waiting', detail: null, hosts: kind.hosts })
+        const state = overridden ? el('span', { className: `pl-state pl-state-muted ${ToneClasses.muted}`, text: 'overridden', attrs: { title: AlreadyOverridden } })
+            : off ? el('span', { className: `pl-state pl-state-muted ${ToneClasses.muted}`, text: 'off', attrs: { title: 'Switched off on the type: read on no product of the type.' } })
+                : kind.hosts ? kindStateOnTree({ state: kind.hosts.every(h => h.state === 'ok') && kind.hosts.length > 0 ? 'read' : 'waiting', detail: null, hosts: kind.hosts }, refused)
                     : null;
 
         return el('li', {
@@ -774,7 +831,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
                 kinds.appendChild(el('li', { className: `pl-tree-kind${active ? ' pl-selected' : ''}`, attrs: { 'data-pl-kind': kind.name } },
                     button(kind.name || '(unnamed)', 'pl-tree-pick', () => pick({ module: m, kind: k })),
-                    kindStateOnTree(kindState)));
+                    kindStateOnTree(kindState, refused)));
             });
 
             // The kinds the applications declare for this module; one of the name of a kind set here is overridden by it.
@@ -912,7 +969,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
             el('div', { className: 'small text-body-secondary mb-2', attrs: { 'data-pl-declared-where': '' }, text: `Declared by the application: ${shown}` }),
             overridden ? el('div', { className: 'small mb-2' }, overriddenMark('overridden: set here wins')) : null,
             off ? el('div', { className: 'small mb-2' }, switchedOffMark('switched off')) : null,
-            !overridden && !off && kind.hosts ? el('div', { className: 'small text-body-secondary mb-2', text: hostsOk({ hosts: kind.hosts }) }) : null,
+            !overridden && !off && kind.hosts
+                ? el('div', { className: `small mb-2 ${ToneClasses[hostsTone(kind.hosts)]}`, attrs: { 'data-pl-declared-hosts': '' }, text: hostsOk({ hosts: kind.hosts }) })
+                : null,
             !overridden && !off && kind.declarations.size > 1
                 ? el('div', { className: 'small text-body-secondary mb-2', attrs: { 'data-pl-override-first': '' },
                     text: `declared in ${kind.declarations.size} ways: Override copies the first (mask ${kind.first.mask})` })
@@ -948,7 +1007,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             el('hr', { className: 'my-3' }),
             el('div', { className: 'd-flex align-items-baseline gap-2 mb-1', attrs: { 'data-pl-source-state': row.state.state } },
                 el('span', { className: 'pl-label mb-0', text: product ? `State on ${product.name}` : 'State' }),
-                stateText(row.state.state, row.state.detail)),
+                stateText(row.state.state, row.state.detail, refused)),
             row.state.detail ? el('div', { className: 'pl-muted pl-small text-break mb-2', text: row.state.detail }) : null,
             product ? el('a', { className: 'pl-small-link', text: 'Change in Advanced settings',
                 attrs: { href: `/ProductLogs?tab=products&product=${encodeURIComponent(product.id)}`, 'data-pl-source-advanced': '',
@@ -1225,6 +1284,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         declared = new Map();
         sources = [];
         sourcesOf = null;
+        refused = [];
 
         // The chosen product's sources, with their states from its hosts' last reports.
         const sourcesRead = productId
@@ -1244,6 +1304,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         if (sourcesAnswer && !failed(sourcesAnswer[1])) {
             const [hosts, product] = sourcesAnswer;
             sources = sourceGroups(product.data, failed(hosts) ? null : hosts.data);
+            refused = refusedReasons(failed(hosts) ? null : hosts.data);
             sourcesOf = { id: product.data.productId, name: product.data.productName };
         }
 
@@ -1290,6 +1351,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     }
 
     async function openType(typeName: string | null): Promise<void> {
+        shownType = typeName;
         show(layout, !!typeName);
         show(noType, !typeName);
         show(stateBox, !!typeName);
@@ -1374,7 +1436,12 @@ function initTypeTab(data: PageData): () => Promise<void> {
         });
     });
 
-    typeSelect.addEventListener('change', () => void openType(typeSelect.value || null));
+    // The only type opens by itself (below), so a script that then chooses it would open it twice and drop what was
+    // chosen in between.
+    typeSelect.addEventListener('change', () => {
+        if ((typeSelect.value || null) !== shownType)
+            void openType(typeSelect.value || null);
+    });
     stateOf.addEventListener('change', () => void loadStates());
 
     // Reopening the tab keeps an unsaved tree.
@@ -1382,8 +1449,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         if (isDirty())
             return;
 
+        // Without type= the only product type opens, as if it were given; with several, one is chosen.
         if (!filled) {
-            fillTypes(data.typeName);
+            fillTypes(data.typeName ?? (data.productTypes.length === 1 ? data.productTypes[0] : null));
             filled = true;
         }
 

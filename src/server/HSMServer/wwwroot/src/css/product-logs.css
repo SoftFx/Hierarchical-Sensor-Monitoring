@@ -281,29 +281,8 @@
     padding-bottom: 6px;
 }
 
-/* The state of a row or a category: coloured text, as in the prototype. */
-#productLogsPage .pl-state-read,
-#productLogsPage .pl-state-ok {
-    color: var(--bs-success-text-emphasis);
-}
-
-#productLogsPage .pl-state-problem,
-#productLogsPage .pl-state-refused {
-    color: var(--bs-danger-text-emphasis);
-}
-
-#productLogsPage .pl-state-notAllowed,
-#productLogsPage .pl-state-warn {
-    color: var(--bs-warning-text-emphasis);
-}
-
-#productLogsPage .pl-state-noKinds,
-#productLogsPage .pl-state-off,
-#productLogsPage .pl-state-notSent,
-#productLogsPage .pl-state-waiting,
-#productLogsPage .pl-state-muted {
-    color: var(--bs-secondary-color);
-}
+/* The state of a row or a category is coloured text, as in the prototype: Bootstrap's text-success, text-danger or
+   text-body-secondary, chosen in module-logs.ts (stateTone). */
 
 /* "Logs of a type": the tree beside the card of the chosen category from the md breakpoint up, the tree 240px wide. */
 #productLogsPage .pl-kind-layout {

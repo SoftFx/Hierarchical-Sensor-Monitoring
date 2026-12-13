@@ -135,4 +135,57 @@ test.describe('Product logs page: a product\'s own sources on the two simple tab
     await page.locator('#plKindAddModuleCancel').click();
     await expect(page.locator('#plKindAddModuleToggle')).toBeVisible();
   });
+
+  // Owner, 2026-12-13: the states are coloured as in the prototype, "Read" and "ok" green, a problem red, the rest muted.
+  // A local server has no reporting host, so the Hosts answer is the server's with one host added that reads the journal
+  // source and reports the folder source in error.
+  test('States are coloured as in the prototype: Read and ok green, a problem red, a source no host reports muted', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs?tab=modules');
+    const product = await (await page.request.get(`/ProductLogs/Product?productId=${productId}`)).json() as { effectiveSources: { source: { id: string; module: string | null } }[] };
+    const idOf = (module: string): string => product.effectiveSources.find(e => e.source.module === module)!.source.id;
+    const now = new Date().toISOString();
+
+    await page.route(url => url.pathname === '/ProductLogs/Hosts', async route => {
+      const response = await route.fetch();
+      const hosts = await response.json();
+      hosts.hosts = [{
+        host: 'pl-colors-1', name: 'pl-colors-1', platform: 'linux', version: null, applied: true, current: true, problem: null, status: null, at: now,
+        sources: [
+          { componentId: 'src-journal', sourceId: idOf('journal'), state: 'ok', detail: null, at: now },
+          { componentId: 'src-var-log', sourceId: idOf('var-log'), state: 'error', detail: 'the folder is not found', at: now },
+        ],
+      }];
+      await route.fulfill({ response, json: hosts });
+    });
+
+    await page.goto('/ProductLogs?tab=modules');
+    await page.locator('#plModProductSelect').selectOption(productId);
+    const sources = page.locator('#plModSourceRows');
+    const read = sources.locator('tr[data-pl-source-module="journal"] .pl-state');
+    await expect(read).toHaveText('Read');
+    await expect(read).toHaveClass(/\btext-success\b/);
+    const problem = sources.locator('tr[data-pl-source-module="var-log"] .pl-state');
+    await expect(problem).toHaveText('Problem');
+    await expect(problem).toHaveClass(/\btext-danger\b/);
+    await expect(sources.locator(`tr[data-pl-source-module="${productName}"]`).first().locator('.pl-state')).toHaveClass(/\btext-body-secondary\b/);
+
+    await page.goto('/ProductLogs?tab=kinds');
+    await page.locator('#plKindTypeSelect').selectOption(typeName);
+    await expect(page.locator('#plKindStateOf')).toHaveValue(productId);
+    const tree = page.locator('#plKindModules');
+    const ok = tree.locator('[data-pl-source-kind="system"] [data-pl-kind-state]');
+    await expect(ok).toHaveText('ok');
+    await expect(ok).toHaveClass(/\btext-success\b/);
+    // One host of one reports a problem: the count of hosts not ok, red.
+    const count = tree.locator('[data-pl-source-kind="files"] [data-pl-kind-state]');
+    await expect(count).toHaveText('1');
+    await expect(count).toHaveClass(/\btext-danger\b/);
+
+    // The "State on <product>" line of the source's card.
+    await tree.locator('[data-pl-source-kind="system"]').getByRole('button', { name: 'system', exact: true }).click();
+    const state = page.locator('#plKindSource [data-pl-source-state] .pl-state');
+    await expect(state).toHaveText('Read');
+    await expect(state).toHaveClass(/\btext-success\b/);
+    await page.screenshot({ path: test.info().outputPath('state-colors-type.png'), fullPage: true });
+  });
 });

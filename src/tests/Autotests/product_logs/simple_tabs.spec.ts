@@ -17,6 +17,30 @@ test.describe('Product logs page: the two simple tabs', () => {
     return page.locator('#productLogsPage input[name="__RequestVerificationToken"]').inputValue();
   }
 
+  // The product types the page lists: "Logs of a type" without type= opens the only one (owner, 2026-12-13).
+  async function typesOnPage(page: Page): Promise<string[]> {
+    return (JSON.parse(await page.locator('#productLogsData').textContent() ?? '{}').productTypes ?? []) as string[];
+  }
+
+  // Plays the page back with the given product types in its data block: the types other specs leave do not matter.
+  async function withTypes(page: Page, types: string[]): Promise<void> {
+    await page.unroute(isPage);
+    await page.route(isPage, async route => {
+      const response = await route.fetch();
+      const html = (await response.text()).replace(/(<script id="productLogsData" type="application\/json">)([\s\S]*?)(<\/script>)/, (_, open, json, close) => {
+        const data = JSON.parse(json);
+        data.productTypes = types;
+        data.typeName = null;
+        return open + JSON.stringify(data).replace(/</g, '\\u003c') + close;
+      });
+      await route.fulfill({ response, body: html });
+    });
+  }
+
+  function isPage(url: URL): boolean {
+    return url.pathname === '/ProductLogs';
+  }
+
   test.afterAll(async ({ browser }) => {
     const page = await browser.newPage();
     try {
@@ -41,7 +65,9 @@ test.describe('Product logs page: the two simple tabs', () => {
     const products = await (await page.request.get('/ProductLogs/Products')).json() as { productId: string; productName: string }[];
     productId = products.find(p => p.productName === productName)!.productId;
 
-    await expect(page.locator('#plKindNoType')).toBeVisible();
+    // With one product type it opens (the test below); with none, or several, one is asked for.
+    if ((await typesOnPage(page)).length !== 1)
+      await expect(page.locator('#plKindNoType')).toBeVisible();
     await page.locator('#plKindNewTypeToggle').click();
 
     // A name the server refuses is marked on its field.
@@ -116,7 +142,8 @@ test.describe('Product logs page: the two simple tabs', () => {
   // Owner, 2026-12-12: one small "Advanced settings" link on each simple tab opens the hidden tab that has the rest.
   test('"Advanced settings" opens the hidden Product types and Products tabs at the chosen type and product', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs?tab=kinds');
-    await expect(page.locator('#plKindAdvanced')).toBeHidden();
+    if ((await typesOnPage(page)).length !== 1)
+      await expect(page.locator('#plKindAdvanced')).toBeHidden();
     await page.locator('#plKindTypeSelect').selectOption(typeName);
     await page.locator('#plKindAdvanced').click();
     await expect(page).toHaveURL(new RegExp(`tab=types&type=${typeName}`));
@@ -129,5 +156,31 @@ test.describe('Product logs page: the two simple tabs', () => {
     await expect(page).toHaveURL(new RegExp(`tab=products&product=${productId}`));
     await expect(page.locator('#pl-tab-products')).toBeVisible();
     await expect(page.locator('#pl-tab-types')).toBeHidden();
+  });
+
+  // Owner, 2026-12-13: "Logs of a type" without type= (the tab, or /ProductLogs?tab=kinds) opens the only product type as if
+  // type= named it, "State of" at its first product; with several it asks for one. The address stays ?tab=kinds.
+  test('"Logs of a type" opens the only product type without type=, and asks for one among several', async ({ adminPage: page }) => {
+    await withTypes(page, [typeName]);
+    await page.goto('/ProductLogs?tab=kinds');
+    await expect(page.locator('#plKindTypeSelect')).toHaveValue(typeName);
+    await expect(page.locator('#plKindNoType')).toBeHidden();
+    await expect(page.locator('#plKindTree')).toBeVisible();
+    await expect(page.locator('#plKindModules [data-pl-kind="event"]')).toBeVisible();
+    await expect(page.locator('#plKindStateOf')).toHaveValue(productId);
+    await expect(page).toHaveURL(/\/ProductLogs\?tab=kinds$/);
+
+    // The tab clicked from "Logs of a product" opens it too.
+    await page.goto('/ProductLogs?tab=modules');
+    await page.locator('#pl-tab-kinds').click();
+    await expect(page.locator('#plKindTypeSelect')).toHaveValue(typeName);
+    await expect(page.locator('#plKindTree')).toBeVisible();
+
+    await withTypes(page, [typeName, `${typeName}-other`]);
+    await page.goto('/ProductLogs?tab=kinds');
+    await expect(page.locator('#plKindNoType')).toBeVisible();
+    await expect(page.locator('#plKindTypeSelect')).toHaveValue('');
+    await expect(page.locator('#plKindTree')).toBeHidden();
+    await page.unroute(isPage);
   });
 });
