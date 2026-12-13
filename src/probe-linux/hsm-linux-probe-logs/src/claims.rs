@@ -26,8 +26,13 @@
 //!
 //! * a source narrowed by images or labels (`includeImages`, `includeLabels`) reads some of its
 //!   containers only, so it never takes a container from another source;
-//! * a source that leaves some of those containers out (an `excludeContainers` that overlaps them)
-//!   does not read all of them, so it does not take them either; they are read by both, as before.
+//! * a source that leaves some of those containers out (an `excludeContainers` longer than the
+//!   prefix both name, as `app-worker-x` of `app-` against `app-worker-`) reads part of them only,
+//!   so it yields them all instead: it adds the prefix both name to its own `excludeContainers` and
+//!   reports it, and the other source reads all of them, the ones it left out too. This holds
+//!   against a convention as well (the convention would lose the ones the explicit source leaves
+//!   out). When the other source does not read them whole either (narrowed, or an exclude of its
+//!   own that cuts into them), neither yields: they are read by both, as before.
 //!
 //! Folders (two products naming one folder) are not decided here.
 //!
@@ -97,6 +102,22 @@ fn common<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
     }
 }
 
+/// An exclude longer than `prefix` that begins with it: the source reads part of those containers.
+fn cuts_into(excludes: &[&String], prefix: &str) -> bool {
+    excludes
+        .iter()
+        .any(|x| x.len() > prefix.len() && x.starts_with(prefix))
+}
+
+/// An exclude that `prefix` begins with (shorter only, unless `or_equal`): the source reads none
+/// of those containers.
+fn covers(excludes: &[&String], prefix: &str, or_equal: bool) -> bool {
+    excludes.iter().any(|x| {
+        prefix.starts_with(x.as_str())
+            && (x.len() < prefix.len() || (or_equal && x.len() == prefix.len()))
+    })
+}
+
 fn dockers(configuration: &HostConfiguration) -> Vec<Docker> {
     let mut found = Vec::new();
     for file in &configuration.files {
@@ -156,6 +177,20 @@ pub fn resolve(
     // The explicit sources take in rank order, so when one takes, all that sources before it took
     // from it is known: what it leaves out for them is read by them, and does not keep it from
     // taking (a configuration already decided has those in its excludes, so it decides the same).
+    let reader = |index: usize| match &sources[index].tag {
+        Some(tag) => format!(
+            "product {}",
+            names.get(tag).map_or(tag.as_str(), String::as_str)
+        ),
+        None => OWN_PRODUCT.to_string(),
+    };
+    let report = |source: usize, reader: String, prefix: &str| NotRead {
+        source: sources[source].id.clone(),
+        container: None,
+        detail: format!(
+            "read by {reader}: containers '{prefix}*' are read there, not by this source"
+        ),
+    };
     for claimer in 0..sources.len() {
         if sources[claimer].convention || sources[claimer].narrowed {
             continue;
@@ -165,21 +200,63 @@ pub fn resolve(
             .iter()
             .filter(|x| !claimed[claimer].contains(x))
             .collect();
-        for other in 0..sources.len() {
-            if other == claimer || sources[other].tag == sources[claimer].tag {
-                continue;
-            }
+        let others: Vec<usize> = (0..sources.len())
+            .filter(|&other| other != claimer && sources[other].tag != sources[claimer].tag)
             // An explicit source takes from those after it only; a convention from anybody.
-            if !sources[other].convention && other < claimer {
-                continue;
+            .filter(|&other| sources[other].convention || other > claimer)
+            .collect();
+        // First what it yields: the containers it reads part of only (an exclude of its own cuts
+        // into them) go whole to the other source, when that one reads them whole. What it yields
+        // it leaves out, so it takes nothing under it below.
+        let mut yielded: Vec<String> = Vec::new();
+        for &other in &others {
+            let their_excludes: Vec<&String> = sources[other]
+                .exclude
+                .iter()
+                .filter(|x| !claimed[other].contains(x))
+                .collect();
+            for mine in &sources[claimer].include {
+                for theirs in &sources[other].include {
+                    let Some(both) = common(mine, theirs) else {
+                        continue;
+                    };
+                    if !cuts_into(&own_excludes, both) || covers(&own_excludes, both, false) {
+                        continue;
+                    }
+                    if sources[other].narrowed
+                        || cuts_into(&their_excludes, both)
+                        || covers(&their_excludes, both, true)
+                    {
+                        continue;
+                    }
+                    if reported.insert((claimer, both.to_string())) {
+                        not_read.push(report(claimer, reader(other), both));
+                    }
+                    if !yielded.iter().any(|y| y == both) {
+                        yielded.push(both.to_string());
+                    }
+                }
             }
+        }
+        for prefix in &yielded {
+            let covered = sources[claimer]
+                .exclude
+                .iter()
+                .chain(added.get(&claimer).into_iter().flatten())
+                .any(|x| prefix.starts_with(x.as_str()));
+            if !covered {
+                added.entry(claimer).or_default().push(prefix.clone());
+            }
+        }
+        let leaves_out: Vec<&String> = own_excludes.iter().copied().chain(yielded.iter()).collect();
+        for &other in &others {
             let mut taken: Vec<String> = Vec::new();
             for mine in &sources[claimer].include {
                 for theirs in &sources[other].include {
                     let Some(both) = common(mine, theirs) else {
                         continue;
                     };
-                    if own_excludes.iter().any(|x| overlap(x, both)) {
+                    if leaves_out.iter().any(|x| overlap(x, both)) {
                         continue;
                     }
                     if !taken.iter().any(|t| t == both) {
@@ -189,21 +266,7 @@ pub fn resolve(
             }
             for prefix in taken {
                 if !sources[other].convention && reported.insert((other, prefix.clone())) {
-                    let reader = match &sources[claimer].tag {
-                        Some(tag) => format!(
-                            "product {}",
-                            names.get(tag).map_or(tag.as_str(), String::as_str)
-                        ),
-                        None => OWN_PRODUCT.to_string(),
-                    };
-                    not_read.push(NotRead {
-                        source: sources[other].id.clone(),
-                        container: None,
-                        detail: format!(
-                            "read by {reader}: containers '{prefix}*' are read there, \
-                             not by this source"
-                        ),
-                    });
+                    not_read.push(report(other, reader(claimer), &prefix));
                 }
                 if !claimed[other].contains(&prefix) {
                     claimed[other].push(prefix.clone());
@@ -399,8 +462,67 @@ mod tests {
         assert!(not_read[0].detail.starts_with("read by product App:"));
     }
 
+    // An earlier source reads `app-` but `app-worker-x`; a later one reads `app-worker-`. Taking
+    // the overlap would leave app-worker-x unread, skipping it would read app-worker-y twice: the
+    // earlier one yields all of app-worker-*, and the later reads them, app-worker-x too.
     #[test]
-    fn a_source_that_leaves_some_of_the_containers_out_takes_none_so_none_is_lost() {
+    fn a_source_that_leaves_some_of_the_containers_out_yields_them_all_to_an_explicit_source() {
+        let configuration = configuration(vec![
+            file(
+                "source-a",
+                json!({ "src-a": docker(&["app-"], &["app-worker-x"]) }),
+            ),
+            file(
+                &format!("{APP}-source-b"),
+                json!({ format!("{APP}-src-b"): docker(&["app-worker-"], &[]) }),
+            ),
+        ]);
+        let (resolved, not_read) = resolve(&configuration, &names());
+
+        assert_eq!(
+            excludes(&resolved, "src-a"),
+            ["app-worker-x", "app-worker-"]
+        );
+        assert!(excludes(&resolved, &format!("{APP}-src-b")).is_empty());
+        assert_eq!(
+            not_read.iter().map(NotRead::line).collect::<Vec<_>>(),
+            ["src-a: read by product App: containers 'app-worker-*' are read there, not by this source"]
+        );
+        assert_eq!(resolve(&resolved, &names()), (resolved.clone(), not_read));
+    }
+
+    #[test]
+    fn a_source_that_leaves_some_of_the_containers_out_yields_them_all_to_a_convention() {
+        let configuration = configuration(vec![
+            file(
+                "source-a",
+                json!({ "src-a": docker(&["app-"], &["app-worker-x"]) }),
+            ),
+            file(
+                &format!("{APP}-source-containers"),
+                json!({ format!("{APP}-src-containers"): docker(&["app-worker-", "web-"], &[]) }),
+            ),
+        ]);
+        let (resolved, not_read) = resolve(&configuration, &names());
+
+        // The convention keeps app-worker-*, app-worker-x included; the explicit source reads the
+        // rest of app-*.
+        assert_eq!(
+            excludes(&resolved, "src-a"),
+            ["app-worker-x", "app-worker-"]
+        );
+        assert!(excludes(&resolved, &format!("{APP}-src-containers")).is_empty());
+        assert_eq!(
+            not_read.iter().map(NotRead::line).collect::<Vec<_>>(),
+            ["src-a: read by product App: containers 'app-worker-*' are read there, not by this source"]
+        );
+        assert_eq!(resolve(&resolved, &names()), (resolved.clone(), not_read));
+    }
+
+    // A third product's source inside what the earlier one yields: the earlier one takes nothing
+    // there, and the two later ones decide between them; still decided the same a second time.
+    #[test]
+    fn what_a_source_yields_it_takes_nothing_under() {
         let configuration = configuration(vec![
             file(
                 "source-a",
@@ -411,15 +533,51 @@ mod tests {
                 json!({ format!("{APP}-src-b"): docker(&["app-worker-"], &[]) }),
             ),
             file(
-                &format!("{APP}-source-containers"),
-                json!({ format!("{APP}-src-containers"): docker(&["app-worker-"], &[]) }),
+                &format!("{SHOP}-source-c"),
+                json!({ format!("{SHOP}-src-c"): docker(&["app-worker-a"], &[]) }),
             ),
         ]);
         let (resolved, not_read) = resolve(&configuration, &names());
 
-        // The own source does not read app-worker-x: the other product's sources keep it.
+        assert_eq!(
+            excludes(&resolved, "src-a"),
+            ["app-worker-x", "app-worker-"]
+        );
         assert!(excludes(&resolved, &format!("{APP}-src-b")).is_empty());
-        assert!(excludes(&resolved, &format!("{APP}-src-containers")).is_empty());
+        assert_eq!(
+            excludes(&resolved, &format!("{SHOP}-src-c")),
+            ["app-worker-a"]
+        );
+        assert_eq!(
+            not_read.iter().map(NotRead::line).collect::<Vec<_>>(),
+            [
+                "src-a: read by product App: containers 'app-worker-*' are read there, not by this source".to_string(),
+                format!("{SHOP}-src-c: read by product App: containers 'app-worker-a*' are read there, not by this source"),
+            ]
+        );
+        assert_eq!(resolve(&resolved, &names()), (resolved.clone(), not_read));
+    }
+
+    // Both cut into the overlap: whichever yielded would lose containers, so both read it, as before.
+    #[test]
+    fn when_neither_reads_the_containers_whole_neither_yields() {
+        let configuration = configuration(vec![
+            file(
+                "source-a",
+                json!({ "src-a": docker(&["app-"], &["app-worker-x"]) }),
+            ),
+            file(
+                &format!("{APP}-source-b"),
+                json!({ format!("{APP}-src-b"): docker(&["app-worker-"], &["app-worker-y"]) }),
+            ),
+            file(
+                &format!("{SHOP}-source-c"),
+                json!({ format!("{SHOP}-src-c"): { "type": "docker_logs", "includeContainers": ["app-worker-"], "includeLabels": ["team=a"] } }),
+            ),
+        ]);
+        let (resolved, not_read) = resolve(&configuration, &names());
+
+        assert_eq!(resolved, configuration);
         assert!(not_read.is_empty());
     }
 

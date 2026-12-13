@@ -1148,9 +1148,12 @@ defence is its input.
   and turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
   source` (`read by the agent's own product: …` for the own one), counted in `Not read`. Names are
   Vector's prefixes: two meet when one begins with the other, and the source that yields leaves out
-  the longer one. A source narrowed by `includeImages` or `includeLabels`, or whose own
-  `excludeContainers` cuts into those names, takes none (both read them, as before), so no
-  container is left unread. A host with one product is unchanged. Not covered: two conventions,
+  the longer one. A source narrowed by `includeImages` or `includeLabels` takes none. A source
+  whose own `excludeContainers` cuts into those names (`app-` but `app-worker-x` against
+  `app-worker-`) yields them all instead, convention or not: it leaves out the shorter name and
+  reports `read by …`, and the other source reads all of them, `app-worker-x` too. When the other
+  does not read them whole either (narrowed, or its own excludes cut in), both read them, as
+  before. No container is read twice that one source could read whole, and none is left unread. A host with one product is unchanged. Not covered: two conventions,
   folders and journal units.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in

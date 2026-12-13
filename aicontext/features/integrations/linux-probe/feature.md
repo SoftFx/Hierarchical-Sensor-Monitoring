@@ -879,8 +879,11 @@ Modules:
     the product's id), and the other leaves the names out and is `notRead` with `read by product
     <name>: containers '<prefix>*' are read there, not by this source` (its source `error`, counted
     in `Not read`). Names compare as Vector's prefixes (one begins with the other; the longer is
-    left out). A source narrowed by images or labels, or whose own excludes cut into the names,
-    takes none, so nothing goes unread; the decision is the same on a configuration it already
+    left out). A source narrowed by images or labels takes none. A source whose own excludes cut
+    into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, to
+    a convention too: it leaves out `app-worker-` and is `notRead` naming the other product, which
+    reads all of `app-worker-*`; when the other does not read them whole either (narrowed, or its
+    own excludes cut in), both read them, as before. Nothing goes unread; the decision is the same on a configuration it already
     decided, so the status is read off the configuration in effect (`InEffect::claims_not_read`).
     One product alone is unchanged. Not covered: two conventions, folders, journal units.
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
