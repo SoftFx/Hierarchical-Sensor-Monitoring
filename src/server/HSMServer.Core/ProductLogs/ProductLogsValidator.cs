@@ -810,6 +810,71 @@ namespace HSMServer.Core.ProductLogs
             return result;
         }
 
+        // The containers a product lists for its modules (#2118): as many as the modules of its table.
+        public const int MaxModuleContainers = 100;
+
+        /// <summary>
+        /// The containers of a product's modules (#2118), entered by an administrator: each a module (as a module of the table
+        /// is named), a container name or, with <see cref="LogModuleContainer.Prefix"/>, a name prefix, as the Linux agents
+        /// take a container filter (<see cref="Host.HostConfigurationSchema.CheckContainer"/>: letters, digits, '_', '.' or
+        /// '-', starting with a letter or digit, up to 128, not only hex digits). One container is read for one module: the
+        /// same name twice, or a prefix that covers another entry's name (in the same module or another), is refused, naming
+        /// both. A module that also has a folder, or whose type has no container category, is not refused. The answer keeps
+        /// the order given; <see cref="LogModuleContainer.EnteredAt"/> is the server's to set (left as given here).
+        /// </summary>
+        public static IReadOnlyList<LogModuleContainer> NormalizeModuleContainers(IReadOnlyList<LogModuleContainer> containers, Errors errors)
+        {
+            containers ??= [];
+
+            if (containers.Count > MaxModuleContainers)
+            {
+                errors.Add("containers", $"At most {MaxModuleContainers} containers.");
+                return containers;
+            }
+
+            var result = new List<LogModuleContainer>(containers.Count);
+            var keys = new List<string>(containers.Count);
+
+            foreach (var (key, container) in errors.Present(containers, "containers", "A module container must not be null."))
+            {
+                CheckModuleName(container.Module, $"{key}.module", errors, required: true);
+
+                if (container.Name is null)
+                    errors.Add($"{key}.name", "A container name is required.");
+                else if (HasSecretReference(container.Name))
+                    errors.Add($"{key}.name", SecretReferenceProblem);
+                else if (Host.HostConfigurationSchema.CheckContainer(container.Name) is not null)
+                    errors.Add($"{key}.name", "A container name (or name prefix): letters, digits, '_', '.' or '-', starting with a letter or digit, up to 128, " +
+                                              "and not only the digits and letters a-f (that would also match container ids).");
+                else
+                {
+                    // One container, one module: an earlier entry that names the same container, or whose prefix covers this
+                    // one's name, or this one's prefix covers its name.
+                    for (var i = 0; i < result.Count; i++)
+                    {
+                        var other = result[i];
+
+                        if (other.Name is null || Host.HostConfigurationSchema.CheckContainer(other.Name) is not null)
+                            continue;
+
+                        if (other.Matches(container.Name) || container.Matches(other.Name))
+                        {
+                            errors.Add($"{key}.name", $"{Describe(container)} of the module '{container.Module}' and {Describe(other)} of the module " +
+                                                      $"'{other.Module}' ({keys[i]}) name the same containers: a container is read for one module.");
+                            break;
+                        }
+                    }
+                }
+
+                result.Add(container);
+                keys.Add(key);
+            }
+
+            return result;
+
+            static string Describe(LogModuleContainer c) => c.Prefix ? $"the names starting with '{c.Name}'" : $"the container '{c.Name}'";
+        }
+
         /// <summary>
         /// A module's log folder a collector reported (#2118, part 4): the module as a collector names it, the folder as an
         /// administrator's row takes it (<see cref="NormalizeModuleFolders"/>), and the host, when the collector has a computer
@@ -842,7 +907,8 @@ namespace HSMServer.Core.ProductLogs
         /// extensions the agents read on this path (<see cref="Host.HostConfigurationSchema.CheckLogFileMask"/>) and is valid
         /// on Linux and Windows hosts alike, since the module's folder decides the platform. The VRL is checked as the agents
         /// check it (the deny-list, its size, no <c>SECRET[</c>); whether it compiles is checked by <c>vector validate</c> on
-        /// each host.
+        /// each host. A container category (<see cref="LogKindReadsFrom.Container"/>, server 3.46.18) has no mask to check;
+        /// a module has at most one (key <c>modules[i].kinds[j].readsFrom</c>).
         /// </summary>
         public static void CheckTypeModules(IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings, Errors errors)
         {
@@ -902,6 +968,7 @@ namespace HSMServer.Core.ProductLogs
                 }
 
                 var kindNames = new HashSet<string>(StringComparer.Ordinal);
+                LogTypeKind containerKind = null;
 
                 foreach (var (kindKey, kind) in errors.Present(kinds, $"{key}.kinds", "A kind must not be null."))
                 {
@@ -910,7 +977,17 @@ namespace HSMServer.Core.ProductLogs
                     if (kind.Name is not null && !kindNames.Add(kind.Name))
                         errors.Add($"{kindKey}.name", $"The kind '{kind.Name}' is listed twice in the module.");
 
-                    CheckKindMask(kind.Mask, $"{kindKey}.mask", errors);
+                    // A container category has no mask (one given is not read): it reads the module's containers each product
+                    // lists. Two of one module would read the same containers and store each line twice.
+                    if (!Enum.IsDefined(kind.ReadsFrom))
+                        errors.Add($"{kindKey}.readsFrom", "A category reads files or a container.");
+                    else if (!kind.ReadsContainer)
+                        CheckKindMask(kind.Mask, $"{kindKey}.mask", errors);
+                    else if (containerKind is not null)
+                        errors.Add($"{kindKey}.readsFrom", $"The module '{module.Name}' has two container categories, '{containerKind.Name}' and '{kind.Name}': " +
+                                                           "both would read the module's containers and store each line twice. A module has at most one.");
+                    else
+                        containerKind = kind;
 
                     if (kind.Parsing is not null && !parsingNames.Contains(kind.Parsing))
                         errors.Add($"{kindKey}.parsing", $"There is no parsing '{kind.Parsing}' in the type.");

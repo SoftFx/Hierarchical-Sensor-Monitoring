@@ -128,10 +128,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Write(caller, access, initiator =>
                 ToWrite(_model.MakeTypeFromProduct(productId, request?.Name, request?.Description, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
 
-        /// <summary>Replaces the product's module table (#2118): module to log folder, rows an administrator enters.</summary>
+        /// <summary>
+        /// Replaces the product's module table (#2118): module to log folder, rows an administrator enters, and, when the
+        /// request carries them, the containers of its modules (server 3.46.18; left out: kept as they are).
+        /// </summary>
         public PolicyWriteResult<ProductLogsDto> SetProductModules(Guid productId, SetProductLogModulesRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
-                ToWrite(_model.SetModuleFolders(productId, ProductLogsDtoMapper.ToModel(request?.Modules), initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+                ToWrite(_model.SetModuleFolders(productId, ProductLogsDtoMapper.ToModel(request?.Modules), initiator, request?.ExpectedRevision,
+                    ProductLogsDtoMapper.ToModel(request?.Containers)), ProductLogsDtoMapper.ToDto));
 
         /// <summary>
         /// Removes a row a module's collector reported (#2118): the module's row from that host, or with no host its row for
@@ -190,6 +194,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                             SwitchedOffByType = ProductLogsService.IsDeclaredKindSwitchedOff(type, s.Row.Module, k.Name),
                         })],
                     })],
+                    Containers = [.. view.Model.ModuleContainers.Select(ProductLogsDtoMapper.ToDto)],
                 };
             }));
 
@@ -416,8 +421,16 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public PolicyWriteResult<LogProductTypeDto> SetProductTypeModules(string name, SetLogProductTypeModulesRequestDto request, ClaimsPrincipal caller,
             IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
-                ToWrite(_model.SetTypeModules(name, ProductLogsDtoMapper.ToModel(request?.Modules), ProductLogsDtoMapper.ToModel(request?.Parsings),
-                    request?.ExpectedRevision, initiator, ProductLogsDtoMapper.ToModel(request?.SwitchedOffKinds)), TypeDto));
+            {
+                var errors = new ProductLogsValidator.Errors();
+                var modules = ProductLogsDtoMapper.ToModel(request?.Modules, errors);
+
+                if (errors.Any)
+                    return PolicyWriteResult<LogProductTypeDto>.Fail(PolicyWriteOutcome.Invalid, errors.ToDictionary());
+
+                return ToWrite(_model.SetTypeModules(name, modules, ProductLogsDtoMapper.ToModel(request?.Parsings),
+                    request?.ExpectedRevision, initiator, ProductLogsDtoMapper.ToModel(request?.SwitchedOffKinds)), TypeDto);
+            });
 
 
         // === Sensors from logs (#2041) ===

@@ -148,7 +148,8 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// The product's module table (#2118) with the state of each module: its kinds in the product's type, what the server
-        /// composed for the folder's platform and what each host reports, and the kinds a module declared on its reported row (read-only; read unless the type has a kind of the same name in the module). Administrators only.
+        /// composed for the folder's platform and what each host reports, and the kinds a module declared on its reported row (read-only; read unless the type has a kind of the same name in the module).
+        /// containers: the containers of the product's modules as stored (server 3.46.18; not read by the hosts yet). Administrators only.
         /// </summary>
         [HttpGet("products/{productId:guid}/logs/modules")]
         [ProducesResponseType(typeof(ProductModuleLogsDto), StatusCodes.Status200OK)]
@@ -161,8 +162,12 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the product's module table (#2118): rows of a module name and its log folder (an absolute Linux or
-        /// Windows folder). A module is read through the kinds its product type names for it. Pass expectedRevision (of the
-        /// product's log model, from GET) to refuse a change made over a newer one (409). Administrators only.
+        /// Windows folder). A module is read through the kinds its product type names for it. containers (server 3.46.18):
+        /// the containers of the product's modules, each a module, a container name and prefix (every container whose name
+        /// starts with it; default: that name only); one container is read for one module (the same name twice, or a prefix
+        /// covering another entry's name, is refused, 422); enteredAt is the server's; left out, they are kept; an empty list
+        /// removes every one. Not read by the hosts yet. Pass expectedRevision (of the product's log model, from GET) to
+        /// refuse a change made over a newer one (409). Administrators only.
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/modules")]
         [ProducesResponseType(typeof(ProductLogsDto), StatusCodes.Status200OK)]
@@ -413,7 +418,9 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the tree of a product type (#2118): modules, each with its kinds (a name, the value of the field kind; a
-        /// file mask under the module's folder naming .log or .csv files; the parsing it chose by name), and the parsings (a
+        /// file mask under the module's folder naming .log or .csv files; the parsing it chose by name; readsFrom: files, the
+        /// default, or container, server 3.46.18: the module's containers each product names, no mask, at most one per
+        /// module, listed after its file kinds, not read by the hosts yet), and the parsings (a
         /// name, the start of a record, VRL). The VRL is checked against the agents' deny-list; whether it compiles is
         /// checked by each host. switchedOffKinds (#2118 part 5e): the kinds the modules declare that are read on no product
         /// of the type, each a module and a kind name; left out, the type keeps the ones it has; an empty list switches every

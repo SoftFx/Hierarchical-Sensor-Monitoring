@@ -35,6 +35,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The module table (#2118): module to log folder.
         public IReadOnlyList<LogModuleFolderDto> ModuleFolders { get; init; }
 
+        // The containers of the product's modules (#2118, server 3.46.18); not read by the hosts until the next step.
+        public IReadOnlyList<LogModuleContainerDto> ModuleContainers { get; init; }
+
         public long Revision { get; init; }
 
         // The revision of the product's type (LogProductTypeDto.Revision) this answer was made with; null without a type
@@ -259,15 +262,24 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
-    /// <summary>A kind of a module's logs: its name (the field kind), a file mask under the module's folder, its parsing.</summary>
+    /// <summary>
+    /// A kind of a module's logs (a category): its name (the field kind), what it reads, a file mask under the module's
+    /// folder (files only), its parsing.
+    /// </summary>
     public sealed record LogTypeKindDto
     {
         public string Name { get; init; }
 
+        // A file category's mask; null on a container category (one sent with it is not read nor kept).
         public string Mask { get; init; }
 
         // The name of a parsing of the type; null: the lines are kept as text.
         public string Parsing { get; init; }
+
+        // "files" (the default: null or left out reads as it) or "container" (#2118, server 3.46.18): the module's
+        // containers, named on each product (LogModuleContainerDto); at most one per module, listed after its file
+        // categories. Not read by the hosts until the next step.
+        public string ReadsFrom { get; init; }
     }
 
 
@@ -315,10 +327,35 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     }
 
 
+    /// <summary>
+    /// A container of a product's module (#2118, server 3.46.18): the module, the container's name, and whether it names
+    /// every container whose name starts with it. One container is read for one module of a product.
+    /// </summary>
+    public sealed record LogModuleContainerDto
+    {
+        public string Module { get; init; }
+
+        // A container name (or, with prefix, a name prefix): letters, digits, '_', '.' or '-', starting with a letter or
+        // digit, up to 128, not only the digits and letters a-f.
+        public string Name { get; init; }
+
+        // True: every container whose name starts with name; false or left out: the container of that name.
+        public bool? Prefix { get; init; }
+
+        // When the product first listed the name (UTC): set by the server when the name is added or changed, kept by
+        // every other write (switching prefix alone included). Answered only.
+        public DateTime? EnteredAt { get; init; }
+    }
+
+
     /// <summary>The module table of a product, replaced as a whole (#2118).</summary>
     public sealed record SetProductLogModulesRequestDto
     {
         public IReadOnlyList<LogModuleFolderDto> Modules { get; init; }
+
+        // The containers of the product's modules (#2118, server 3.46.18), replaced as a whole; null (or left out) keeps
+        // them as they are, an empty list removes every one.
+        public IReadOnlyList<LogModuleContainerDto> Containers { get; init; }
 
         // The revision of the product's log model (ProductLogsDto.Revision); a newer stored one answers 409. Null: no check.
         public long? ExpectedRevision { get; init; }
@@ -353,6 +390,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public long Revision { get; init; }
 
         public IReadOnlyList<ProductModuleLogDto> Modules { get; init; }
+
+        // The containers of the product's modules (#2118, server 3.46.18), as stored; no state yet: not read by the hosts
+        // until the next step.
+        public IReadOnlyList<LogModuleContainerDto> Containers { get; init; }
     }
 
 

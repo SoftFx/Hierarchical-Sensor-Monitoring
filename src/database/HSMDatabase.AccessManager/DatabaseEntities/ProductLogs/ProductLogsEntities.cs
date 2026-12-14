@@ -39,10 +39,31 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // of the row.
         public List<LogModuleFolderEntity> ModuleFolders { get; set; }
 
+        // The containers of the product's modules (#2118, server 3.46.18). Not written while there are none, so a row
+        // without them is stored byte for byte as before; a server before it ignores the field and drops it on its next
+        // write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<LogModuleContainerEntity> ModuleContainers { get; set; }
+
         public long Revision { get; set; }
 
 
         public override string ToString() => $"log model of product {ProductId}";
+    }
+
+
+    /// <summary>A container of a product's module (#2118): the module, the name or name prefix, and when it was entered.</summary>
+    public sealed class LogModuleContainerEntity
+    {
+        public string Module { get; set; }
+
+        public string Name { get; set; }
+
+        // True: every container whose name starts with Name; false: the container of that name.
+        public bool Prefix { get; set; }
+
+        // UTC ticks of when the product listed the name.
+        public long EnteredTicks { get; set; }
     }
 
 
@@ -83,7 +104,14 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
     {
         public string Name { get; set; }
 
+        // The module's file categories.
         public List<LogTypeKindEntity> Kinds { get; set; } = [];
+
+        // The module's container category (#2118, server 3.46.18), its mask always null; a list of at most one. Kept apart
+        // from Kinds so that a server before it, which would read it as a file category without a mask, ignores it (and drops
+        // it on its next write of the row). Not written while the module has none, so such a row is stored as before.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<LogTypeKindEntity> ContainerKinds { get; set; }
     }
 
 

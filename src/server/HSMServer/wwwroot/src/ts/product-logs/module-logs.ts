@@ -1351,7 +1351,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         if (type && treeDirty) {
             const used = new Set(modules.flatMap(m => m.kinds.map(k => k.parsing)).filter(p => !!p));
             const body = {
-                modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: k.mask.trim(), parsing: k.parsing })) })),
+                modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: (k.mask ?? '').trim(), parsing: k.parsing, readsFrom: k.readsFrom })) })),
                 parsings: parsings.filter(p => used.has(p.name)),
                 switchedOffKinds: switchedOff,
                 expectedRevision: type.revision,

@@ -103,8 +103,11 @@ export interface SwitchedOffKind {
 // The simple path (#2118): a type's tree module -> kind -> parsing, and a product's module table with its states.
 export interface TypeKind {
     name: string;
+    // Null on a container category.
     mask: string;
     parsing: string | null;
+    // 'files' or 'container' (server 3.46.18); not edited on this page yet, only kept through a save.
+    readsFrom?: string;
 }
 
 export interface TypeModule {

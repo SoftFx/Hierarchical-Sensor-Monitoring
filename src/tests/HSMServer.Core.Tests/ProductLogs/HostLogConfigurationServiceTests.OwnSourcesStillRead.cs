@@ -125,6 +125,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             var set = logs.SetProductSources(product.Id, OwnSourcesOfATypedProduct(), null, Admin);
             Assert.True(set.Success, set.Message);
 
+            return Snapshot(hosts, product, type);
+        }
+
+        // Every platform and answer of a product, as text: outcome, reason, per-source entries and the configuration without
+        // its versions and secret values. The product's and the type's names, the product's id and its tag are replaced, as
+        // they are new in every run.
+        private static string Snapshot(HostLogConfigurationService hosts, HSMServer.Core.Model.ProductModel product, string type)
+        {
             var text = new StringBuilder();
 
             foreach (var platform in new[] { HostPlatform.Linux, HostPlatform.Windows })
