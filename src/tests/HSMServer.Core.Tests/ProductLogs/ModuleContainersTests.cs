@@ -78,6 +78,8 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData("shop/api")]
         [InlineData("SECRET[x]")]
         [InlineData("dead42")]
+        [InlineData("shop-api\n")]
+        [InlineData("dead42\n")]
         public void ANameThatIsNotAContainerName_IsRefused(string name)
         {
             Assert.Contains("containers[0].name", Check(Exact("api", name)).ToDictionary().Keys);
@@ -93,6 +95,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         [Theory]
         [InlineData(null)]
         [InlineData("bad module")]
+        [InlineData("api\n")]
         public void AModuleNamedAsNoModuleIs_IsRefused(string module)
         {
             Assert.Contains("containers[0].module", Check(Exact(module, "shop-api")).ToDictionary().Keys);
@@ -147,6 +150,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("modules[0].kinds[1].name", CheckTree(
                 new LogTypeKind { Name = "out", Mask = "*.log" },
                 new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }).ToDictionary().Keys);
+        }
+
+        [Fact]
+        public void ACategoryNameEndingWithALineFeed_IsRefused()
+        {
+            Assert.Contains("modules[0].kinds[0].name", CheckTree(new LogTypeKind { Name = "out\n", ReadsFrom = LogKindReadsFrom.Container }).ToDictionary().Keys);
         }
 
         [Fact]

@@ -617,12 +617,16 @@ namespace HSMServer.Core.ProductLogs
                 var containersBefore = current.ModuleContainers.Select(DescribeContainer).ToList();
                 var containersAfter = nextContainers.Select(DescribeContainer).ToList();
 
-                changes.AddRange(containersBefore.Except(containersAfter, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", c, "")));
-                changes.AddRange(containersAfter.Except(containersBefore, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", "", c)));
+                var containerChanges = containersBefore.Except(containersAfter, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", c, ""))
+                    .Concat(containersAfter.Except(containersBefore, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", "", c)))
+                    .ToList();
 
-                // The same entries in another order change the row, though not what any module lists.
-                if (changes.Count == 0 && !containersBefore.SequenceEqual(containersAfter, StringComparer.Ordinal))
-                    changes.Add(new("Module containers", string.Join(", ", containersBefore), string.Join(", ", containersAfter)));
+                // The same entries in another order change the row, though not what any module lists: journaled as the list,
+                // with a change of the folders or without.
+                if (containerChanges.Count == 0 && !containersBefore.SequenceEqual(containersAfter, StringComparer.Ordinal))
+                    containerChanges.Add(new("Module containers", string.Join(", ", containersBefore), string.Join(", ", containersAfter)));
+
+                changes.AddRange(containerChanges);
 
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));

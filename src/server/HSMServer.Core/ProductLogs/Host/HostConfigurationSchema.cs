@@ -110,7 +110,8 @@ namespace HSMServer.Core.ProductLogs.Host
         private static partial Regex ChannelRegex();
 
         // A container name or name prefix, as Docker allows it (policy::valid_container_prefix).
-        [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+        // \z, not $: $ also matches before a final line feed, which would take "web\n" as a container name.
+        [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z")]
         private static partial Regex ContainerPrefixRegex();
 
         // A call of a denied function (schema::denied_vrl): its name, then `(`, with an optional `!` and any spaces, line

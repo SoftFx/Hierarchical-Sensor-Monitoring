@@ -189,8 +189,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 .Where(r => r?.Origin != SourceOrigins[LogSourceOrigin.Collector])
                 .Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
 
-        // A kind's readsFrom null or empty is a file category, as before it was answered (#2118, server 3.46.18); another
-        // value than files or container is an error under modules[i].kinds[j].readsFrom.
+        // A kind's readsFrom null (or left out) is a file category, as before it was answered (#2118, server 3.46.18); any
+        // other value than files or container, an empty one included, is an error under modules[i].kinds[j].readsFrom.
         public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules, Errors errors) =>
             [.. (modules ?? []).Select((m, i) => m is null ? null : new LogTypeModule
             {
@@ -200,7 +200,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Name = k.Name,
                     Mask = k.Mask,
                     Parsing = k.Parsing,
-                    ReadsFrom = string.IsNullOrEmpty(k.ReadsFrom) || !TryParse(KindReadsFrom, k.ReadsFrom, "readsFrom", $"modules[{i}].kinds[{j}]", errors, out var readsFrom)
+                    ReadsFrom = k.ReadsFrom is null || !TryParse(KindReadsFrom, k.ReadsFrom, "readsFrom", $"modules[{i}].kinds[{j}]", errors, out var readsFrom)
                         ? LogKindReadsFrom.Files
                         : readsFrom,
                 })],

@@ -44,8 +44,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             var unchanged = service.GetProduct(product.Id).Value.Model.Revision;
             Assert.Equal(unchanged, service.SetModuleFolders(product.Id, [], Admin, containers: model.ModuleContainers).Value.Model.Revision);
 
-            // An empty list removes every one; a product with containers alone has logs.
-            Assert.True(service.GetProduct(product.Id).Value.Model.HasLogs);
+            // A product with containers alone has no logs in use yet (they are not read); an empty list removes every one.
+            Assert.False((service.GetProduct(product.Id).Value.Model with { ModuleFolders = [] }).HasLogs);
             Assert.Empty(service.SetModuleFolders(product.Id, [], Admin, containers: []).Value.Model.ModuleContainers);
             Assert.Contains(_records, r => r.PropertyName == "Module container" && r.OldValue == "db: shop-db" && r.NewValue == "");
 
@@ -86,6 +86,14 @@ namespace HSMServer.Core.Tests.ProductLogs
             // The same entries in another order are stored in it, and journaled.
             var reordered = service.SetModuleFolders(product.Id, [], Admin, containers: [.. next.Reverse()]).Value.Model.ModuleContainers;
             Assert.Equal(next.Reverse().Select(c => (c.Name, c.EnteredAt)), reordered.Select(c => (c.Name, c.EnteredAt)));
+            Assert.Contains(_records, r => r.PropertyName == "Module containers");
+
+            // A reorder written with a change of the folders is journaled too.
+            _records.Clear();
+            var withFolder = service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "api", Folder = "/srv/shop/api" }], Admin, containers: next);
+            Assert.True(withFolder.Success, withFolder.Message);
+            Assert.Equal(next.Select(c => c.Name), withFolder.Value.Model.ModuleContainers.Select(c => c.Name));
+            Assert.Contains(_records, r => r.PropertyName == "Module folder");
             Assert.Contains(_records, r => r.PropertyName == "Module containers");
         }
 

@@ -344,10 +344,11 @@ namespace HSMServer.Core.ProductLogs
 
 
         /// <summary>
-        /// Whether the product's logs are in use: it has a type, a name beyond its own, a source, a module folder or a module
-        /// container.
+        /// Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder. Its
+        /// module containers do not count (yet): they are not read, and a product with nothing else has no host configuration,
+        /// as before them (#2118, server 3.46.18; the step that reads them decides).
         /// </summary>
-        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0 || ModuleContainers.Count > 0;
+        public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
     }
 
 

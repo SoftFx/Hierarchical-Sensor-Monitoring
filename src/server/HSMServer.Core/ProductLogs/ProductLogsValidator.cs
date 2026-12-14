@@ -78,7 +78,8 @@ namespace HSMServer.Core.ProductLogs
         [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
         public static partial Regex FieldNameRegex();
 
-        [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
+        // \z, not $: $ also matches before a final line feed, which would take "api\n" as a module name.
+        [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z")]
         public static partial Regex ModuleNameRegex();
 
         [GeneratedRegex(@"^[A-Za-z0-9._\-*?]{1,64}$")]

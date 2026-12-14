@@ -63,6 +63,27 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n"), Snapshot(hosts, product, type));
         }
 
+        // A product with no logs in use (no type, no name beyond its own, no source, no folder) that gets containers for its
+        // modules still has none: no host configuration of it is composed, the conventional folder included, on any platform
+        // and answer, exactly as before the containers were listed.
+        [Fact]
+        public async Task AProductWithModuleContainersAlone_StillHasNoLogs_AndNoHostConfiguration()
+        {
+            var (logs, hosts) = CreateServices();
+            var product = await _valuesCache.AddProductAsync(Unique("product"), Guid.Empty);
+            var noType = Unique("no-type");
+            var before = Snapshot(hosts, product, noType);
+            Assert.Null(logs.GetHostInput(product.Id).Value);
+
+            var set = logs.SetModuleFolders(product.Id, [], Admin, containers: [new LogModuleContainer { Module = "api", Name = "shop-api" }]);
+            Assert.True(set.Success, set.Message);
+            Assert.Single(logs.GetProduct(product.Id).Value.Model.ModuleContainers);
+
+            Assert.False(logs.GetProduct(product.Id).Value.Model.HasLogs);
+            Assert.Null(logs.GetHostInput(product.Id).Value);
+            Assert.Equal(before, Snapshot(hosts, product, noType));
+        }
+
         // A type with file categories and a parsing; a product of it with an administrator's folder of a module, a module
         // reported from a host with a declared kind, and a module of the type without a folder.
         private async Task<(string Type, ProductModel Product)> ProductWithModuleFoldersAsync(ProductLogsService logs)

@@ -106,6 +106,14 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(422, StatusOf(unknown));
             Assert.Equal(["modules[0].kinds[0].readsFrom"], ErrorOf(unknown).Details.Keys);
 
+            // Only a readsFrom left out is files: an empty one is refused.
+            var empty = Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto
+            {
+                Modules = [new LogTypeModuleDto { Name = "api", Kinds = [new LogTypeKindDto { Name = "info", Mask = "*.log", ReadsFrom = "" }] }],
+            });
+            Assert.Equal(422, StatusOf(empty));
+            Assert.Equal(["modules[0].kinds[0].readsFrom"], ErrorOf(empty).Details.Keys);
+
             var two = Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto
             {
                 Modules = [new LogTypeModuleDto { Name = "api", Kinds = [new LogTypeKindDto { Name = "out", ReadsFrom = "container" }, new LogTypeKindDto { Name = "err", ReadsFrom = "Container" }] }],
