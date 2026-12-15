@@ -397,29 +397,34 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             [HostCompositionOutcome.Refused] = "refused",
         };
 
+        private static ProductLogHostPlatformDto PlatformDto(HostPlatform platform, HostComposition composition) => new()
+        {
+            Platform = platform.Name(),
+            State = CompositionStates[composition.Outcome],
+            Version = composition.Version,
+            Reason = composition.Reason,
+            Files = composition.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
+            Sources = [.. composition.Sources.Select(s => new ProductLogHostSourceDto
+            {
+                SourceId = s.SourceId,
+                Kind = SourceKinds[s.Kind],
+                FromProductType = s.FromProductType,
+                ComponentId = s.ComponentId,
+                File = s.Included ? s.FileName : null,
+                Skipped = s.Skipped,
+            })],
+        };
+
         // The write logins (the secrets) are not shown.
         public static ProductLogHostsDto ToDto(HostLogStates states)
         {
             return new ProductLogHostsDto
             {
                 ProductId = states.ProductId,
-                Platforms = [.. states.Compositions.OrderBy(p => p.Key).Select(p => new ProductLogHostPlatformDto
+                Platforms = [.. states.Compositions.OrderBy(p => p.Key).Select(p => PlatformDto(p.Key, p.Value) with
                 {
-                    Platform = p.Key.Name(),
-                    State = CompositionStates[p.Value.Outcome],
-                    Version = p.Value.Version,
-                    Reason = p.Value.Reason,
-                    Files = p.Value.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
-                    // The module container sources too (#2118, server 3.46.19): composed for the agents that take them.
-                    Sources = [.. p.Value.AllSources.Select(s => new ProductLogHostSourceDto
-                    {
-                        SourceId = s.SourceId,
-                        Kind = SourceKinds[s.Kind],
-                        FromProductType = s.FromProductType,
-                        ComponentId = s.ComponentId,
-                        File = s.Included ? s.FileName : null,
-                        Skipped = s.Skipped,
-                    })],
+                    // The one served to the agents that take module containers (#2118, server 3.46.19), whole and apart.
+                    ModuleContainers = p.Value.ModuleContainers is { } taken ? PlatformDto(p.Key, taken) : null,
                 })],
                 Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto
                 {

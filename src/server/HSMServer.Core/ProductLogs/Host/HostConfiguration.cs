@@ -71,8 +71,22 @@ namespace HSMServer.Core.ProductLogs.Host
         /// that sends no version or one that does not parse get the configuration of 3.46.18, without them.
         /// </summary>
         public static bool TakesModuleContainers(HostPlatform platform, string agentVersion) =>
-            platform == HostPlatform.Linux && !string.IsNullOrEmpty(agentVersion) && System.Version.TryParse(agentVersion, out var version) &&
-            version >= ModuleContainersSinceLinux;
+            platform == HostPlatform.Linux && ReleaseOf(agentVersion) is { } version && version >= ModuleContainersSinceLinux;
+
+        /// <summary>
+        /// The major.minor.patch of an agent's version, without what follows it: a Debian suffix (<c>0.18.18~ci</c>, every
+        /// build of the epic's branch) or a pre-release (<c>0.18.18-rc</c>), both builds of that version's code; null when it
+        /// does not parse.
+        /// </summary>
+        public static System.Version ReleaseOf(string agentVersion)
+        {
+            if (string.IsNullOrEmpty(agentVersion))
+                return null;
+
+            var end = agentVersion.IndexOfAny(['~', '-', '+']);
+
+            return System.Version.TryParse(end < 0 ? agentVersion : agentVersion[..end], out var version) ? version : null;
+        }
 
         /// <summary>The first Linux agent that gets the sources of module containers (<see cref="TakesModuleContainers"/>).</summary>
         public static readonly System.Version ModuleContainersSinceLinux = new(0, 18, 18);

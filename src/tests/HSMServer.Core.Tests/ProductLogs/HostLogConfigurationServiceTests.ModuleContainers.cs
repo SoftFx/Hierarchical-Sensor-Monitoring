@@ -100,6 +100,92 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private static readonly string NewerAgent = HostConfiguration.ModuleContainersSinceLinux.ToString();
 
+        // Read positions on an upgrade (review of eaed43ccc, finding 1): a product with 100 reported folder sources gets a
+        // module container; in the newer configuration it comes before the reported folders, so the cap leaves the last
+        // folder out of it. Every component of the older agents' configuration stays among the newer one's knownSources,
+        // so an agent upgraded to it keeps that folder's read position (a downgrade or the container's removal reads
+        // nothing twice); the older configuration is unchanged by the container.
+        [Fact]
+        public async Task TheNewerConfiguration_KnowsEveryComponentOfTheOlderOne_AFolderPastTheCapIncluded()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            Assert.True(logs.SetTypeModules(type,
+            [
+                new LogTypeModule { Name = "api", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] },
+                new LogTypeModule { Name = "worker", Kinds = [new LogTypeKind { Name = "main", Mask = "*.log" }] },
+            ], [], null, Admin).Success);
+
+            var product = await AddProductAsync(logs, type);
+
+            for (var i = 0; i < ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(logs.ReportModuleFolder(product.Id, $"host-{i:D3}", "worker", "/srv/shop/worker/logs", InitiatorInfo.AsCollector("worker-key", false)));
+
+            var before = hosts.Get(product.Id, HostPlatform.Linux);
+            Assert.Equal(ProductLogsValidator.MaxKinds, before.Sources.Count(s => s.ModuleFolder && s.Included));
+
+            Assert.True(logs.SetModuleFolders(product.Id, [], Admin, containers: [new LogModuleContainer { Module = "api", Name = "shop-api" }]).Success);
+
+            var all = hosts.Get(product.Id, HostPlatform.Linux);
+            Assert.Equal(before.Configuration.ToJson(true), all.Configuration.ToJson(true));
+
+            var newer = all.ModuleContainers;
+            Assert.True(newer.Sources.Single(s => s.ModuleContainer).Included);
+
+            var cut = before.Sources.Where(s => s.ModuleFolder).Select(s => s.ComponentId).Except(newer.Sources.Select(s => s.ComponentId)).ToList();
+            Assert.NotEmpty(cut);
+
+            var olderComponents = all.Sources.Select(s => s.ComponentId).Concat(all.Configuration.KnownSources).ToHashSet();
+            var newerComponents = newer.Sources.Where(s => s.Included).Select(s => s.ComponentId).Concat(newer.Configuration.KnownSources).ToHashSet();
+            Assert.Subset(newerComponents, olderComponents);
+            Assert.All(cut, id => Assert.Contains(id, newer.Configuration.KnownSources));
+            Assert.Null(HostConfigurationSchema.Check(newer.Configuration));
+        }
+
+        // A downgrade from 0.18.18 to 0.18.17 (review of eaed43ccc, finding 5): the host applied the older configuration
+        // (its knownSources version) and its sensor of the module's container source is still recent. On a host that runs a
+        // configuration only that configuration's sources are its own: the module's source is not, so the module shows
+        // "needs agent" for the host, never also "ok".
+        [Fact]
+        public async Task AHostDowngradedToAnOlderAgent_ShowsOnlyThatItNeedsTheNewerOne()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var key = AddKey(product, LogKey);
+
+            var all = hosts.Get(product.Id, HostPlatform.Linux);
+            var component = all.ModuleContainers.Sources.Single(s => s.SourceId == "container:api/out").ComponentId;
+
+            await AddValueAsync(key, product, $"web-1/.module/Product logs/Sources/{component}", "ok", "read");
+            await AddValueAsync(key, product, "web-1/.module/Product logs/Configuration", $"{all.Configuration.VersionFor(knownSources: true)} applied");
+
+            var states = hosts.GetStates(product.Id);
+            var web1 = Assert.Single(states.Hosts);
+            Assert.DoesNotContain(web1.Sources, s => s.ComponentId == component);
+
+            var model = logs.GetProduct(product.Id).Value.Model;
+            var api = ModuleLogStates.OfContainers(model, logs.GetProductType(type).Value, states).Single(m => m.Module == "api");
+            Assert.Equal(ModuleLogState.Problem, api.State);
+            Assert.Equal("needs agent", Assert.Single(api.Kinds[0].Hosts).State);
+        }
+
+        // A Linux agent of the epic's branch sends a Debian suffix (0.18.18~ci), a release candidate a pre-release one: the
+        // gate compares major.minor.patch (review of eaed43ccc, point 7).
+        [Theory]
+        [InlineData("0.18.18~ci", true)]
+        [InlineData("0.18.18~ci1+g1234abc", true)]
+        [InlineData("0.18.18-rc.1", true)]
+        [InlineData("0.19.0~ci", true)]
+        [InlineData("0.18.17~ci", false)]
+        [InlineData("0.18.17-rc", false)]
+        [InlineData("~ci", false)]
+        public void TheGate_ComparesMajorMinorPatch_WithoutASuffix(string agent, bool takes)
+        {
+            Assert.Equal(takes, HostConfiguration.TakesModuleContainers(HostPlatform.Linux, agent));
+            Assert.False(HostConfiguration.TakesModuleContainers(HostPlatform.Windows, agent));
+        }
+
         // The gate (#2118, server 3.46.19): what an agent is served and told to fetch follows its version. A Linux agent
         // before 0.18.18, a Windows agent and one that sends no version get the configuration without the module's
         // containers; a Linux agent from 0.18.18 the one with them, under its own version, and the delivery records it.

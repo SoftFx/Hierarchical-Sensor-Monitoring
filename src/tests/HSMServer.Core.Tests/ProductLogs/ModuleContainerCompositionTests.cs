@@ -605,7 +605,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         {
             var type = Type();
             var product = Product();
-            var composition = Compose(type, product);
+            var composition = Gated(type, product);
 
             ProductLogHost Shared(ProductLogHostState state, params string[] refused) =>
                 new("host-2", state, "text of the host", DateTime.UtcNow, false, HostPlatform.Linux, true, refused);
@@ -620,6 +620,10 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var refused = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused)]);
             Assert.Equal(ModuleLogState.Problem, refused[0].State);
+
+            // Not applied yet by the agent of another product: waited for, not "not sent".
+            var waiting = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Waiting)]);
+            Assert.Equal(ModuleLogState.Waiting, waiting[0].State);
         }
 
         // Finding 6: a host whose platform is not known is not a Windows host.
@@ -696,21 +700,85 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains("at most 256", states.Single(s => s.Module == "worker").Detail);
         }
 
-        // Finding 8, at write time: a write that would give a product more container sources than the transform takes is
-        // refused; one that does not add to them is taken.
+        // Finding 8, at write time: a write that would give a product more container sources that feed the containers'
+        // transform than it takes is refused; one that does not add to them is taken. Only what feeds it counts: the
+        // containers convention as it comes and a container source without names are skipped by the composition.
+        // Within the per-product limits: 100 own, 100 of the type, and module container sources.
         [Fact]
-        public void AWriteOverTheInputsOfTheContainersTransform_IsRefused()
+        public void AWriteOverTheInputsOfTheContainersTransform_IsRefused_CountingOnlyWhatFeedsIt()
+        {
+            LogSource[] Named(string prefix) => [.. Enumerable.Range(0, ProductLogsValidator.MaxSources).Select(i => Containers($"{prefix}{i:D3}", [$"{prefix}-{i:D3}-"]))];
+
+            var modules = Enumerable.Range(0, 57).Select(i => new LogTypeModule
+            {
+                Name = $"m{i:D3}", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }],
+            });
+            var type = Type() with { Sources = Named("t"), Modules = [.. Type().Modules, .. modules] };
+            var none = Product() with { Sources = Named("o"), ModuleContainers = [] };
+
+            LogModel With(int count) => none with
+            {
+                ModuleContainers = [.. Enumerable.Range(0, count).Select(i => new LogModuleContainer { Module = $"m{i:D3}", Name = $"shop-m{i:D3}" })],
+            };
+
+            Assert.Equal(200, ProductLogsService.ContainerSourceCount(none, type));
+            Assert.Equal(HostConfigurationSchema.MaxComponents + 1, ProductLogsService.ContainerSourceCount(With(57), type));
+            Assert.Contains("at most 256", ProductLogsService.ContainerSourcesProblem(none, type, With(57), type));
+            Assert.Contains("at most 256", ProductLogsService.AdministratorSourcesProblem(none, type, With(57), type));
+            Assert.Null(ProductLogsService.ContainerSourcesProblem(none, type, With(56), type));
+            Assert.Null(ProductLogsService.ContainerSourcesProblem(With(57), type, With(57), type));
+
+            // The convention as it comes, and an own containers source without names, feed nothing.
+            var bare = new LogModel { ProductType = "gateway", Sources = [Containers("nameless", null)] };
+            Assert.Equal(0, ProductLogsService.ContainerSourceCount(bare, null));
+        }
+
+        // Review of eaed43ccc, finding 3: each host is judged on its own. Host A reads the module's containers, host B runs
+        // the same configuration and has not reported the source yet: the module waits for B, it is not "read".
+        [Fact]
+        public void AHostThatReadsIt_SaysNothingOfAnotherThatHasNotReportedIt()
         {
             var type = Type();
-            var many = Product() with { Sources = [.. Enumerable.Range(0, HostConfigurationSchema.MaxComponents - 3).Select(i => Containers($"c{i:D3}", [$"other-{i:D3}-"]))] };
-            var none = many with { ModuleContainers = [] };
+            var product = Product();
+            var gated = Gated(type, product);
+            var newer = gated.ModuleContainers.Configuration.Version;
+            var api = gated.ModuleContainers.Sources.Single(s => s.SourceId == "container:api/out").ComponentId;
 
-            // 253 own + the convention + 3 module container sources.
-            Assert.Equal(HostConfigurationSchema.MaxComponents + 1, ProductLogsService.ContainerSourceCount(many, type));
-            Assert.Contains("at most 256", ProductLogsService.ContainerSourcesProblem(none, type, many, type));
-            Assert.Contains("at most 256", ProductLogsService.AdministratorSourcesProblem(none, type, many, type));
-            Assert.Null(ProductLogsService.ContainerSourcesProblem(many, type, many, type));
-            Assert.Null(ProductLogsService.ContainerSourcesProblem(none, type, many with { ModuleContainers = [many.ModuleContainers[0]] }, type));
+            var states = new HostLogStates(Guid.Empty, new Dictionary<HostPlatform, HostComposition> { [HostPlatform.Linux] = gated }, [],
+            [
+                new HostReportedState("host-a", newer, true, null, null, SensorStatus.Ok, DateTime.UtcNow, [new HostReportedSource(api, null, "ok", null, DateTime.UtcNow)], HostPlatform.Linux),
+                new HostReportedState("host-b", newer, true, null, null, SensorStatus.Ok, DateTime.UtcNow, [], HostPlatform.Linux),
+            ]);
+
+            var apiState = ModuleLogStates.OfContainers(product, type, states)[0];
+            Assert.Equal(ModuleLogState.Waiting, apiState.State);
+            Assert.StartsWith("host-b: out:", apiState.Detail);
+            Assert.Equal("host-a", Assert.Single(apiState.Kinds[0].Hosts).Host);
+        }
+
+        // Review of eaed43ccc, finding 6: the hosts read answers each composition whole and apart: what every agent gets
+        // (here nothing to send) with its own sources, and the one of the agents that take module containers with its
+        // state, version, files and sources; never a module source beside a state that says nothing is sent.
+        [Fact]
+        public void TheHostsRead_AnswersTheNewerCompositionApart()
+        {
+            var type = Type();
+            var product = Product();
+            var newer = Compose(type, product);
+            var older = HostComposition.Nothing("nothing for older agents") with { ModuleContainers = newer };
+
+            var dto = HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.ToDto(
+                new HostLogStates(Guid.Empty, new Dictionary<HostPlatform, HostComposition> { [HostPlatform.Linux] = older }, [], []));
+
+            var linux = Assert.Single(dto.Platforms);
+            Assert.Equal(("nothingToSend", (string)null), (linux.State, linux.Version));
+            Assert.Empty(linux.Sources);
+            Assert.Empty(linux.Files);
+
+            Assert.Equal(("composed", newer.Version), (linux.ModuleContainers.State, linux.ModuleContainers.Version));
+            Assert.Contains(linux.ModuleContainers.Sources, s => s.SourceId == "container:api/out" && s.File is not null);
+            Assert.Equal(newer.Configuration.Files.Count, linux.ModuleContainers.Files.Count);
+            Assert.Null(linux.ModuleContainers.ModuleContainers);
         }
 
         private static IReadOnlyList<string> MaskInputsOfContainers(HostComposition composition) =>

@@ -2011,15 +2011,18 @@ namespace HSMServer.Core.ProductLogs
                 : null;
         }
 
-        // The container sources a composition of the product can hold: its own, its type's it did not switch off, the
-        // containers convention (when not among its own) and its module container sources under the cap.
+        // The container sources that feed the containers' transform of the product's composition: its own and its type's
+        // it did not switch off that name containers (one without names is skipped, the containers convention as it
+        // comes included), and its module container sources under the cap.
         internal static int ContainerSourceCount(ProductLogs model, LogProductType type)
         {
+            static bool Feeds(LogSource s) => s.Kind == LogSourceKind.Containers && s.Enabled && s.IncludeNames is { Count: > 0 };
+
             var own = model.Sources;
-            var count = own.Count(s => s.Kind == LogSourceKind.Containers && s.Enabled) + (own.Any(s => s.Id == LogSource.ConventionContainersId) ? 0 : 1);
+            var count = own.Count(Feeds);
 
             if (type is not null)
-                count += type.Sources.Count(s => s.Kind == LogSourceKind.Containers && s.Enabled && !model.DisabledTypeSourceIds.Contains(s.Id) && !own.Any(o => o.Id == s.Id));
+                count += type.Sources.Count(s => Feeds(s) && !model.DisabledTypeSourceIds.Contains(s.Id) && !own.Any(o => o.Id == s.Id));
 
             return count + ModuleSources(model, type).Count(s => s.ModuleContainer is not null);
         }

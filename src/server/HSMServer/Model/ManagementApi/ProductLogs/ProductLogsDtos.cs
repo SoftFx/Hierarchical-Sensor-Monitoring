@@ -798,6 +798,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<ProductLogHostFileDto> Files { get; init; } = [];
 
         public IReadOnlyList<ProductLogHostSourceDto> Sources { get; init; } = [];
+
+        // The configuration served instead to the agents that take module containers (#2118, server 3.46.19: Linux agents
+        // from 0.18.18), with its own state, version, files and sources; null when the product has none or the platform is
+        // not Linux. The fields above are what every other agent gets.
+        public ProductLogHostPlatformDto ModuleContainers { get; init; }
     }
 
     public sealed record ProductLogHostFileDto

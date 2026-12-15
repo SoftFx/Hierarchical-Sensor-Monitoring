@@ -419,7 +419,11 @@ namespace HSMServer.Core.ProductLogs.Host
                     var reportedAt = value?.LastUpdateTime ?? DateTime.MinValue;
                     // Only a host that runs the current configuration is held to its components: a host still on an older one
                     // (its new one refused, or not fetched yet) reads what that one says, which the server no longer composes.
-                    var current = compositions.Values.Any(c => (c.Outcome == HostCompositionOutcome.Composed && c.Version == version) || c.ModuleContainers?.Configuration?.IsVersion(version) == true);
+                    // The composition the host runs (either version of either body, #2102 and #2118): its components only.
+                    var running = compositions.Values.Select(c => c.Of(version))
+                        .FirstOrDefault(c => c.Outcome == HostCompositionOutcome.Composed && c.Configuration?.IsVersion(version) == true);
+                    var current = running is not null;
+                    var runs = running?.Sources.Where(s => s.ComponentId is not null).Select(s => s.ComponentId).ToHashSet(StringComparer.Ordinal);
 
                     // What the host's last report says it reads (#2118): a source sensor stays in the tree after its source is
                     // gone (removed, renamed, a component id of an older server), with its last value. The agents post every
@@ -434,7 +438,7 @@ namespace HSMServer.Core.ProductLogs.Host
                             return new HostReportedSource(component, components.GetValueOrDefault(component), (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
                                 s.LastValue?.LastUpdateTime ?? DateTime.MinValue);
                         })
-                        .Where(s => s.At >= reportedAt - StaleSourceReport && (!current || components.ContainsKey(s.ComponentId)))
+                        .Where(s => s.At >= reportedAt - StaleSourceReport && (!current || runs.Contains(s.ComponentId)))
                         .OrderBy(s => s.ComponentId, StringComparer.Ordinal)
                         .ToList();
 
@@ -598,7 +602,13 @@ namespace HSMServer.Core.ProductLogs.Host
             if (input.SourcesForOlderAgents is null || platform != HostPlatform.Linux)
                 return composition;
 
-            return composition with { ModuleContainers = HostConfigurationComposer.Compose(input, _store, _secrets, _versionKey, platform, naming) };
+            // Every component of the older agents' configuration stays known to the newer one, so an upgrade keeps its read positions.
+            var known = composition.Sources.Select(s => s.ComponentId).Concat(composition.Configuration?.KnownSources ?? []).Where(id => id is not null).ToList();
+
+            return composition with
+            {
+                ModuleContainers = HostConfigurationComposer.Compose(input with { KnownToOlderAgents = known }, _store, _secrets, _versionKey, platform, naming),
+            };
         }
 
         // The product's tag when an older product has it (HostNaming.IsTakenByAnOlderProduct), null otherwise.

@@ -26,6 +26,14 @@ namespace HSMServer.Core.ProductLogs.Host
         /// sources, enumerated as server 3.46.18 did; null when <see cref="Sources"/> holds none.
         /// </summary>
         public IReadOnlyList<EffectiveLogSource> SourcesForOlderAgents { get; init; }
+
+        /// <summary>
+        /// The components the configuration of the older agents has (its sources and its knownSources), for the one of the
+        /// agents that take module containers (#2118, server 3.46.19): each one this configuration does not run is among its
+        /// knownSources, so an agent upgraded to it keeps every read position it had, a folder source the module container
+        /// sources pushed past the cap included, and a downgrade or a removed container reads nothing twice.
+        /// </summary>
+        public IReadOnlyCollection<string> KnownToOlderAgents { get; init; }
     }
 
 
@@ -303,6 +311,12 @@ namespace HSMServer.Core.ProductLogs.Host
 
             foreach (var id in input.SwitchedOffSourceIds ?? [])
                 known.Add(naming.Id($"src-{KeyOf(id, keys, naming.MaxPlainKey)}"));
+
+            var rendered = entries.Where(e => e.Included).Select(e => e.ComponentId).ToHashSet(StringComparer.Ordinal);
+
+            foreach (var id in input.KnownToOlderAgents ?? [])
+                if (!rendered.Contains(id))
+                    known.Add(id);
 
             JsonObject pipeline;
 
