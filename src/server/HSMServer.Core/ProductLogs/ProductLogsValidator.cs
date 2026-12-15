@@ -845,8 +845,7 @@ namespace HSMServer.Core.ProductLogs
                 else if (HasSecretReference(container.Name))
                     errors.Add($"{key}.name", SecretReferenceProblem);
                 else if (Host.HostConfigurationSchema.CheckContainer(container.Name) is not null)
-                    errors.Add($"{key}.name", "A container name (or name prefix): letters, digits, '_', '.' or '-', starting with a letter or digit, up to 128, " +
-                                              "and not only the digits and letters a-f (that would also match container ids).");
+                    errors.Add($"{key}.name", ContainerNameProblem);
                 else
                 {
                     // One container, one module: an earlier entry that names the same container, or whose prefix covers this
@@ -858,9 +857,9 @@ namespace HSMServer.Core.ProductLogs
                         if (other.Name is null || Host.HostConfigurationSchema.CheckContainer(other.Name) is not null)
                             continue;
 
-                        if (other.Matches(container.Name) || container.Matches(other.Name))
+                        if (other.Overlaps(container))
                         {
-                            errors.Add($"{key}.name", $"{Describe(container)} of the module '{container.Module}' and {Describe(other)} of the module " +
+                            errors.Add($"{key}.name", $"{DescribeEntry(container)} of the module '{container.Module}' and {DescribeEntry(other)} of the module " +
                                                       $"'{other.Module}' ({keys[i]}) name the same containers: a container is read for one module.");
                             break;
                         }
@@ -872,8 +871,6 @@ namespace HSMServer.Core.ProductLogs
             }
 
             return result;
-
-            static string Describe(LogModuleContainer c) => c.Prefix ? $"the names starting with '{c.Name}'" : $"the container '{c.Name}'";
         }
 
         /// <summary>
@@ -952,6 +949,7 @@ namespace HSMServer.Core.ProductLogs
             }
 
             var moduleNames = new HashSet<string>(StringComparer.Ordinal);
+            var defaults = new List<(string Key, LogModuleContainer Default)>();
 
             foreach (var (key, module) in errors.Present(modules, "modules", "A module must not be null."))
             {
@@ -993,8 +991,59 @@ namespace HSMServer.Core.ProductLogs
                     if (kind.Parsing is not null && !parsingNames.Contains(kind.Parsing))
                         errors.Add($"{kindKey}.parsing", $"There is no parsing '{kind.Parsing}' in the type.");
                 }
+
+                if (module.DefaultContainer is { } container &&
+                    CheckDefaultContainer(module, container, containerKind is not null, $"{key}.defaultContainer", errors) is { } checkedDefault)
+                {
+                    // One container, one module, among the defaults too: they are read together on every product that lists
+                    // no containers of its own for those modules.
+                    foreach (var (otherKey, other) in defaults)
+                        if (checkedDefault.Overlaps(other))
+                        {
+                            errors.Add($"{key}.defaultContainer.name", $"The default container {DescribeEntry(checkedDefault)} of the module '{module.Name}' and " +
+                                                                        $"{DescribeEntry(other)} of the module '{other.Module}' ({otherKey}) name the same containers: " +
+                                                                        "a container is read for one module.");
+                            break;
+                        }
+
+                    defaults.Add(($"{key}.defaultContainer", checkedDefault));
+                }
             }
         }
+
+        /// <summary>
+        /// The default container of a module of a type (#2118, server 3.46.20): only beside a container category of the module;
+        /// the name as a product's module container's (<see cref="NormalizeModuleContainers"/>). The checked default as an
+        /// entry of the module, or null when it is refused.
+        /// </summary>
+        private static LogModuleContainer CheckDefaultContainer(LogTypeModule module, LogDefaultContainer container, bool hasContainerCategory, string key, Errors errors)
+        {
+            var refused = false;
+
+            void Refuse(string at, string message)
+            {
+                errors.Add(at, message);
+                refused = true;
+            }
+
+            if (!hasContainerCategory)
+                Refuse(key, $"The module '{module.Name}' has no container category: only a module that reads containers has a default container.");
+
+            if (container.Name is null)
+                Refuse($"{key}.name", "A container name is required.");
+            else if (HasSecretReference(container.Name))
+                Refuse($"{key}.name", SecretReferenceProblem);
+            else if (Host.HostConfigurationSchema.CheckContainer(container.Name) is not null)
+                Refuse($"{key}.name", ContainerNameProblem);
+
+            return refused ? null : new LogModuleContainer { Module = module.Name, Name = container.Name, Prefix = container.Prefix };
+        }
+
+        /// <summary>A module container as a message names it: the container, or the names starting with a prefix.</summary>
+        public static string DescribeEntry(LogModuleContainer c) => c.Prefix ? $"the names starting with '{c.Name}'" : $"the container '{c.Name}'";
+
+        private const string ContainerNameProblem = "A container name (or name prefix): letters, digits, '_', '.' or '-', starting with a letter or digit, up to 128, " +
+                                                    "and not only the digits and letters a-f (that would also match container ids).";
 
         // === Declared kinds switched off on a type (#2118, part 5e) ===
 

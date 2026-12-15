@@ -260,6 +260,26 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Name { get; init; }
 
         public IReadOnlyList<LogTypeKindDto> Kinds { get; init; }
+
+        // The container a product of the type reads for the module when it lists none of its own (#2118, server 3.46.20);
+        // only beside a container category. Null or left out: the module keeps the default it has (a client that predates
+        // it); {} or a null name: the module has none.
+        public LogDefaultContainerDto DefaultContainer { get; init; }
+    }
+
+
+    /// <summary>The default container of a module of a product type (#2118, server 3.46.20).</summary>
+    public sealed record LogDefaultContainerDto
+    {
+        // A container name (or, with prefix, a name prefix), as a product's module container's. Null: no default (removes it).
+        public string Name { get; init; }
+
+        // True: every container whose name starts with name; false or left out: the container of that name.
+        public bool? Prefix { get; init; }
+
+        // When the type gave the default its name (UTC): set by the server when the name is added or changed, kept by every
+        // other write (switching prefix alone included). Answered only.
+        public DateTime? EnteredAt { get; init; }
     }
 
 
@@ -409,8 +429,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     {
         public string Module { get; init; }
 
-        // The containers the product lists for the module.
+        // The containers read for the module: the product lists them, or (server 3.46.20) the type's default container when
+        // the product lists none (SetBy "type").
         public IReadOnlyList<LogModuleContainerDto> Containers { get; init; }
+
+        // "product", "type" (the default from the type) or null (no containers) (#2118, server 3.46.20).
+        public string SetBy { get; init; }
+
+        // The type's default container of the module; null when none (#2118, server 3.46.20).
+        public LogDefaultContainerDto Default { get; init; }
 
         // The values of a module row's state: notSent (the type has no container category of the module, the product lists
         // no containers for it, every host is a Windows host, or the server sends it to no host), problem (a host refuses

@@ -33,6 +33,8 @@ namespace HSMServer.Core.ProductLogs
                 Prefix = c.Prefix,
                 EnteredTicks = c.EnteredAt.Ticks,
             })],
+            DefaultContainersSince = model.DefaultContainersSince.Count == 0 ? null
+                : [.. model.DefaultContainersSince.Select(s => new LogModuleSinceEntity { Module = s.Module, SinceTicks = s.Since.Ticks })],
             Revision = model.Revision,
         };
 
@@ -62,6 +64,8 @@ namespace HSMServer.Core.ProductLogs
                 Prefix = c.Prefix,
                 EnteredAt = new DateTime(c.EnteredTicks, DateTimeKind.Utc),
             })],
+            DefaultContainersSince = [.. (entity.DefaultContainersSince ?? []).Where(s => s is not null)
+                .Select(s => new LogModuleSince { Module = s.Module, Since = new DateTime(s.SinceTicks, DateTimeKind.Utc) })],
             Revision = entity.Revision,
         };
 
@@ -80,6 +84,9 @@ namespace HSMServer.Core.ProductLogs
                 Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
                 ContainerKinds = m.Kinds.Any(k => k.ReadsContainer)
                     ? [.. m.Kinds.Where(k => k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Parsing = k.Parsing })]
+                    : null,
+                DefaultContainer = m.DefaultContainer is { } container
+                    ? new LogDefaultContainerEntity { Name = container.Name, Prefix = container.Prefix, EnteredTicks = container.EnteredAt.Ticks }
                     : null,
             })],
             Parsings = type.Parsings.Count == 0 ? null : [.. type.Parsings.Select(p => new LogParsingEntity { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
@@ -103,6 +110,9 @@ namespace HSMServer.Core.ProductLogs
                 Kinds = [.. (m.Kinds ?? []).Where(k => k is not null).Select(k => new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing }),
                          .. (m.ContainerKinds ?? []).Where(k => k is not null)
                              .Select(k => new LogTypeKind { Name = k.Name, Parsing = k.Parsing, ReadsFrom = LogKindReadsFrom.Container })],
+                DefaultContainer = m.DefaultContainer is { } container
+                    ? new LogDefaultContainer { Name = container.Name, Prefix = container.Prefix, EnteredAt = new DateTime(container.EnteredTicks, DateTimeKind.Utc) }
+                    : null,
             })],
             Parsings = [.. (entity.Parsings ?? []).Where(p => p is not null).Select(p => new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. (entity.SwitchedOffKinds ?? []).Where(k => k is not null).Select(k => new LogSwitchedOffKind { Module = k.Module, Kind = k.Kind })],

@@ -143,6 +143,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 Name = m.Name,
                 Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing, ReadsFrom = KindReadsFrom[k.ReadsFrom] })],
+                DefaultContainer = ToDto(m.DefaultContainer),
             })],
             Parsings = [.. type.Parsings.Select(p => new LogParsingDto { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindDto { Module = k.Module, Kind = k.Kind })],
@@ -177,6 +178,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             EnteredAt = container.EnteredAt,
         };
 
+        public static LogDefaultContainerDto ToDto(LogDefaultContainer container) =>
+            container is null ? null : new() { Name = container.Name, Prefix = container.Prefix, EnteredAt = container.EnteredAt };
+
         // The time an entry was entered is the server's (LogModuleContainerDto.EnteredAt): not read. Null keeps the list.
         public static IReadOnlyList<LogModuleContainer> ToModel(IReadOnlyList<LogModuleContainerDto> containers) =>
             containers is null ? null : [.. containers.Select(c => c is null ? null : new LogModuleContainer { Module = c.Module, Name = c.Name, Prefix = c.Prefix ?? false })];
@@ -204,6 +208,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         ? LogKindReadsFrom.Files
                         : readsFrom,
                 })],
+                // The time a default was entered is the server's (LogDefaultContainerDto.EnteredAt): not read. Left out (null)
+                // keeps the module's default; {} (no name) removes it (ProductLogsService.SetTypeModules).
+                DefaultContainer = m.DefaultContainer is { } container ? new LogDefaultContainer { Name = container.Name, Prefix = container.Prefix ?? false } : null,
             })];
 
         public static IReadOnlyList<LogParsing> ToModel(IReadOnlyList<LogParsingDto> parsings) =>
