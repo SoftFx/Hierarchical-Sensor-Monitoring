@@ -331,6 +331,15 @@ function kindStateOnTree(state: (Pick<ModuleKindState, 'state' | 'detail'> & { h
 
 const MaxWhere = 5;
 
+// The states from worst to best, as the server orders them (ModuleLogState): the worst of several rows wins.
+const StateOrder = ['noKinds', 'notAllowed', 'problem', 'notSent', 'waiting', 'read'];
+
+function stateRank(state: string | null | undefined): number {
+    const rank = StateOrder.indexOf(state ?? '');
+
+    return rank < 0 ? StateOrder.length : rank;
+}
+
 // The base of a parsing name Override makes ("<module>-<kind>"): a parsing name is at most 64 characters, and
 // uniqueParsingName may add " <n>".
 const MaxMadeParsingName = 56;
@@ -421,8 +430,13 @@ function initProductTab(data: PageData): () => Promise<void> {
     // Why the product's type could not be read: the type's modules and categories are then unknown, not empty.
     let typeFailure: string | null = null;
     // A product is being read: its table is not on the page yet, and Save writes nothing (the draft of the product left
-    // must never be written to the one opening).
+    // must never be written to the one opening). The module card is inert meanwhile.
     let loading = false;
+    // The selection the page shows: every open(), choice of a product or reload, makes a new one. An answer or callback
+    // started under an older one is dropped, so a draft is only ever saved or kept by the selection that made it.
+    let generation = 0;
+    const moduleCard = rowsBody.closest<HTMLElement>('.card')!;
+    const addModule = byId<HTMLButtonElement>('plModAdd');
     let filled = false;
 
     byId('plModOpenLogs').appendChild(openLogsPlaceholder());
@@ -436,6 +450,13 @@ function initProductTab(data: PageData): () => Promise<void> {
 
     function isDirty(): boolean {
         return !dirtyNote.classList.contains('d-none');
+    }
+
+    // Nothing of the table is edited while a product is read, nor when its read failed.
+    function syncBusy(): void {
+        moduleCard.toggleAttribute('inert', loading);
+        moduleCard.setAttribute('aria-busy', loading ? 'true' : 'false');
+        addModule.disabled = loading || !answer;
     }
 
     // Removes a row a module reported (#2118) on the server, after asking: it is not part of the draft, and Save never
@@ -453,18 +474,20 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         const body = { module: row.module, host: row.host, expectedRevision: answer.revision };
         const keepDraft = isDirty();
+        const gen = generation;
 
         await whileSaving(pane, async () => {
             const result = await post<ProductLogs>('RemoveReportedModuleFolder', { productId: id }, body);
+
+            // Another selection was made meanwhile (another product, or this one read again): the draft this removal would
+            // keep is gone, so its answer changes nothing on the page.
+            if (gen !== generation)
+                return;
 
             if (failed(result)) {
                 reportFailure(pane, result, summary);
                 return;
             }
-
-            // Another product was opened meanwhile: its table is on the page now, and this product's draft is gone with it.
-            if (productId !== id)
-                return;
 
             await open(id, keepDraft ? result.data.revision : undefined);
         });
@@ -733,6 +756,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (rows.length === 0 && reported.length === 0 && !answer)
             rowsBody.appendChild(noteRow(loading ? 'Reading the product\u2026' : 'No module folder yet.', 4));
 
+        syncBusy();
+
         let sent = 0;
 
         rows.forEach((row, index) => {
@@ -857,8 +882,10 @@ function initProductTab(data: PageData): () => Promise<void> {
 
     // keepDraftAt: keep the unsaved administrator's rows, to be saved against this revision (after a reported row's removal).
     async function open(id: string | null, keepDraftAt?: number): Promise<void> {
+        const gen = ++generation;
         productId = id;
         loading = !!id;
+        syncBusy();
         show(summary, false);
 
         // The product left takes its draft with it: nothing of it stays to be saved while the next one is read.
@@ -883,13 +910,14 @@ function initProductTab(data: PageData): () => Promise<void> {
         advanced.href = `/ProductLogs?tab=products&product=${encodeURIComponent(id)}`;
 
         // The hosts card and the product's sources (with their states from the same hosts answer) are read beside the table.
-        const sourcesRead = Promise.all([loadShippingHosts(id, () => id === productId), get<ProductLogs>('Product', { productId: id })]);
+        const sourcesRead = Promise.all([loadShippingHosts(id, () => gen === generation), get<ProductLogs>('Product', { productId: id })]);
         const result = await get<ProductModuleLogs>('ProductModules', { productId: id });
         // The type's tree: which modules have file categories (and their masks) and a container category.
         const tree = !failed(result) && result.data.productType ? await get<ProductType>('ProductType', { name: result.data.productType }) : null;
         const [hosts, product] = await sourcesRead;
 
-        if (id !== productId)
+        // An answer of an older selection (A, then B, then A again) never lands on the newer one.
+        if (gen !== generation)
             return;
 
         groups = failed(product) ? null : sourceGroups(product.data, hosts);
@@ -897,6 +925,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         sourcesFailure = failed(product) ? product.message : null;
 
         loading = false;
+        syncBusy();
 
         if (failed(result)) {
             reportFailure(pane, result, summary);
@@ -934,7 +963,10 @@ function initProductTab(data: PageData): () => Promise<void> {
         render();
     }
 
-    byId('plModAdd').addEventListener('click', () => {
+    addModule.addEventListener('click', () => {
+        if (loading || !answer)
+            return;
+
         rows.push({ module: '', inType: false, added: true, fileKinds: [], containerKind: null, folder: '', showFolder: true,
             containers: null, def: null, containersEdited: false });
         markDirty(true);
@@ -949,12 +981,17 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (!productId || !answer || loading || answer.productId !== productId)
             return;
 
+        const gen = generation;
+
         const body = {
             modules: rows.filter(sendsFolder).map(r => ({ module: r.module.trim(), folder: r.folder.trim() })),
             containers: rows.flatMap(r => (r.containers ?? []).map(c => ({ module: r.module.trim(), name: c.name.trim(), prefix: c.prefix }))),
             expectedRevision: answer.revision,
         };
         const result = await post<unknown>('SetProductModules', { productId }, body);
+
+        if (gen !== generation)
+            return;
 
         if (failed(result)) {
             reportFailure(pane, result, summary);
@@ -984,6 +1021,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (isDirty() && !window.confirm('Setting the type drops the unsaved changes of the table. Go on?'))
             return;
 
+        const gen = generation;
+
         void whileSaving(typeEdit, async () => {
             const value = typeSelect.value || null;
             const result = await post<ProductLogs>('SetProductType', { productId: id }, { productType: value });
@@ -998,7 +1037,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             if (item)
                 item.productType = result.data.productType;
 
-            if (productId === id)
+            if (gen === generation)
                 await open(id);
         });
     });
@@ -1092,7 +1131,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
     // The category open in the card: one set here (indexes into the draft), or one an application declares (by name).
     let selected: { module: number; kind: number } | null = null;
     let selectedDeclared: { module: string; kind: string } | null = null;
-    let states: Map<string, ModuleLog> = new Map();
+    // The module rows of the product in "State of", by module: an administrator's row, or the rows its collectors reported.
+    let states: Map<string, ModuleLog[]> = new Map();
     // The module table of the product in "State of" (its folders, its containers with their states): the "On <product>"
     // lines of a category's card.
     let stateModules: ProductModuleLogs | null = null;
@@ -1243,7 +1283,6 @@ function initTypeTab(data: PageData): () => Promise<void> {
             modulesList.appendChild(el('li', { className: 'pl-tree-note', text: 'No module yet.' }));
 
         modules.forEach((module, m) => {
-            const state = states.get(module.name);
             const kinds = el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' });
             const declaredHere = [...declared.get(module.name)?.values() ?? []];
             const ownHere = ownGroups().get(module.name) ?? [];
@@ -1256,7 +1295,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 // A container category's state is its module's containers' (containerModules), a file category's its folder row's.
                 const kindState = readsContainer(kind)
                     ? stateModules?.containerModules?.find(c => c.module === module.name)?.kinds.find(s => s.kind === kind.name)
-                    : state?.kinds.find(s => s.kind === kind.name && s.origin !== 'application');
+                    : fileKindState(module.name, kind.name);
 
                 // The mark sits in the button, after the name, hidden from its accessible name.
                 const pickKind = button(kind.name || '(unnamed)', 'pl-tree-pick', () => pick({ module: m, kind: k }));
@@ -1474,6 +1513,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
         show(editor, !!kind);
         show(declaredView, !!declaredKind);
         show(ownView, own !== null);
+
+        // A card that is not shown keeps no fields: a removed source's error keys must not take another source's errors.
+        if (own === null)
+            clear(ownView);
+
         show(emptyNote, !kind && !declaredKind && own === null);
         showSaveBar();
 
@@ -1607,6 +1651,26 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const taken = rows.filter(r => r.state !== 'refused');
 
         return taken.some(r => !!r.host) ? taken.filter(r => !!r.host) : taken;
+    }
+
+    // The state of a file category on the tree: over the module's rows that are read (an administrator's row, else the
+    // reported rows readReported keeps, as the card's "On" line), the worst state wins and every host counts.
+    function fileKindState(moduleName: string, kindName: string): (Pick<ModuleKindState, 'state' | 'detail'> & { hosts: ModuleKindHost[] }) | undefined {
+        const rows = states.get(moduleName) ?? [];
+        const own = rows.filter(r => r.origin !== 'collector');
+        const active = own.length > 0 ? own : readReported(rows.filter(r => r.origin === 'collector'));
+        const found = active.map(r => r.kinds.find(s => s.kind === kindName && s.origin !== 'application')).filter((k): k is ModuleKindState => !!k);
+
+        if (found.length === 0)
+            return undefined;
+
+        const worst = found.reduce((a, b) => stateRank(b.state) < stateRank(a.state) ? b : a);
+
+        return {
+            state: worst.state,
+            detail: found.filter(k => k.state === worst.state).map(k => k.detail).filter(Boolean).join('; ') || null,
+            hosts: found.flatMap(k => k.hosts),
+        };
     }
 
     function renderAll(): void {
@@ -1890,9 +1954,19 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const named = outside.slice(0, MaxWhere).map(source => `${source.module || '-'} / ${source.logKind || source.kind}`).join(', ')
             + (outside.length > MaxWhere ? ` and ${outside.length - MaxWhere} more` : '');
         outsideModules.append(`The type also reads ${plural(outside.length, 'source')} outside its modules (${named}): see `,
-            el('a', { className: 'pl-small-link', text: 'Advanced settings', attrs: {
-                href: `/ProductLogs?tab=types&type=${encodeURIComponent(next.name)}&section=sources`, 'data-pl-outside-link': '' } }),
+            leaveLink('Advanced settings', `/ProductLogs?tab=types&type=${encodeURIComponent(next.name)}&section=sources`, { 'data-pl-outside-link': '' }),
             '.');
+    }
+
+    // A link that leaves the page: it asks first when the open type has unsaved changes.
+    function leaveLink(text: string, href: string, attrs: Record<string, string>): HTMLAnchorElement {
+        const link = el('a', { className: 'pl-small-link', text, attrs: { href, ...attrs } });
+        link.addEventListener('click', event => {
+            if (isDirty() && !window.confirm('The open type has unsaved changes. Leaving drops them. Go on?'))
+                event.preventDefault();
+        });
+
+        return link;
     }
 
     // "Applied on N of M products": the products of the type whose every host that ships their logs runs the configuration
@@ -1965,8 +2039,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 stateModules = result.data;
 
             for (const module of result.data.modules) {
-                if (productId && !states.has(module.module))
-                    states.set(module.module, module);
+                if (productId)
+                    states.set(module.module, [...states.get(module.module) ?? [], module]);
 
                 if (module.origin !== 'collector')
                     continue;

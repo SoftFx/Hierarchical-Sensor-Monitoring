@@ -36,7 +36,8 @@ export function joinPath(root: string, mask: string): string {
     const trimmed = root.trim();
     const windows = windowsFolder(trimmed);
     const sep = windows ? '\\' : '/';
-    const base = windows ? trimmed.replace(/\\+$/, '') : trimmed.replace(/\/+$/, '');
+    // A Windows folder may end with either separator (D:/Logs/ or D:\Logs\): both are trimmed before the join.
+    const base = windows ? trimmed.replace(/[\\/]+$/, '') : trimmed.replace(/\/+$/, '');
 
     return trimmed ? `${base}${sep}${maskFor(trimmed, mask)}` : maskFor(trimmed, mask);
 }
