@@ -105,7 +105,7 @@ namespace HSMServer.Core.ProductLogs.Host
     {
         /// <summary>Whether the host applied the configuration composed now for its platform, with or without <c>knownSources</c>.</summary>
         public bool IsCurrent(HostReportedState host) =>
-            host.Platform is { } platform && Compositions.TryGetValue(platform, out var composition) && composition.Configuration?.IsVersion(host.Version) == true;
+            host.Platform is { } platform && Compositions.TryGetValue(platform, out var composition) && composition.IsVersion(host.Version);
     }
 
 
@@ -309,7 +309,8 @@ namespace HSMServer.Core.ProductLogs.Host
             if (!key.IsValid(KeyPermissions.CanSendLogs, out _))
                 return NoConfiguration;
 
-            var composition = Get(key.ProductId, platform);
+            // The composition of the agent's version (#2118, server 3.46.19): with module containers only for one that takes them.
+            var composition = Get(key.ProductId, platform).For(platform, agentVersion);
 
             return composition.Outcome switch
             {
@@ -345,7 +346,7 @@ namespace HSMServer.Core.ProductLogs.Host
             if (!_store.IsOn)
                 return new(HostConfigurationAnswerStatus.NotFound, null, HostComposition.StoreOff.Reason);
 
-            var composition = Get(key.ProductId, platform, variant);
+            var composition = Get(key.ProductId, platform, variant).For(platform, agentVersion);
 
             switch (composition.Outcome)
             {
@@ -404,7 +405,7 @@ namespace HSMServer.Core.ProductLogs.Host
             if (product is not null)
             {
                 // A component id names the same source on every platform (it is made from the source's id).
-                var components = compositions.Values.SelectMany(c => c.Sources).Where(s => s.ComponentId is not null)
+                var components = compositions.Values.SelectMany(c => c.AllSources).Where(s => s.ComponentId is not null)
                     .GroupBy(s => s.ComponentId).ToDictionary(g => g.Key, g => g.First().SourceId);
                 var sensors = product.GetAllSensors().ToList();
 
@@ -418,7 +419,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     var reportedAt = value?.LastUpdateTime ?? DateTime.MinValue;
                     // Only a host that runs the current configuration is held to its components: a host still on an older one
                     // (its new one refused, or not fetched yet) reads what that one says, which the server no longer composes.
-                    var current = compositions.Values.Any(c => c.Outcome == HostCompositionOutcome.Composed && c.Version == version);
+                    var current = compositions.Values.Any(c => (c.Outcome == HostCompositionOutcome.Composed && c.Version == version) || c.ModuleContainers?.Configuration?.IsVersion(version) == true);
 
                     // What the host's last report says it reads (#2118): a source sensor stays in the tree after its source is
                     // gone (removed, renamed, a component id of an older server), with its last value. The agents post every
@@ -463,7 +464,9 @@ namespace HSMServer.Core.ProductLogs.Host
             {
                 var platform = PlatformOf(report.Version, compositions, states.Deliveries);
 
-                return ProductLogHosts.Of(host, report, platform is { } known ? [compositions[known]] : [.. compositions.Values], platform, shared, modules, at, now);
+                // The composition the agent runs: with module containers for one that takes them (#2118, server 3.46.19).
+                return ProductLogHosts.Of(host, report, [.. (platform is { } known ? [compositions[known]] : compositions.Values).Select(c => c.Of(report.Version))],
+                    platform, shared, modules, at, now);
             }
 
             var rows = states.Hosts.Select(h => Row(h.Name, h.Applied ? new(AgentLogReportKind.Applied, h.Version)
@@ -484,7 +487,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
 
                 var report = OtherProductsReport.Find(said.Value, product.DisplayName, names,
-                    v => additional.Value.Values.Any(c => c.Configuration?.IsVersion(v) == true) || states.Deliveries.Any(d => d.Version == v),
+                    v => additional.Value.Values.Any(c => c.IsVersion(v)) || states.Deliveries.Any(d => d.Version == v),
                     v => _deliveries.Values.Any(d => d.Version == v && d.ProductId != product.Id));
 
                 if (report is null)
@@ -536,7 +539,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return null;
 
             foreach (var (platform, composition) in compositions)
-                if (composition.Configuration?.IsVersion(version) == true)
+                if (composition.IsVersion(version))
                     return platform;
 
             return deliveries.Where(d => d.Version == version).OrderByDescending(d => d.At).Select(d => (HostPlatform?)d.Platform).FirstOrDefault();
@@ -578,10 +581,24 @@ namespace HSMServer.Core.ProductLogs.Host
             return input.Outcome switch
             {
                 ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The product's logs are not in use: it has no product type, log name or source of its own."),
-                ProductLogsOutcome.Ok => HostConfigurationComposer.Compose(input.Value, _store, _secrets, _versionKey, platform, HostNaming.For(variant, productId)),
+                ProductLogsOutcome.Ok => ComposeForEveryAgent(input.Value, platform, HostNaming.For(variant, productId)),
                 ProductLogsOutcome.NotFound => HostComposition.Nothing("The product is unknown."),
                 _ => HostComposition.Refuse(input.Message),
             };
+        }
+
+        // The configuration of the agents that do not take module containers is composed from the sources of 3.46.18, byte for
+        // byte as before them; on Linux, a product with module container sources also gets the one with them, served to the
+        // agents that take them (#2118, server 3.46.19, HostConfiguration.TakesModuleContainers).
+        private HostComposition ComposeForEveryAgent(HostLogInput input, HostPlatform platform, HostNaming naming)
+        {
+            var older = input.SourcesForOlderAgents is { } sources ? input with { Sources = sources, SourcesForOlderAgents = null } : input;
+            var composition = HostConfigurationComposer.Compose(older, _store, _secrets, _versionKey, platform, naming);
+
+            if (input.SourcesForOlderAgents is null || platform != HostPlatform.Linux)
+                return composition;
+
+            return composition with { ModuleContainers = HostConfigurationComposer.Compose(input, _store, _secrets, _versionKey, platform, naming) };
         }
 
         // The product's tag when an older product has it (HostNaming.IsTakenByAnOlderProduct), null otherwise.

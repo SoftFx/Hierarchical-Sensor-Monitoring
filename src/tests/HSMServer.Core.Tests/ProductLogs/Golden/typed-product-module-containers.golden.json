@@ -971,9 +971,6 @@ source convention:root Folder src-root source-root.json fromType=False skipped=
 source convention:containers Containers src-containers source-containers.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
 source module:api/info Folder src-module-api-info-f6a5a211 source-module-api-info-f6a5a211.json fromType=False skipped=A Linux folder: read by Linux agents.
 source module:api/errors Folder src-module-api-errors-d8e8a20f source-module-api-errors-d8e8a20f.json fromType=False skipped=A Linux folder: read by Linux agents.
-source container:api/out Containers src-container-api-out-8ea92975 source-container-api-out-8ea92975.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
-source container:worker/audit Containers src-container-worker-audit-7684d638 source-container-worker-audit-7684d638.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
-source container:db/out Containers src-container-db-out-9bc9acff source-container-db-out-9bc9acff.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
 source module:worker@host-1/main Folder src-module-worker-host-1-main-bc45823b source-module-worker-host-1-main-bc45823b.json fromType=False skipped=A Linux folder: read by Linux agents.
 source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=A Linux folder: read by Linux agents.
 {
@@ -1117,9 +1114,6 @@ source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc
     "short_user"
   ],
   "knownSources": [
-    "src-container-api-out-8ea92975",
-    "src-container-db-out-9bc9acff",
-    "src-container-worker-audit-7684d638",
     "src-containers",
     "src-module-api-errors-d8e8a20f",
     "src-module-api-info-f6a5a211",
@@ -1132,8 +1126,5 @@ source convention:root Folder <tag>-src-root <tag>-source-root.json fromType=Fal
 source convention:containers Containers <tag>-src-containers <tag>-source-containers.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
 source module:api/info Folder <tag>-src-module-api-info-f6a5a211 <tag>-source-module-api-info-f6a5a211.json fromType=False skipped=A Linux folder: read by Linux agents.
 source module:api/errors Folder <tag>-src-module-api-errors-d8e8a20f <tag>-source-module-api-errors-d8e8a20f.json fromType=False skipped=A Linux folder: read by Linux agents.
-source container:api/out Containers <tag>-src-container-api-out-8ea92975 <tag>-source-container-api-out-8ea92975.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
-source container:worker/audit Containers <tag>-src-container-worker-audit-7684d638 <tag>-source-container-worker-audit-7684d638.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
-source container:db/out Containers <tag>-src-container-db-out-9bc9acff <tag>-source-container-db-out-9bc9acff.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
 source module:worker@host-1/main Folder <tag>-src-module-worker-host-1-main-bc45823b <tag>-source-module-worker-host-1-main-bc45823b.json fromType=False skipped=A Linux folder: read by Linux agents.
 source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6c7acdc <tag>-source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=A Linux folder: read by Linux agents.

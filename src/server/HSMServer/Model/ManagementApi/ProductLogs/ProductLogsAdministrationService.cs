@@ -338,7 +338,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                     foreach (var host in states.Hosts)
                     {
-                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
+                        // The composition the host runs: with module containers for an agent that takes them (#2118, server 3.46.19).
+                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found.Of(host.Version) : null;
                         // Either version of the configuration (with or without knownSources, #2102) is the current one.
                         var current = states.IsCurrent(host);
 

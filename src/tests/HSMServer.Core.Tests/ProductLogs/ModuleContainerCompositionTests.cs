@@ -560,5 +560,161 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ModuleLogState.NotSent, states[0].State);
             Assert.Equal("The log store has no storage class.", states[0].Detail);
         }
+
+        // === Findings of the review (#2118, server 3.46.19) ===
+
+        // Hosts with the configuration's version given, for the gate's states.
+        private static HostLogStates StatesOf(HostComposition linux, params (string Host, string Version, HostPlatform? Platform)[] hosts) =>
+            new(Guid.Empty, new Dictionary<HostPlatform, HostComposition> { [HostPlatform.Linux] = linux }, [],
+                [.. hosts.Select(h => new HostReportedState(h.Host, h.Version, true, null, null, SensorStatus.Ok, DateTime.UtcNow, [], h.Platform))]);
+
+        // The composition of the agents before 0.18.18 with the one of newer agents beside it, as the service makes them.
+        private static HostComposition Gated(LogProductType type, LogModel product) =>
+            Compose(type, product with { ModuleContainers = [] }) with { ModuleContainers = Compose(type, product) };
+
+        // The gate: a host that applied the configuration without the module's containers runs an older agent (a problem
+        // naming the version it needs); without any host on either, the containers are sent to newer agents only (not sent);
+        // a host on the newer configuration that has not reported the source yet is waited for.
+        [Fact]
+        public void TheGate_AnOlderAgentIsAProblem_NoHostIsNotSent_ANewerOneIsWaitedFor()
+        {
+            var type = Type();
+            var product = Product();
+            var gated = Gated(type, product);
+
+            var older = ModuleLogStates.OfContainers(product, type, StatesOf(gated, ("host-1", gated.Configuration.Version, HostPlatform.Linux)));
+            Assert.Equal(ModuleLogState.Problem, older[0].State);
+            Assert.Equal($"host-1: out: {ModuleLogStates.NeedsAgent}", older[0].Detail);
+            Assert.Contains("0.18.18", older[0].Detail);
+            Assert.Equal("needs agent", Assert.Single(older[0].Kinds[0].Hosts).State);
+            Assert.Equal(gated.ModuleContainers.Sources.Single(s => s.SourceId == "container:api/out").ComponentId, older[0].Kinds[0].ComponentId);
+
+            var none = ModuleLogStates.OfContainers(product, type, StatesOf(gated));
+            Assert.Equal(ModuleLogState.NotSent, none[0].State);
+            Assert.Equal($"out: {ModuleLogStates.SentToNewerAgentsOnly}", none[0].Detail);
+
+            var newer = ModuleLogStates.OfContainers(product, type, StatesOf(gated, ("host-1", gated.ModuleContainers.Configuration.Version, HostPlatform.Linux)));
+            Assert.Equal(ModuleLogState.Waiting, newer[0].State);
+        }
+
+        // Finding 4: an agent of another product that applied its whole configuration says nothing of this source (a claim
+        // of another product would be said per source in its own tree): not known, waited for, never "read".
+        // Finding 5: such an agent refusing a folder of the product says nothing of the containers' source either.
+        [Fact]
+        public void AnAgentOfAnotherProduct_NeitherReadsNorFailsTheContainers_OnItsWholeReport()
+        {
+            var type = Type();
+            var product = Product();
+            var composition = Compose(type, product);
+
+            ProductLogHost Shared(ProductLogHostState state, params string[] refused) =>
+                new("host-2", state, "text of the host", DateTime.UtcNow, false, HostPlatform.Linux, true, refused);
+
+            var applied = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Applied)]);
+            Assert.Equal(ModuleLogState.Waiting, applied[0].State);
+            Assert.Contains(ModuleLogStates.SharedHostNotKnown, applied[0].Detail);
+            Assert.Equal("not known", Assert.Single(applied[0].Kinds[0].Hosts).State);
+
+            var folderRefused = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused, "/srv/shop/api/logs")]);
+            Assert.Equal(ModuleLogState.Waiting, folderRefused[0].State);
+
+            var refused = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused)]);
+            Assert.Equal(ModuleLogState.Problem, refused[0].State);
+        }
+
+        // Finding 6: a host whose platform is not known is not a Windows host.
+        [Fact]
+        public void AWindowsHostBesideAHostOfUnknownPlatform_IsNotWindowsOnly()
+        {
+            var type = Type();
+            var product = Product();
+            var states = ModuleLogStates.OfContainers(product, type, States(Compose(type, product), null,
+                ("win-1", null, null, null, HostPlatform.Windows), ("host-1", null, null, null, null)));
+
+            Assert.Equal(ModuleLogState.Waiting, states[0].State);
+        }
+
+        // Finding 7: leaving a module's exact names out of another source must not push that source's stamp past the
+        // agents' VRL limit. The other source is never displaced: the module's container source is not sent, with the
+        // reason, the other source keeps reading the container as it did, and the module's state is a problem.
+        [Fact]
+        public void AnExclusionThatWouldMakeAnotherSourceRefused_LeavesItAsItWas_AndTheModulesSourceIsAProblem()
+        {
+            var images = Enumerable.Range(0, 870).Select(i => $"registry.example/shop/image-{i:D4}-{new string('x', 36)}").ToArray();
+            var other = Containers("shop", ["shop-"]) with { ExcludeImages = images };
+            var exact = Enumerable.Range(0, 40).Select(i => new LogModuleContainer { Module = "api", Name = $"shop-api-{i:D2}-{new string('y', 40)}" }).ToArray();
+            var product = Product(exact);
+
+            var alone = ComposeWithOthers(Product() with { ModuleContainers = [] }, ["gateway-"], other);
+            var stamp = StampOf(alone, "shop");
+            Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(stamp), HostConfigurationSchema.MaxVrlBytes - 3000, HostConfigurationSchema.MaxVrlBytes);
+
+            var composition = ComposeWithOthers(product, ["gateway-"], other);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+            Assert.True(Entry(composition, "shop").Included);
+            Assert.Equal(SpecOf(alone, "shop").ToJsonString(), SpecOf(composition, "shop").ToJsonString());
+
+            var api = Entry(composition, "container:api/out");
+            Assert.StartsWith(HostConfigurationComposer.ModuleContainersNotSent + "api'", api.Skipped);
+            Assert.Contains("'shop'", api.Skipped);
+            Assert.DoesNotContain(composition.Configuration.Files, f => f.Name == api.FileName);
+            Assert.Contains(api.ComponentId, composition.Configuration.KnownSources);
+            Assert.DoesNotContain(api.ComponentId, string.Join(" ", MaskInputsOfContainers(composition)));
+
+            var state = ModuleLogStates.OfContainers(product, Type(), States(composition))[0];
+            Assert.Equal(ModuleLogState.Problem, state.State);
+            Assert.Contains(api.Skipped, state.Detail);
+        }
+
+        // Finding 8: every container source feeds one transform of at most 256 inputs. The module container sources past
+        // it are not sent, with the reason, and the rest is composed (not refused); the module's state is a problem.
+        [Fact]
+        public void ModuleContainerSourcesPastTheInputsOfTheContainersTransform_AreNotSent_AndTheRestIsComposed()
+        {
+            var others = Enumerable.Range(0, HostConfigurationSchema.MaxComponents - 2).Select(i => Containers($"c{i:D3}", [$"other-{i:D3}-"])).ToArray();
+            var composition = ComposeWithOthers(Product(), ["gateway-"], others);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+            Assert.Equal(HostConfigurationSchema.MaxComponents, MaskInputsOfContainers(composition).Count);
+
+            // 254 + the convention + api: worker and jobs are past it.
+            Assert.True(Entry(composition, "container:api/out").Included);
+
+            foreach (var (id, module) in new[] { ("container:worker/main", "worker"), ("container:jobs/run", "jobs") })
+            {
+                var entry = Entry(composition, id);
+                Assert.Equal(HostConfigurationComposer.ModuleContainersPastInputs(
+                    ProductLogsService.ModuleContainerSources(Product(), Type()).Single(s => s.Source.Id == id).ModuleContainer), entry.Skipped);
+                Assert.StartsWith(HostConfigurationComposer.ModuleContainersNotSent + module, entry.Skipped);
+            }
+
+            var states = ModuleLogStates.OfContainers(Product(), Type(), States(composition));
+            Assert.Equal(ModuleLogState.Problem, states.Single(s => s.Module == "worker").State);
+            Assert.Contains("at most 256", states.Single(s => s.Module == "worker").Detail);
+        }
+
+        // Finding 8, at write time: a write that would give a product more container sources than the transform takes is
+        // refused; one that does not add to them is taken.
+        [Fact]
+        public void AWriteOverTheInputsOfTheContainersTransform_IsRefused()
+        {
+            var type = Type();
+            var many = Product() with { Sources = [.. Enumerable.Range(0, HostConfigurationSchema.MaxComponents - 3).Select(i => Containers($"c{i:D3}", [$"other-{i:D3}-"]))] };
+            var none = many with { ModuleContainers = [] };
+
+            // 253 own + the convention + 3 module container sources.
+            Assert.Equal(HostConfigurationSchema.MaxComponents + 1, ProductLogsService.ContainerSourceCount(many, type));
+            Assert.Contains("at most 256", ProductLogsService.ContainerSourcesProblem(none, type, many, type));
+            Assert.Contains("at most 256", ProductLogsService.AdministratorSourcesProblem(none, type, many, type));
+            Assert.Null(ProductLogsService.ContainerSourcesProblem(many, type, many, type));
+            Assert.Null(ProductLogsService.ContainerSourcesProblem(none, type, many with { ModuleContainers = [many.ModuleContainers[0]] }, type));
+        }
+
+        private static IReadOnlyList<string> MaskInputsOfContainers(HostComposition composition) =>
+            [.. ModuleFolderPathTests.Transforms(composition, HostConfigurationComposer.PipelineFile)[$"{HostConfigurationComposer.IdPrefix}ctr_mask"]!["inputs"]!.AsArray()
+                .Select(n => (string)n)];
     }
 }

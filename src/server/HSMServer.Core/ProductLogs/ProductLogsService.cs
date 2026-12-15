@@ -407,6 +407,9 @@ namespace HSMServer.Core.ProductLogs
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid("sources", [.. conflicts]);
 
+                if (ContainerSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooManyContainers)
+                    return ProductLogsResult<ProductLogsView>.Invalid("sources", $"The sources are refused: {tooManyContainers}.");
+
                 return SaveSources(product, next, initiator, SourceChanges(current.Sources, normalized, current.DisabledTypeSourceIds, disabled));
             }
         }
@@ -1119,6 +1122,12 @@ namespace HSMServer.Core.ProductLogs
                 if (conflicts.Count > 0)
                     return ProductLogsResult<LogProductType>.Invalid("sources", [.. conflicts.Take(20)]);
 
+                var tooManyContainers = ModelsOfType(name).Select(product => ContainerSourcesProblem(product, current, product, next) is { } problem
+                    ? $"Product '{NameOf(product)}': {problem}." : null).Where(p => p is not null).Take(20).ToList();
+
+                if (tooManyContainers.Count > 0)
+                    return ProductLogsResult<LogProductType>.Invalid("sources", [.. tooManyContainers]);
+
                 return SaveTypeSources(next, initiator, SourceChanges(current.Sources, normalized, [], []), rulesChanged: false);
             }
         }
@@ -1511,8 +1520,12 @@ namespace HSMServer.Core.ProductLogs
                 var switchedOff = type is null ? [] : type.Sources.Where(s => model.DisabledTypeSourceIds.Contains(s.Id)).Select(s => s.Id)
                     .Concat(SwitchedOffDeclaredSourceIds(model, type)).ToList();
 
+                // The sources of an agent that does not take module containers (#2118, server 3.46.19): those of 3.46.18.
+                var sources = EffectiveSources(model);
+                var older = sources.Any(s => s.ModuleContainer is not null) ? EffectiveSources(model, moduleContainers: false) : null;
+
                 return ProductLogsResult<Host.HostLogInput>.Ok(new Host.HostLogInput(product.Id, product.DisplayName, model.ProductType, TenantOf(product),
-                    EffectiveSources(model), new LogRuleSet(_globalMasking, type is null ? [] : [type]), switchedOff));
+                    sources, new LogRuleSet(_globalMasking, type is null ? [] : [type]), switchedOff) { SourcesForOlderAgents = older });
             }
         }
 
@@ -1888,7 +1901,7 @@ namespace HSMServer.Core.ProductLogs
             };
         }
 
-        private IReadOnlyList<EffectiveLogSource> EffectiveSources(ProductLogs model, LogProductType typeOverride = null)
+        private IReadOnlyList<EffectiveLogSource> EffectiveSources(ProductLogs model, LogProductType typeOverride = null, bool moduleContainers = true)
         {
             var result = new List<EffectiveLogSource>();
             var own = model.Sources;
@@ -1909,7 +1922,7 @@ namespace HSMServer.Core.ProductLogs
                 result.AddRange(type.Sources.Where(s => !model.DisabledTypeSourceIds.Contains(s.Id) && !own.Any(o => o.Id == s.Id))
                     .Select(s => new EffectiveLogSource(s, true, false)));
 
-            result.AddRange(ModuleSources(model, type));
+            result.AddRange(ModuleSources(model, type, containers: moduleContainers));
 
             return result;
         }
@@ -1926,8 +1939,10 @@ namespace HSMServer.Core.ProductLogs
         /// is not refused for the reported rows (<see cref="AdministratorSourcesProblem"/>), so the total can pass it; the
         /// rows cut are shown as not sent (<see cref="ModuleSourcesOverCap"/>).
         /// </summary>
-        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null) =>
-            AllModuleSources(model, type, taken).Take(ProductLogsValidator.MaxKinds).ToList();
+        /// <paramref name="containers"/>: false for the sources an agent that does not take module containers gets
+        /// (<see cref="Host.HostConfiguration.TakesModuleContainers"/>): the enumeration of server 3.46.18, the cap included.
+        public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null, bool containers = true) =>
+            AllModuleSources(model, type, taken, containers).Take(ProductLogsValidator.MaxKinds).ToList();
 
         /// <summary>
         /// The ids of the module sources past <see cref="ProductLogsValidator.MaxKinds"/>, not generated (#2118, part 4): the
@@ -1976,7 +1991,38 @@ namespace HSMServer.Core.ProductLogs
         /// the rows cut are shown not sent.
         /// </summary>
         public static string AdministratorSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType) =>
-            ModuleSourcesProblem(AdministratorRowsOf(current), currentType, AdministratorRowsOf(next), nextType);
+            ModuleSourcesProblem(AdministratorRowsOf(current), currentType, AdministratorRowsOf(next), nextType) ??
+            ContainerSourcesProblem(current, currentType, next, nextType);
+
+        /// <summary>
+        /// Why a write is refused for the product's container sources, or null (#2118, server 3.46.19): every container
+        /// source of a host configuration feeds one transform, which takes at most
+        /// <see cref="Host.HostConfigurationSchema.MaxComponents"/> inputs, so the product's own container sources, its
+        /// type's, the containers convention and one per module's containers are at most that many together. A write that
+        /// does not add to them is taken; past it (a write before this check) the composition leaves out the module
+        /// container sources past it and shows them as a problem.
+        /// </summary>
+        public static string ContainerSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
+        {
+            var after = ContainerSourceCount(next, nextType);
+
+            return after > Host.HostConfigurationSchema.MaxComponents && after > ContainerSourceCount(current, currentType)
+                ? $"the product would read {after} container sources (its own, its type's, the containers convention and one per module's containers together), at most {Host.HostConfigurationSchema.MaxComponents}"
+                : null;
+        }
+
+        // The container sources a composition of the product can hold: its own, its type's it did not switch off, the
+        // containers convention (when not among its own) and its module container sources under the cap.
+        internal static int ContainerSourceCount(ProductLogs model, LogProductType type)
+        {
+            var own = model.Sources;
+            var count = own.Count(s => s.Kind == LogSourceKind.Containers && s.Enabled) + (own.Any(s => s.Id == LogSource.ConventionContainersId) ? 0 : 1);
+
+            if (type is not null)
+                count += type.Sources.Count(s => s.Kind == LogSourceKind.Containers && s.Enabled && !model.DisabledTypeSourceIds.Contains(s.Id) && !own.Any(o => o.Id == s.Id));
+
+            return count + ModuleSources(model, type).Count(s => s.ModuleContainer is not null);
+        }
 
         private static ProductLogs AdministratorRowsOf(ProductLogs model) =>
             model with { ModuleFolders = model.ModuleFolders.Where(row => !row.IsReported).ToList() };
@@ -1986,7 +2032,8 @@ namespace HSMServer.Core.ProductLogs
 
         // Every module source the product has, in the table's order: those generated (the first MaxKinds) and those cut. An
         // id taken (by default, one a source of the product or its type holds) is left out.
-        private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
+        private static IEnumerable<EffectiveLogSource> AllModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null,
+            bool containers = true)
         {
             if (!ReadsModules(model, type))
                 yield break;
@@ -1996,7 +2043,7 @@ namespace HSMServer.Core.ProductLogs
             // The module containers (#2118, server 3.46.19) are an administrator's entries: their sources come after the
             // administrator's rows of the table and before the rows collectors reported, so under the cap they are cut only
             // after those. A product without module containers enumerates exactly as before.
-            var containersListed = false;
+            var containersListed = !containers;
 
             foreach (var row in RowsRead(model))
             {

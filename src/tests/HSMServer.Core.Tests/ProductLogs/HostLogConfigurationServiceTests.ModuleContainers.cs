@@ -37,39 +37,58 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         // The same product with containers listed for its modules and container categories in its type (one beside the
         // file categories of a module with a folder, one beside a module's reported folder whose declared kind has the
-        // category's name, one alone in a module without a folder), from server 3.46.19: one docker_logs source per module is
-        // added, and every other file of every platform and answer is composed exactly as the server of 3.46.17 composed it
-        // (only pipeline.json changes, by the containers' chain), so the hosts keep the folder sources' versions and read
-        // positions. The new sources are pinned by a golden file of their own.
+        // category's name, one alone in a module without a folder), from server 3.46.19. An agent that does not take module
+        // containers (Linux before 0.18.18, any Windows agent, one that sends no version) gets exactly what the server of
+        // 3.46.17 composed, every platform and answer, byte for byte. A Linux agent 0.18.18 or later gets one docker_logs
+        // source per module added, and every other file composed as before (only pipeline.json changes, by the containers'
+        // chain), so the hosts keep the folder sources' versions and read positions. The new sources are pinned by a golden
+        // file of their own.
         [Fact]
-        public async Task ModuleContainersAndContainerCategories_AddTheirSources_AndLeaveEveryOtherFileAsItWas()
+        public async Task ModuleContainersAndContainerCategories_AddTheirSources_ForNewerAgentsOnly_AndLeaveEveryOtherFileAsItWas()
         {
             var (logs, hosts) = CreateServices();
             var (type, product) = await ProductWithModuleFoldersAsync(logs);
             var before = Compositions(hosts, product);
+            var golden = File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n");
 
-            Assert.Equal(File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n"), Snapshot(hosts, product, type));
+            Assert.Equal(golden, Snapshot(hosts, product, type));
 
             AddModuleContainers(logs, type, product);
 
-            var snapshot = Snapshot(hosts, product, type);
+            // The agents of today: as before, whatever version they send short of 0.18.18.
+            foreach (var older in new[] { null, "", "x", "0.18.17", "0.9.9" })
+                Assert.Equal(golden, Snapshot(hosts, product, type, older));
+
+            var snapshot = Snapshot(hosts, product, type, NewerAgent);
             var path = Path.Combine(GoldenFolder(), ModuleContainersGolden);
 
             if (Environment.GetEnvironmentVariable("HSM_WRITE_PRODUCT_LOGS_GOLDEN") == "1")
                 File.WriteAllText(path, snapshot);
 
             Assert.Equal(File.ReadAllText(path).ReplaceLineEndings("\n"), snapshot);
+            Assert.Equal(snapshot, Snapshot(hosts, product, type, "0.19.0"));
 
-            foreach (var (key, composition) in Compositions(hosts, product))
+            foreach (var (key, all) in Compositions(hosts, product))
             {
                 var old = before[key];
+                var composition = all.For(key.Item1, NewerAgent);
 
-                // Linux: one source per module with a category and containers; Windows: the same, skipped with the reason.
+                if (key.Item1 == HostPlatform.Windows)
+                {
+                    Assert.Null(all.ModuleContainers);
+                    continue;
+                }
+
+                // Linux: one source per module with a category and containers.
                 var added = composition.Sources.Where(s => s.ModuleContainer).ToList();
                 Assert.Equal(["container:api/out", "container:worker/audit", "container:db/out"], added.Select(s => s.SourceId));
-                Assert.All(added, s => Assert.Equal(key.Item1 == HostPlatform.Windows, s.Skipped is not null));
+                Assert.All(added, s => Assert.Null(s.Skipped));
                 Assert.Equal(old.Sources, composition.Sources.Where(s => !s.ModuleContainer));
                 Assert.Equal(old.Outcome, composition.Outcome);
+
+                // Both versions are the product's: a host on either is on its current configuration.
+                Assert.True(all.IsVersion(composition.Version));
+                Assert.True(all.IsVersion(all.Version));
 
                 if (old.Configuration is null)
                     continue;
@@ -77,6 +96,44 @@ namespace HSMServer.Core.Tests.ProductLogs
                 foreach (var file in old.Configuration.Files.Where(f => !f.Name.EndsWith(HostConfigurationComposer.PipelineFile, StringComparison.Ordinal)))
                     Assert.Equal(file.Spec.ToJsonString(), composition.Configuration.Files.Single(f => f.Name == file.Name).Spec.ToJsonString());
             }
+        }
+
+        private static readonly string NewerAgent = HostConfiguration.ModuleContainersSinceLinux.ToString();
+
+        // The gate (#2118, server 3.46.19): what an agent is served and told to fetch follows its version. A Linux agent
+        // before 0.18.18, a Windows agent and one that sends no version get the configuration without the module's
+        // containers; a Linux agent from 0.18.18 the one with them, under its own version, and the delivery records it.
+        [Fact]
+        public async Task OnlyALinuxAgentFrom01818_IsServedAndToldTheConfigurationWithModuleContainers()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var key = AddKey(product, LogKey);
+
+            HostConfiguration Served(HostPlatform platform, string agent)
+            {
+                var answer = hosts.Serve(key.Id.ToString(), "10.0.0.1", platform, agent);
+                Assert.Equal(HostConfigurationAnswerStatus.Ok, answer.Status);
+                Assert.Equal(answer.Configuration.VersionFor(answer.KnownSources), hosts.DirectiveFor(key, platform, agent));
+                return answer.Configuration;
+            }
+
+            bool HasContainers(HostConfiguration configuration) => configuration.Files.Any(f => f.Name.StartsWith("source-container-", StringComparison.Ordinal));
+
+            foreach (var older in new[] { null, "0.18.17", "0.18.3", "garbage" })
+                Assert.False(HasContainers(Served(HostPlatform.Linux, older)));
+
+            Assert.False(HasContainers(Served(HostPlatform.Windows, "0.9.9")));
+            Assert.False(HasContainers(Served(HostPlatform.Windows, "1.0.0")));
+
+            var olderVersion = Served(HostPlatform.Linux, "0.18.17").Version;
+            var newer = Served(HostPlatform.Linux, NewerAgent);
+            Assert.True(HasContainers(newer));
+            Assert.NotEqual(olderVersion, newer.Version);
+            Assert.Null(HostConfigurationSchema.Check(newer));
+
+            Assert.Contains(hosts.GetStates(product.Id).Deliveries, d => d.Version == newer.VersionFor(true));
         }
 
         // Containers listed for modules whose type has no container category compose nothing: the 3.46.17 golden as it is.

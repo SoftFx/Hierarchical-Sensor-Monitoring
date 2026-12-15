@@ -131,14 +131,15 @@ namespace HSMServer.Core.Tests.ProductLogs
         // Every platform and answer of a product, as text: outcome, reason, per-source entries and the configuration without
         // its versions and secret values. The product's and the type's names, the product's id and its tag are replaced, as
         // they are new in every run.
-        private static string Snapshot(HostLogConfigurationService hosts, HSMServer.Core.Model.ProductModel product, string type)
+        // agentVersion: the agent the compositions are for (#2118, server 3.46.19: module containers from Linux agent 0.18.18).
+        private static string Snapshot(HostLogConfigurationService hosts, HSMServer.Core.Model.ProductModel product, string type, string agentVersion = null)
         {
             var text = new StringBuilder();
 
             foreach (var platform in new[] { HostPlatform.Linux, HostPlatform.Windows })
                 foreach (var variant in new[] { HostConfigurationVariant.Own, HostConfigurationVariant.Additional })
                 {
-                    var composition = hosts.Get(product.Id, platform, variant);
+                    var composition = hosts.Get(product.Id, platform, variant).For(platform, agentVersion);
 
                     text.Append($"== {platform} {variant}: {composition.Outcome} {composition.Reason}\n");
 

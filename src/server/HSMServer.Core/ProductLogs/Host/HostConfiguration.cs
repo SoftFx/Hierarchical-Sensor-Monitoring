@@ -64,6 +64,19 @@ namespace HSMServer.Core.ProductLogs.Host
             return version >= (platform == HostPlatform.Windows ? KnownSourcesSinceWindows : KnownSourcesSinceLinux);
         }
 
+        /// <summary>
+        /// Whether the agent gets the sources of a product's module containers (#2118, server 3.46.19): the Linux agent from
+        /// <see cref="ModuleContainersSinceLinux"/>, the one that decides which product reads a container listed twice
+        /// (first listed) and keeps exact names exact in its claims. An older agent, a Windows agent (no containers), and one
+        /// that sends no version or one that does not parse get the configuration of 3.46.18, without them.
+        /// </summary>
+        public static bool TakesModuleContainers(HostPlatform platform, string agentVersion) =>
+            platform == HostPlatform.Linux && !string.IsNullOrEmpty(agentVersion) && System.Version.TryParse(agentVersion, out var version) &&
+            version >= ModuleContainersSinceLinux;
+
+        /// <summary>The first Linux agent that gets the sources of module containers (<see cref="TakesModuleContainers"/>).</summary>
+        public static readonly System.Version ModuleContainersSinceLinux = new(0, 18, 18);
+
         private static readonly System.Version KnownSourcesSinceLinux = new(0, 18, 3);
         private static readonly System.Version KnownSourcesSinceWindows = new(0, 9, 3);
 
@@ -143,5 +156,25 @@ namespace HSMServer.Core.ProductLogs.Host
         public static HostComposition Nothing(string reason) => new(HostCompositionOutcome.NothingToSend, null, reason, []);
 
         public string Version => Configuration?.Version;
+
+        /// <summary>
+        /// The composition for agents that take module containers (#2118, server 3.46.19,
+        /// <see cref="HostConfiguration.TakesModuleContainers"/>), with the product's module container sources; null when the
+        /// product has none or the platform is not Linux. This composition is what every other agent gets, as of 3.46.18.
+        /// </summary>
+        public HostComposition ModuleContainers { get; init; }
+
+        /// <summary>The composition an agent of the platform and version gets.</summary>
+        public HostComposition For(HostPlatform platform, string agentVersion) =>
+            ModuleContainers is { } taken && HostConfiguration.TakesModuleContainers(platform, agentVersion) ? taken : this;
+
+        /// <summary>The composition whose configuration has <paramref name="version"/> (with or without knownSources), else this one.</summary>
+        public HostComposition Of(string version) => ModuleContainers?.Configuration?.IsVersion(version) == true ? ModuleContainers : this;
+
+        /// <summary>Whether <paramref name="version"/> is of this configuration or of the one for agents that take module containers.</summary>
+        public bool IsVersion(string version) => Configuration?.IsVersion(version) == true || ModuleContainers?.Configuration?.IsVersion(version) == true;
+
+        /// <summary>The sources of both compositions: those of this one, then the module container sources of the other.</summary>
+        public IEnumerable<HostSourceEntry> AllSources => ModuleContainers is { } taken ? Sources.Concat(taken.Sources.Where(s => s.ModuleContainer)) : Sources;
     }
 }

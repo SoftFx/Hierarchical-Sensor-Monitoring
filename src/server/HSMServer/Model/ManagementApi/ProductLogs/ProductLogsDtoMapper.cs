@@ -410,7 +410,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Version = p.Value.Version,
                     Reason = p.Value.Reason,
                     Files = p.Value.Configuration?.Files.Select(f => new ProductLogHostFileDto { Name = f.Name, Version = f.Version }).ToList() ?? [],
-                    Sources = [.. p.Value.Sources.Select(s => new ProductLogHostSourceDto
+                    // The module container sources too (#2118, server 3.46.19): composed for the agents that take them.
+                    Sources = [.. p.Value.AllSources.Select(s => new ProductLogHostSourceDto
                     {
                         SourceId = s.SourceId,
                         Kind = SourceKinds[s.Kind],

@@ -167,7 +167,7 @@ namespace HSMServer.Controllers
         /// the containers of the product's modules, each a module, a container name and prefix (every container whose name
         /// starts with it; default: that name only); one container is read for one module (the same name twice, or a prefix
         /// covering another entry's name, is refused, 422); enteredAt is the server's; left out, they are kept; an empty list
-        /// removes every one. Read from server 3.46.19 through the module's container category in the product's type. Pass expectedRevision (of the product's log model, from GET) to
+        /// removes every one. Read from server 3.46.19 through the module's container category in the product's type, by Linux agents from 0.18.18 (older agents get the configuration without them). Pass expectedRevision (of the product's log model, from GET) to
         /// refuse a change made over a newer one (409). Administrators only.
         /// </summary>
         [HttpPut("products/{productId:guid}/logs/modules")]

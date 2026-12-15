@@ -261,6 +261,25 @@ namespace HSMServer.Core.ProductLogs.Host
         public const string NoContainersOnWindows = "Not sent to Windows hosts: there are no containers on Windows agents; a container category is read by Linux agents only.";
 
         /// <summary>
+        /// Why a module's containers are not read on a host whose agent does not take them (#2118, server 3.46.19,
+        /// <see cref="HostConfiguration.TakesModuleContainers"/>): it got the configuration without them.
+        /// </summary>
+        public static readonly string NeedsAgent =
+            $"needs Linux agent {HostConfiguration.ModuleContainersSinceLinux} or later: this host's agent is older and gets the configuration without the module's containers.";
+
+        /// <summary>Why a module's containers are not sent while no host of the product runs an agent that takes them.</summary>
+        public static readonly string SentToNewerAgentsOnly =
+            $"Sent only to Linux agents {HostConfiguration.ModuleContainersSinceLinux} or later; no host of the product has applied it yet.";
+
+        /// <summary>
+        /// Why the state of a module's containers on a host of another product's agent is not known (#2118, server 3.46.19):
+        /// such an agent reports its whole configuration only, and whether it reads a container another product claims
+        /// (claims.rs) is said per source in its own product's tree, which the server does not read for this product. A
+        /// later agent step reports it per source of the products it ships.
+        /// </summary>
+        public const string SharedHostNotKnown = "shipped by the agent of another product, which does not report this source on its own: whether it reads the containers is not known.";
+
+        /// <summary>
         /// The state of each module that reads containers (#2118, server 3.46.19): each module of the product's type with a
         /// container category (in the type's order), then each module the product lists containers for that has none (in the
         /// product's order). A module whose category and containers are both there is read through one <c>docker_logs</c>
@@ -284,7 +303,9 @@ namespace HSMServer.Core.ProductLogs.Host
                 .ToList();
 
             var overCap = ProductLogsService.ModuleSourcesOverCap(model, type);
-            var composition = hosts?.Compositions.GetValueOrDefault(HostPlatform.Linux);
+            // The composition of the agents that take module containers (#2118, server 3.46.19); the others get the one without.
+            var older = hosts?.Compositions.GetValueOrDefault(HostPlatform.Linux);
+            var composition = older?.ModuleContainers ?? older;
 
             foreach (var module in modules)
             {
@@ -335,11 +356,15 @@ namespace HSMServer.Core.ProductLogs.Host
                 else if (entry is null)
                     Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");
                 else if (entry.Skipped is not null)
-                    Note(ModuleLogState.NotSent, $"{kind.Name}: {entry.Skipped}");
+                    // A module's containers left out of a composed configuration are never a quiet "not sent" (rule 8).
+                    Note(ModuleLogState.Problem, $"{kind.Name}: {entry.Skipped}");
 
-                if (entry?.ComponentId is { } component)
-                    foreach (var host in hosts.Hosts)
-                        foreach (var source in host.Sources.Where(s => s.ComponentId == component))
+                if (entry is { Included: true })
+                {
+                    var linuxHosts = (hosts?.Hosts ?? []).Where(h => h.Platform is null or HostPlatform.Linux).ToList();
+
+                    foreach (var host in hosts?.Hosts ?? [])
+                        foreach (var source in host.Sources.Where(s => s.ComponentId == entry.ComponentId))
                         {
                             reports.Add(new ModuleKindHostState(host.Label, source.State, source.Detail));
 
@@ -347,27 +372,46 @@ namespace HSMServer.Core.ProductLogs.Host
                                 Note(ModuleLogState.Problem, $"{host.Label}: {kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
                         }
 
-                // An agent of another product reports its whole configuration only (part 6d).
-                if (entry is { Included: true })
-                    foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
+                    // A host that applied the configuration without the module's containers runs an agent that does not take them.
+                    foreach (var host in linuxHosts.Where(h => composition != older && older?.Configuration?.IsVersion(h.Version) == true))
                     {
-                        var applied = host.State == ProductLogHostState.Applied;
-
-                        reports.Add(new ModuleKindHostState(host.Host, applied ? HostOk : "not applied", applied ? null : host.Text));
-
-                        if (!applied)
-                            Note(ModuleLogState.Problem, $"{(host.Host is null ? "" : $"{host.Host}: ")}{kind.Name}: {host.Text}");
+                        reports.Add(new ModuleKindHostState(host.Label, "needs agent", NeedsAgent));
+                        Note(ModuleLogState.Problem, $"{host.Label}: {kind.Name}: {NeedsAgent}");
                     }
 
-                if (entry is { Included: true } && reports.Count == 0)
-                {
-                    var platforms = (hosts?.Hosts.Select(h => h.Platform) ?? []).Concat((productHosts ?? []).Select(h => h.Platform)).ToList();
+                    // An agent of another product reports its whole configuration only (part 6d): what it does with this source
+                    // is not known, whatever it says of the whole.
+                    foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
+                    {
+                        var label = host.Host is null ? "" : $"{host.Host}: ";
 
-                    // Hosts there are, all of them Windows: none reads a container.
-                    if (platforms.Contains(HostPlatform.Windows) && !platforms.Contains(HostPlatform.Linux))
-                        Note(ModuleLogState.NotSent, NoContainersOnWindows);
-                    else
-                        Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
+                        if (host.State == ProductLogHostState.Applied)
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not known", SharedHostNotKnown));
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotKnown}");
+                        }
+                        else if (host.RefusedFolders.Count > 0)
+                            // The refusal is of a folder: each file is refused alone, so it says nothing of the containers' source.
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: a folder of this product is not allowed there; this source is not confirmed yet.");
+                        else
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not applied", host.Text));
+                            Note(ModuleLogState.Problem, $"{label}{kind.Name}: {host.Text}");
+                        }
+                    }
+
+                    if (reports.Count == 0)
+                    {
+                        var platforms = (hosts?.Hosts.Select(h => h.Platform) ?? []).Concat((productHosts ?? []).Select(h => h.Platform)).ToList();
+
+                        // Hosts there are, every one of them known to be a Windows host: none reads a container.
+                        if (platforms.Count > 0 && platforms.All(p => p == HostPlatform.Windows))
+                            Note(ModuleLogState.NotSent, NoContainersOnWindows);
+                        else if (composition != older && !linuxHosts.Any(h => composition.Configuration?.IsVersion(h.Version) == true))
+                            Note(ModuleLogState.NotSent, $"{kind.Name}: {SentToNewerAgentsOnly}");
+                        else
+                            Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
+                    }
                 }
 
                 result.Add(new ModuleContainersState(module, containers, worst, detail,
