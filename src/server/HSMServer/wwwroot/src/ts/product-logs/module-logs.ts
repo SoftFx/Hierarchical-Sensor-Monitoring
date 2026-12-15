@@ -2125,9 +2125,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
         setText(applied, `Applied on ${count} of ${plural(products.length, 'product')}`);
     }
 
+    // The read loadStates began last: two of the same selection would both add to what is gathered, each host counted twice.
+    let statesRead = 0;
+
     // The states of the product chosen in "State of", and the kinds the applications declare: of that product, or, with
     // none chosen, of every product of the type (#2118 part 5c).
     async function loadStates(): Promise<void> {
+        const read = ++statesRead;
         const productId = stateOf.value;
         const typeName = type?.name;
         const products = productId ? [productId] : type?.productIds ?? [];
@@ -2152,7 +2156,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         const sourcesAnswer = await sourcesRead;
 
-        if (productId !== stateOf.value || typeName !== type?.name || ownerId !== (ownerProduct?.productId ?? null))
+        if (read !== statesRead || productId !== stateOf.value || typeName !== type?.name || ownerId !== (ownerProduct?.productId ?? null))
             return;
 
         if (sourcesAnswer && !failed(sourcesAnswer[1])) {

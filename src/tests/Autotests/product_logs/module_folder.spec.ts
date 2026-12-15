@@ -267,7 +267,14 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     });
     await page.goto('/ProductLogs?tab=kinds');
     await page.locator('#plKindTypeSelect').selectOption(typeName);
-    await page.locator('#plKindStateOf').selectOption(productId);
+    // Chosen twice in a row: the two reads of the product must not add up (one host, not two).
+    await expect(page.locator(`#plKindStateOf option[value="${productId}"]`)).toHaveCount(1);
+    await page.locator('#plKindStateOf').evaluate((select: HTMLSelectElement, id) => {
+      select.value = id;
+      select.dispatchEvent(new Event('change'));
+      select.dispatchEvent(new Event('change'));
+    }, productId);
+    await page.waitForLoadState('networkidle');
     const inTree = page.locator('#plKindModules > li[data-pl-module="web"]').getByRole('button', { name: 'timings', exact: true });
     await expect(inTree).toBeVisible();
     await inTree.click();
