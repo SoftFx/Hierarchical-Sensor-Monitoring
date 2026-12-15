@@ -271,6 +271,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             self.deletion.as_ref().map(|(report, _)| report),
         );
 
+        // The other products' container sources, whose state the probe posts beside the own
+        // sources (#2118).
+        status.additional_containers = self
+            .in_effect
+            .applied
+            .as_ref()
+            .map(|(configuration, _, _, _)| additional_container_sources(configuration))
+            .unwrap_or_default();
+
         // 6. What Vector does not read: the containers held, the sources it reported read errors
         // for (#2101), and the containers another product's source reads (#2118).
         let mut not_read = self.containers.not_read(now_ms);
@@ -284,6 +293,27 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status.problems.push(problem.to_string());
         }
     }
+}
+
+/// The `docker_logs` sources of the additional products (their ids carry a product's tag).
+fn additional_container_sources(
+    configuration: &crate::host_config::HostConfiguration,
+) -> std::collections::BTreeSet<String> {
+    configuration
+        .files
+        .iter()
+        .filter_map(|file| {
+            file.spec
+                .get("sources")
+                .and_then(serde_json::Value::as_object)
+        })
+        .flatten()
+        .filter(|(id, source)| {
+            crate::additional::tag_of_name(id).is_some()
+                && source.get("type").and_then(serde_json::Value::as_str) == Some("docker_logs")
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn not_found(path: &Path) -> bool {

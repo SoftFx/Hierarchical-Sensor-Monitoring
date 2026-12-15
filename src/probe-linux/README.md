@@ -1139,22 +1139,31 @@ defence is its input.
   the rounds are the shared crate's (`hsm_linux_probe_logs::shipper`), which the Windows agent runs
   too, and the helper tries the own files before any other product's: of two configurations that
   claim what Vector lets only one component have, the other product's is refused, never the own one.
-- **One container, read once** (#2118, 0.18.17): a container two products' `docker_logs` sources name
-  is read once (`claims.rs`, in `additional::merge`). A product's containers convention
-  (`src-containers`, `<tag>-src-containers`) adds to its `excludeContainers` what another product's
-  explicit containers source names, and says nothing. Of two explicit sources of different products,
-  the first in a stable order reads (the agent's own product, then the other products by tag, the
-  first 8 hex digits of the product's id); the other adds those names to its `excludeContainers`
-  and turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
-  source` (`read by the agent's own product: …` for the own one), counted in `Not read`. Names are
-  Vector's prefixes: two meet when one begins with the other, and the source that yields leaves out
-  the longer one. A source narrowed by `includeImages` or `includeLabels` takes none. A source
-  whose own `excludeContainers` cuts into those names (`app-` but `app-worker-x` against
-  `app-worker-`) yields them all instead, convention or not: it leaves out the shorter name and
-  reports `read by …`, and the other source reads all of them, `app-worker-x` too. When the other
-  does not read them whole either (narrowed, or its own excludes cut in), both read them, as
-  before. No container is read twice that one source could read whole, and none is left unread. A host with one product is unchanged. Not covered: two conventions,
-  folders and journal units.
+- **One container, read once** (#2118, 0.18.17; first listed, 0.18.18): a container two products'
+  `docker_logs` sources name is read once (`claims.rs`, in `additional::merge`), decided between
+  products first, each product taken whole. A product's containers convention (`src-containers`,
+  `<tag>-src-containers`) leaves out what another product's explicit containers source names, and
+  says nothing. Of two module sources (a source with `module`, server 3.46.21) the product that
+  listed the container first reads (the earlier `enteredAt`, then the lower product id; the agent's
+  own product has no priority); the other turns `error` with `read by product <name>, which listed it
+  first: …`. A module source reads before a non-module explicit source of another product (`read by
+  product <name>, whose module lists it: …`). Of two non-module explicit sources, the agent's own
+  product reads, then the other products by tag (the first 8 hex digits of the product's id); the
+  other turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
+  source` (`read by the agent's own product: …` for the own one). Each is counted in `Not read`. A
+  module source names a container exactly or by a prefix; other sources' names are Vector's
+  prefixes. A prefix that yields goes to `excludeContainers`; an exact name to
+  `excludeContainerNames`, rendered as a guard at the top of the remap that reads the source, so a
+  longer name (`shop-api-admin` beside `shop-api`) is still read. A source narrowed by
+  `includeImages` or `includeLabels` takes none. A source whose own `excludeContainers` cuts into
+  those names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, convention
+  or not, and the other source reads all of them; when the other does not read them whole either,
+  both read them, as before. Then, within each product, a source's `leaveOut` (the containers a
+  module source of the same product reads) is applied only while that module source is applied on
+  the host (not refused by the policy or by Vector). No container is read twice that one source could
+  read whole, and none is left unread. The probe posts the state of each other product's
+  `docker_logs` source too (`Product logs/Sources/<tag>-src-*`). A host with one product is unchanged
+  but for its `leaveOut`. Not covered: two conventions, folders and journal units.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log

@@ -21,14 +21,16 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use crate::additional::{self, Handover, Product, Served};
-use crate::apply::{Applier, ApplyReport, StateFs, Validator, VectorOutcome};
+use crate::apply::{Applier, ApplyReport, FileOutcome, StateFs, Validator, VectorOutcome};
 use crate::host_config::HostConfiguration;
 use crate::metrics::MetricsSource;
 use crate::policy::Policy;
 use crate::report::problem_of;
 use crate::service::VectorService;
-use crate::status::{AdditionalStatus, ConfigurationStatus, Status};
+use crate::status::{AdditionalStatus, ConfigurationStatus, NotRead, Status};
 
 /// What one pass hands the step.
 pub struct Inputs<'a> {
@@ -65,21 +67,87 @@ pub struct InEffect {
     /// reload, or logins that broke the set), with why and when: not tried again until they
     /// change or the retry period has passed, so they never hold the own product back.
     additional_held: BTreeMap<String, (HostConfiguration, String, Instant)>,
+    /// The sources of the configuration in effect that leave containers out because another
+    /// product's source reads them ([`crate::claims`]), decided with it.
+    claims: Vec<NotRead>,
+    /// The files of module container sources Vector refused (file -> version, #2118): while that
+    /// version is sent, the module source reads nothing here, so what the product's other sources
+    /// leave out for it is read by them ([`crate::claims::resolve_with`]).
+    refused_modules: BTreeMap<String, String>,
 }
 
 impl InEffect {
-    /// The explicit containers sources of the configuration in effect that leave containers out
-    /// because another product's source reads them ([`crate::claims`]), for the status.
-    pub fn claims_not_read(&self) -> Vec<crate::status::NotRead> {
-        let Some((configuration, _, _, _)) = &self.applied else {
+    /// The sources of the configuration in effect that leave containers out because another
+    /// product's source reads them ([`crate::claims`]), for the status.
+    pub fn claims_not_read(&self) -> Vec<NotRead> {
+        if self.applied.is_none() {
             return Vec::new();
-        };
-        let names = self
-            .additional
-            .as_ref()
-            .map(additional::product_names)
-            .unwrap_or_default();
-        crate::claims::resolve(configuration, &names).1
+        }
+        self.claims.clone()
+    }
+
+    /// `own` with `products` beside it ([`additional::merge_with`]), every container read once:
+    /// a source is taken as applied unless its file is refused by the helper's own checks under
+    /// `policy`, or is a module source's file Vector refused in that version.
+    fn merged(
+        &self,
+        own: &HostConfiguration,
+        products: &[&Product],
+        policy: &Policy,
+    ) -> (HostConfiguration, Vec<additional::Refused>, Vec<NotRead>) {
+        let refused_modules = &self.refused_modules;
+        additional::merge_with(own, products, &|configuration| {
+            configuration
+                .files
+                .iter()
+                .filter(|file| {
+                    refused_modules.get(&file.name) == Some(&file.version)
+                        || crate::schema::render(&file.spec, policy).is_err()
+                })
+                .flat_map(|file| source_ids(&file.spec))
+                .collect()
+        })
+    }
+
+    /// After an apply: a module container source's file Vector refused (no earlier version of it
+    /// kept) reads nothing, so it is remembered as not applied in that version; one now applied
+    /// is forgotten. True when that
+    /// changed what is remembered.
+    fn note_refused_modules(
+        &mut self,
+        configuration: &HostConfiguration,
+        report: &ApplyReport,
+    ) -> bool {
+        let before = self.refused_modules.clone();
+        // A refused reload or a failed apply refuses every change at once: not the module's own.
+        let vector_ran = vector_refused(report).is_none();
+        for file in &configuration.files {
+            if !has_module_source(&file.spec) {
+                continue;
+            }
+            match report.files.get(&file.name) {
+                // Refused with no version of it kept: nothing of the module source runs.
+                Some(FileOutcome::Refused {
+                    version,
+                    kept: None,
+                    ..
+                }) if vector_ran => {
+                    self.refused_modules
+                        .insert(file.name.clone(), version.clone());
+                }
+                Some(FileOutcome::Applied { .. }) => {
+                    self.refused_modules.remove(&file.name);
+                }
+                _ => {}
+            }
+        }
+        self.refused_modules.retain(|name, version| {
+            configuration
+                .files
+                .iter()
+                .any(|file| file.name == *name && file.version == *version)
+        });
+        self.refused_modules != before
     }
 
     /// The step: apply when something changed (or a retry is due), sweep the read positions of
@@ -158,7 +226,7 @@ impl InEffect {
                         }),
                     })
                     .collect();
-                let (configuration, refused) = additional::merge(&own, &products_of(&wanted));
+                let (configuration, refused, _) = self.merged(&own, &products_of(&wanted), policy);
                 merge_refused = refused;
                 let due = match &self.applied {
                     None => true,
@@ -172,16 +240,29 @@ impl InEffect {
                     }
                 };
                 if due {
-                    let (configuration, report) = self.apply_products(
+                    let (mut configuration, mut report, mut claims) = self.apply_products(
                         applier,
                         &own,
-                        wanted,
+                        wanted.clone(),
                         configuration,
                         &served,
                         policy,
                         mono,
                         notes,
                     );
+                    // A module source Vector refused reads nothing: what the product's other
+                    // sources leave out for it goes back to them at once (#2118).
+                    if self.note_refused_modules(&configuration, &report) {
+                        let (again, _, _) = self.merged(&own, &products_of(&wanted), policy);
+                        if again != configuration {
+                            notes.extend(report.checkpoint_notes());
+                            (configuration, report, claims) = self.apply_products(
+                                applier, &own, wanted, again, &served, policy, mono, notes,
+                            );
+                            self.note_refused_modules(&configuration, &report);
+                        }
+                    }
+                    self.claims = claims;
                     // Each read-position folder removed goes to the log (#2102).
                     notes.extend(report.checkpoint_notes());
                     self.applied = Some((configuration, policy.clone(), report, mono));
@@ -299,20 +380,21 @@ impl InEffect {
         policy: &Policy,
         mono: Instant,
         notes: &mut Vec<String>,
-    ) -> (HostConfiguration, ApplyReport)
+    ) -> (HostConfiguration, ApplyReport, Vec<NotRead>)
     where
         V: Validator,
         S: VectorService,
         M: MetricsSource,
         L: StateFs + Clone,
     {
+        let (_, _, claims) = self.merged(own, &products_of(&wanted), policy);
         let report = applier.apply_with(&configuration, served, policy);
         let changed: Vec<Product> = wanted
             .iter()
             .filter(|w| self.additional_good.get(&w.product.tag) != Some(&w.product.configuration))
             .map(|w| w.product.clone())
             .collect();
-        let (configuration, report, applied) = match vector_refused(&report) {
+        let (configuration, report, applied, claims) = match vector_refused(&report) {
             Some(reason) if !changed.is_empty() => {
                 // The set with the changed products' last good configurations instead (none:
                 // without them).
@@ -326,14 +408,15 @@ impl InEffect {
                         }
                     })
                     .collect();
-                let (mut in_effect, _) = additional::merge(own, &products_of(&current));
+                let (mut in_effect, _, mut in_effect_claims) =
+                    self.merged(own, &products_of(&current), policy);
                 let mut last = applier.apply_with(&in_effect, served, policy);
                 if vector_refused(&last).is_some() {
                     // The set fails without them too: the fault is not theirs.
-                    (configuration, report, wanted)
+                    (configuration, report, wanted, claims)
                 } else if let [only] = changed.as_slice() {
                     self.hold(only, &reason, mono);
-                    (in_effect, last, current)
+                    (in_effect, last, current, in_effect_claims)
                 } else {
                     // Several changed (every product after the agent starts): each is added back
                     // alone, and only those Vector does not run with are held, so one broken
@@ -349,12 +432,14 @@ impl InEffect {
                             product: product.clone(),
                             last_good: false,
                         });
-                        let (with, _) = additional::merge(own, &products_of(&candidate));
+                        let (with, _, with_claims) =
+                            self.merged(own, &products_of(&candidate), policy);
                         let attempt = applier.apply_with(&with, served, policy);
                         match vector_refused(&attempt) {
                             None => {
                                 current = candidate;
                                 in_effect = with;
+                                in_effect_claims = with_claims;
                                 // The read positions the apply it follows removed are logged.
                                 notes.extend(last.checkpoint_notes());
                                 last = attempt;
@@ -362,10 +447,10 @@ impl InEffect {
                             Some(why) => self.hold(product, &why, mono),
                         }
                     }
-                    (in_effect, last, current)
+                    (in_effect, last, current, in_effect_claims)
                 }
             }
-            _ => (configuration, report, wanted),
+            _ => (configuration, report, wanted, claims),
         };
         if vector_refused(&report).is_none() {
             for wanted in &applied {
@@ -389,7 +474,7 @@ impl InEffect {
             self.additional_good.retain(|tag, _| tags.contains_key(tag));
             self.additional_held.retain(|tag, _| tags.contains_key(tag));
         }
-        (configuration, report)
+        (configuration, report, claims)
     }
 
     /// The state of each additional product handed over, by tag (an entry without a valid tag
@@ -459,6 +544,26 @@ struct Wanted {
 
 fn products_of(wanted: &[Wanted]) -> Vec<&Product> {
     wanted.iter().map(|w| &w.product).collect()
+}
+
+/// The ids of the sources of one file's spec.
+fn source_ids(spec: &Value) -> Vec<String> {
+    spec.get("sources")
+        .and_then(Value::as_object)
+        .map(|sources| sources.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Whether one file's spec has a module container source (one that carries `module`, #2118).
+fn has_module_source(spec: &Value) -> bool {
+    spec.get("sources")
+        .and_then(Value::as_object)
+        .is_some_and(|sources| {
+            sources.values().any(|source| {
+                source.get("type").and_then(Value::as_str) == Some("docker_logs")
+                    && source.get("module").is_some()
+            })
+        })
 }
 
 /// Why Vector does not run with what an apply aimed at: a reload refused or a start that failed

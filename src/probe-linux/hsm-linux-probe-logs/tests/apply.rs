@@ -3633,3 +3633,146 @@ fn a_products_handover_the_helper_cannot_read_keeps_what_is_in_effect() {
         "{refused:?}"
     );
 }
+
+/// A product's containers as the server composes them for a 0.18.18 agent (#2118): its
+/// convention reads `app-` and leaves out `app-api`, which its module source `api` reads. `vrl`:
+/// the module stamp's VRL (the fake validator refuses `INVALID`); `listed`: the module's names.
+fn module_containers(vrl: &str, listed: &[&str]) -> Vec<ConfigFile> {
+    let mut convention = source_at("containers", "/unused", ".kind = \"c\"");
+    convention["sources"]["src-containers"] = json!({
+        "type": "docker_logs",
+        "includeContainers": ["app-"],
+        "leaveOut": [{"source": "src-container-api", "containers": [{"name": "app-api"}]}]
+    });
+    let mut module = source_at("container-api", "/unused", vrl);
+    module["sources"]["src-container-api"] = json!({
+        "type": "docker_logs",
+        "includeContainers": listed,
+        "module": {
+            "product": "0a1b2c3d-0000-4000-8000-000000000001",
+            "containers": listed
+                .iter()
+                .map(|name| json!({"name": name, "enteredAt": "2026-12-01T10:00:00.0000000Z"}))
+                .collect::<Vec<_>>()
+        }
+    });
+    vec![
+        file("source-containers.json", "r1", convention),
+        file("source-container-api.json", "r1", module),
+        file(
+            "pipeline.json",
+            "r1",
+            pipeline(&["stamp-containers", "stamp-container-api"]),
+        ),
+    ]
+}
+
+impl Host {
+    /// One configuration step of the helper with the own configuration only.
+    fn step(
+        &mut self,
+        in_effect: &mut hsm_linux_probe_logs::configure::InEffect,
+        own: &HostConfiguration,
+    ) {
+        let policy = self.policy.clone();
+        let mut status = hsm_linux_probe_logs::status::Status::new(0, 0);
+        let mut notes = Vec::new();
+        in_effect.step(
+            &mut self.applier,
+            hsm_linux_probe_logs::configure::Inputs {
+                policy: Some(&policy),
+                own: Ok(Some(own.clone())),
+                additional: Ok(None),
+                retry_period: Duration::from_secs(300),
+                mono: std::time::Instant::now(),
+            },
+            &|configuration| configuration.clone(),
+            &mut status,
+            &mut notes,
+        );
+    }
+
+    fn stamp_of_convention(&self) -> String {
+        let text = self.config("source-containers.json").unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["transforms"]["stamp-containers"]["source"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+fn containers_policy() -> Policy {
+    Policy::parse(r#"{"sinkHosts": ["logs.example.com"], "containers": ["app-"]}"#).unwrap()
+}
+
+/// #2118: while the module source is applied, the convention leaves its container out.
+#[test]
+fn a_convention_leaves_out_what_its_products_applied_module_source_reads() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step(
+        &mut in_effect,
+        &configuration("v1", module_containers(".kind = \"api\"", &["app-api"])),
+    );
+
+    assert!(host.config("source-container-api.json").is_some());
+    assert!(
+        host.stamp_of_convention().starts_with(
+            "if includes([\"app-api\"], replace(string(.container_name) ?? \"\", r'^/', \"\")) { abort }\n"
+        ),
+        "{}",
+        host.stamp_of_convention()
+    );
+}
+
+/// Finding 2 of the review of 2026-12-15: a module source the host's policy refuses reads
+/// nothing, so the convention keeps reading its container.
+#[test]
+fn a_module_source_the_policy_refuses_leaves_its_container_to_the_convention() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    // `web-api` is outside the policy: the module's file is refused.
+    host.step(
+        &mut in_effect,
+        &configuration(
+            "v1",
+            module_containers(".kind = \"api\"", &["app-api", "web-api"]),
+        ),
+    );
+
+    assert_eq!(host.config("source-container-api.json"), None);
+    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+}
+
+/// The same when Vector refuses the module's file: the helper applies again without the
+/// division, and stays so while that version is sent.
+#[test]
+fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let refused = configuration("v1", module_containers(".x = \"INVALID\"", &["app-api"]));
+    host.step(&mut in_effect, &refused);
+
+    assert_eq!(host.config("source-container-api.json"), None);
+    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+    let validations = *host.validations.borrow();
+    host.step(&mut in_effect, &refused);
+    assert_eq!(
+        *host.validations.borrow(),
+        validations,
+        "the same configuration again is not applied again"
+    );
+    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+
+    // A version Vector takes divides the containers again.
+    let mut fixed = module_containers(".kind = \"api\"", &["app-api"]);
+    fixed[1].version = "r2".into();
+    host.step(&mut in_effect, &configuration("v2", fixed));
+    assert!(host.config("source-container-api.json").is_some());
+    assert!(host
+        .stamp_of_convention()
+        .starts_with("if includes([\"app-api\"]"));
+}

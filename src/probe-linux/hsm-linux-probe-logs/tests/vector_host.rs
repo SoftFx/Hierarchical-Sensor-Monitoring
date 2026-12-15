@@ -1081,10 +1081,34 @@ fn the_servers_own_and_additional_host_configurations_validate_together_in_vecto
     );
 }
 
+/// #2118, agent 0.18.18: the module containers golden after the claims (one product): the
+/// administrator's source `shop` leaves the modules' prefixes out through `excludeContainers` and
+/// their exact names through a guard in its stamp, and the module sources join a record's lines
+/// by the category's start pattern (`multiline` on `docker_logs`). Vector takes all of it.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn the_servers_module_containers_configuration_validates_in_vector_after_the_claims() {
+    validate_goldens_with(
+        "golden-module-containers",
+        &[(
+            "HSM_MODULE_CONTAINERS_HOST_CONFIGURATION_CONTRACT",
+            "host-configuration.module-containers.json",
+        )],
+        &["gateway-", "shop-"],
+        true,
+    );
+}
+
 /// The golden host configurations named (an environment variable naming another copy, the file
 /// name under `tests/contracts/product-logs`), rendered by the helper into one folder with one
 /// secrets file, through `vector validate`; without a file the test says so and passes.
 fn validate_goldens(name: &str, goldens: &[(&str, &str)]) {
+    validate_goldens_with(name, goldens, &["gateway-"], false);
+}
+
+/// As [`validate_goldens`], under a policy that allows the container name prefixes given, and
+/// with `decide` after the helper's claims (`additional::merge`), every file required to render.
+fn validate_goldens_with(name: &str, goldens: &[(&str, &str)], containers: &[&str], decide: bool) {
     let mut configuration = HostConfiguration::default();
     for (variable, file) in goldens {
         let path = std::env::var_os(variable)
@@ -1108,13 +1132,23 @@ fn validate_goldens(name: &str, goldens: &[(&str, &str)]) {
     configuration
         .check()
         .expect("the goldens together are one configuration");
+    if decide {
+        let (decided, refused) = hsm_linux_probe_logs::additional::merge(&configuration, &[]);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_ne!(decided, configuration, "the claims leave something out");
+        configuration = decided;
+    }
     let host = Host::new(name, Duration::from_secs(5));
     let policy = Policy {
         sink_hosts: vec!["logs.example.com".into()],
-        read_roots: vec!["/var/log/hsm".into(), "/var/log/gateway".into()],
+        read_roots: vec![
+            "/var/log/hsm".into(),
+            "/var/log/gateway".into(),
+            "/srv/shop".into(),
+        ],
         journald_units: vec!["*.service".into()],
         // The prefix the server's composer uses for the gateway's containers.
-        containers: vec!["gateway-".into()],
+        containers: containers.iter().map(|c| c.to_string()).collect(),
         ..host.policy.clone()
     };
     let dir = host.dir.join("golden");
@@ -1137,6 +1171,7 @@ fn validate_goldens(name: &str, goldens: &[(&str, &str)]) {
         .filter_map(|file| {
             let text = schema::render(&file.spec, &policy);
             if let Err(reason) = &text {
+                assert!(!decide, "refused by the helper: {}: {reason}", file.name);
                 eprintln!("refused by the helper: {}: {reason}", file.name);
             }
             Some((file.name.clone(), text.ok()?))

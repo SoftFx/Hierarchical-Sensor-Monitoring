@@ -411,7 +411,11 @@ against a root-owned local policy (`policy`), runs Vector as `hsm-vector` and `v
               "globMinimumCooldownMs": 1000 },
     "<id>": { "type": "journald", "includeUnits": ["app.service"], "excludeUnits": [] },
     "<id>": { "type": "docker_logs", "includeContainers": [], "excludeContainers": [],
-              "includeImages": [], "includeLabels": [] }
+              "includeImages": [], "includeLabels": [], "startPattern": "<regex>",
+              "module": { "product": "<guid>", "containers": [ { "name": "shop-api",
+                          "prefix": false, "enteredAt": "2026-12-15T10:00:00.0000000Z" } ] },
+              "leaveOut": [ { "source": "<module source id>",
+                              "containers": [ { "name": "shop-api", "prefix": false } ] } ] }
   },
   "transforms": {
     "<id>": { "type": "remap", "inputs": ["<id>"], "source": "<VRL>",
@@ -446,7 +450,12 @@ journal is never shipped) and every `includeUnits` entry must match a policy `jo
 (as Vector reads it: `.service` added to a name without a dot); `docker_logs` needs at least one
 `includeContainers` entry (every container is never shipped), each a container name starting with
 a policy `containers` prefix and not all hex (Vector matches the filter as a prefix of names and of
-ids); `auth` is `basic {user, password}` or `bearer {token}`, each
+ids); since 0.18.18 a `docker_logs` source may carry `startPattern` (rendered as on a file source,
+below), `module` (a module source: `product` a lower-case GUID, 1 to 256 `containers`, each a valid
+container name once, `prefix`, `enteredAt` as `YYYY-MM-DDTHH:MM:SS.fffffffZ`, the names exactly those
+of `includeContainers`) and `leaveOut` (at most 256 names in all, each entry a source id other than its own with at
+least one valid name): both are read by the claims (below) and rendered as nothing of their own; the
+server never sends `excludeContainerNames`, which the claims write (a valid name each, at most 256); `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
@@ -869,23 +878,51 @@ Modules:
     file that cannot be read or written is a problem; one that does not parse is written anew at
     once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
     narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
-  - *One container, two products (#2118, 0.18.17).* On a host whose agent ships several products
-    (part 6c) the server composes each product alone, so a container two products' `docker_logs`
-    sources name would be read twice. `claims::resolve`, run by `additional::merge` on the own
-    configuration with the other products beside it, reads it once: a containers convention
-    (`src-containers`, `<tag>-src-containers`) leaves out (`excludeContainers`) what another
-    product's explicit containers source names, silently; of two explicit sources of different
-    products the first reads (the own product, then the others by tag: the first 8 hex digits of
-    the product's id), and the other leaves the names out and is `notRead` with `read by product
-    <name>: containers '<prefix>*' are read there, not by this source` (its source `error`, counted
-    in `Not read`). Names compare as Vector's prefixes (one begins with the other; the longer is
-    left out). A source narrowed by images or labels takes none. A source whose own excludes cut
-    into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, to
-    a convention too: it leaves out `app-worker-` and is `notRead` naming the other product, which
-    reads all of `app-worker-*`; when the other does not read them whole either (narrowed, or its
-    own excludes cut in), both read them, as before. Nothing goes unread; the decision is the same on a configuration it already
-    decided, so the status is read off the configuration in effect (`InEffect::claims_not_read`).
-    One product alone is unchanged. Not covered: two conventions, folders, journal units.
+  - *One container, two products (#2118, 0.18.17; first listed, 0.18.18).* On a host whose agent
+    ships several products (part 6c) the server composes each product alone, so a container two
+    products' `docker_logs` sources name would be read twice. `claims::resolve_with`, run by
+    `additional::merge_with` on the own configuration with the other products beside it, reads it
+    once, in two steps (the module doc of `claims.rs` is the full rule set):
+    1. *Between products*, each product taken whole (its `leaveOut` plays no part). A containers
+       convention (`src-containers`, `<tag>-src-containers`) leaves out what another product's
+       explicit source names, silently; two conventions both read. Of two **module sources**
+       (0.18.18: a source with `module`, the server's source of a product's module) the product
+       that listed the container **first** reads (the earlier `enteredAt`, of two equal times the
+       lower product id; the agent's own product has no priority), the other is `notRead` with
+       `read by product <name>, which listed it first: …`. A module source reads before another
+       product's non-module explicit source (`read by product <name>, whose module lists it: …`).
+       Of two non-module explicit sources the own product reads, then the others by tag (the first
+       8 hex digits of the product's id), the other `notRead` with `read by product <name>: …`
+       (`the agent's own product` for the own one). The yielding source's state is `error`,
+       counted in `Not read`.
+    2. *Within each product*: a source's `leaveOut` (server 3.46.21: the names a module source of
+       the same product reads, per module source by component id) is applied only while that
+       module source is **applied on the host**: its file is not refused by the host's policy
+       (checked before the merge, `schema::render`) nor by Vector (a module file Vector refused
+       with no version kept is not applied: the helper merges and applies again without it, once
+       per version, `InEffect::note_refused_modules`). A `leaveOut` naming another product's
+       source, or a source that is not a module source, is ignored.
+    *Names.* A module source names each container exactly (`prefix: false`) or by a prefix; every
+    other `includeContainers` entry is a prefix, as Vector matches it. Two prefixes meet when one
+    begins with the other (the longer is what both name); an exact name and a prefix when the name
+    starts with it (the exact name); two exact names when equal. A prefix is left out through
+    `excludeContainers`, an exact name through `excludeContainerNames`, which the helper renders as
+    a guard at the top of the remap that reads the source (`if includes([…],
+    replace(string(.container_name) ?? "", r'^/', "")) { abort }`; the source needs exactly one
+    such remap, with `dropOnAbort` true and `rerouteDropped` false, and no sink reading it directly), so a convention reading
+    `shop-` that yields the exact `shop-api` keeps `shop-api-admin`. The guard is not counted in
+    the 64 KiB VRL limit. A source narrowed by images or labels takes none. A source whose own
+    excludes cut into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all
+    instead, to a convention too: it leaves out `app-worker-` and is `notRead` naming the other
+    product, which reads all of `app-worker-*`; when the other does not read them whole either
+    (narrowed, or its own excludes cut in), both read them, as before. Nothing goes unread; the
+    decision is the same on a configuration it already decided, so the status is read off the
+    configuration in effect (`InEffect::claims_not_read`). One product alone is unchanged except
+    for its `leaveOut`. Not covered: two conventions, folders, journal units.
+    *Per-source report (0.18.18).* The probe posts `Product logs/Sources/<id>` for the own
+    product's sources, then for each additional product's `docker_logs` sources (the tagged ids,
+    `status.additional_containers`), so the server shows whether a product's module containers
+    are read on a host another product's agent ships them from.
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
     (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows
     agent `file` and `windows_event_log`; only the docker loop was reproduced end to end. *Not

@@ -315,8 +315,20 @@ pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handov
 /// added, the version and the known sources the own ones (the additional products' known sources
 /// are in [`Served`]). A product with a file name or a secret key the own configuration has too is
 /// left out, with why (the server never makes one: an own name never carries a tag). A container
-/// two products' sources name is read once ([`crate::claims`]).
+/// two products' sources name is read once ([`crate::claims`]), every source taken as applied.
 pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfiguration, Vec<Refused>) {
+    let (merged, refused, _) = merge_with(own, products, &|_| BTreeSet::new());
+    (merged, refused)
+}
+
+/// [`merge`], with the sources that are not applied on this host: `not_applied` names them (their
+/// component ids) given the configuration before the claims ([`crate::claims::resolve_with`]).
+/// Also returns what the sources that leave containers out for another product report.
+pub fn merge_with(
+    own: &HostConfiguration,
+    products: &[&Product],
+    not_applied: &dyn Fn(&HostConfiguration) -> BTreeSet<String>,
+) -> (HostConfiguration, Vec<Refused>, Vec<crate::status::NotRead>) {
     let mut merged = own.clone();
     let mut refused = Vec::new();
     let mut names = BTreeMap::new();
@@ -358,8 +370,10 @@ pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfigurati
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    let (merged, _) = crate::claims::resolve(&merged, &names);
-    (merged, refused)
+    let not_applied = not_applied(&merged);
+    let (merged, not_read) =
+        crate::claims::resolve_with(&merged, &names, &|id| !not_applied.contains(id));
+    (merged, refused, not_read)
 }
 
 /// Each additional product's name by its tag, for the reports of [`crate::claims`].

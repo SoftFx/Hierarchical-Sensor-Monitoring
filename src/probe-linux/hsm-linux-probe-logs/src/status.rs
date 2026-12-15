@@ -3,7 +3,7 @@
 //! It holds no login and no log line: states, counts, versions and the reasons Vector or the
 //! helper gave.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -271,6 +271,12 @@ pub struct Status {
     /// reads everything it was given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<NotRead>,
+    /// The container sources of the additional products in effect (#2118, 0.18.18), by their
+    /// tagged component id: the agent posts their state beside its own sources, so the server can
+    /// tell each of those products whether this host reads its containers or another product
+    /// does. Their state is in `sources`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub additional_containers: BTreeSet<String>,
     /// Why the helper could not do part of its pass.
     #[serde(default)]
     pub problems: Vec<String>,
