@@ -5,9 +5,9 @@ import { request as playwrightRequest, type Page } from '@playwright/test';
 
 const baseURL = process.env.PLAYWRIGHT_TEST_BASE_URL || 'https://localhost:443';
 
-// #2118, server 3.46.18: a type's category may read the module's containers (readsFrom "container"), set through the API
-// for now. "Logs of a type" keeps it through a save, shows no file mask for it, and does not take it for a kind that
-// overrides a declared kind of its name: the server still reads that declaration.
+// #2118, server 3.46.18: a type's category may read the module's containers (readsFrom "container"). "Logs of a type"
+// keeps it through a save, shows "<module containers>" and no file mask for it (mockup v3, server 3.46.21), and does not
+// take it for a kind that overrides a declared kind of its name: the server still reads that declaration.
 test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: a container category of a type', () => {
@@ -103,21 +103,24 @@ test.describe('Product logs page: a container category of a type', () => {
     await expect(card.locator('button[data-pl-switch-off]')).toBeEnabled();
   });
 
-  test('The container category shows no file mask to edit, and a save keeps it a container category', async ({ adminPage: page }) => {
+  test('The container category reads "<module containers>" with no file mask, and a save keeps it a container category', async ({ adminPage: page }) => {
     await openType(page);
 
     await moduleHere(page).locator('[data-pl-kind="audit"]').getByRole('button', { name: 'audit', exact: true }).click();
     await expect(page.locator('#plKindName')).toHaveValue('audit');
-    await expect(page.locator('#plKindMaskLabel')).toHaveText('Reads from');
-    await expect(page.locator('#plKindMask')).toHaveValue('');
-    await expect(page.locator('#plKindMask')).toHaveJSProperty('readOnly', true);
-    await expect(page.locator('#plKindMask')).toHaveAttribute('placeholder', /Container/);
+    await expect(page.locator('#plKindReadsFrom')).toHaveValue('container');
+    await expect(page.locator('#plKindContainersBox')).toBeVisible();
+    await expect(page.locator('#plKindContainersBox .pl-prefix-chip')).toHaveText('<module containers>');
+    await expect(page.locator('#plKindFilesBox')).toBeHidden();
+    await expect(moduleHere(page).locator('[data-pl-kind="audit"] [data-pl-reads]')).toHaveText('· container');
 
-    // A file category beside it still has its mask to edit.
+    // A file category beside it still has its mask to edit, under the module's folder.
     await moduleHere(page).locator('[data-pl-kind="event"]').getByRole('button', { name: 'event', exact: true }).click();
-    await expect(page.locator('#plKindMaskLabel')).toHaveText('Files to read');
+    await expect(page.locator('#plKindReadsFrom')).toHaveValue('files');
+    await expect(page.locator('#plKindFilesBox .pl-prefix-chip')).toHaveText('<module folder>/');
     await expect(page.locator('#plKindMask')).toHaveValue('*.log');
     await expect(page.locator('#plKindMask')).toHaveJSProperty('readOnly', false);
+    await expect(moduleHere(page).locator('[data-pl-kind="event"] [data-pl-reads]')).toHaveText('· files');
 
     // An edit of the tree saved from the page keeps the container category as it is.
     await page.locator('#plKindMask').fill('*.txt.log');

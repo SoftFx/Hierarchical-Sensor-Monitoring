@@ -1,8 +1,9 @@
 // The simple path of product logs (#2118), two tabs of the page, laid out as the owner's prototype of 2026-12-08:
 // - "Logs of a product": the product chosen in the header, its product type, and the module table in one card (Module |
-//   Log folder | Set by | State), the folder each module writes its logs to, entered here (one folder on every host) or
-//   reported by the module through its collector (#2118 part 4: per host, shown read-only and never sent by Save; an
-//   administrator's row of a module wins on every host; part 5a: with the kinds its application declared, shown read-only;
+//   Where the logs are | State, mockup v3 of 2026-12-15: each module's root folder and containers, where.ts), the folder
+//   each module writes its logs to, entered here (one folder on every host) or reported by the module through its
+//   collector (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on
+//   every host; part 5a: with the kinds its application declared, shown read-only;
 //   part 5c: read, each with its state, or marked overridden where the type has a kind of the same name in the module;
 //   part 5e: or marked switched off on the type); then the card of the hosts that ship the product's logs.
 // - "Logs of a type": the type chosen in the header, the tree module -> category (kind) in one card, each category with one
@@ -25,13 +26,14 @@
 // containers convention) are the product's: read-only in its default module, named after the product. "Logs of a product"
 // only says where the module folders are (and the conventional folder), with the hosts card.
 
-import { DeclaredKind, failed, get, LogSource, ModuleFolder, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductHosts, ProductLogs, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
+import { DeclaredKind, failed, get, LogSource, ModuleContainer, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductHosts, ProductLogs, ProductModuleContainers, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
 import { clearErrors, reportFailure, showSummary } from './errors';
-import { button, byId, cell, clear, el, noteRow, setText, show, whileSaving } from './dom';
+import { button, byId, clear, el, noteRow, setText, show, whileSaving } from './dom';
 import { appMarker, NotInTheFirstVersion, notYet, notYetButton, notYetMark } from './placeholders';
 import { loadShippingHosts } from './shipping-hosts';
 import { DefaultModuleTitle, readsNode, readsOf, setByText, setByTitle, SourceGroup, SourceRow, SourceState, sourceGroups, sourceState } from './product-sources';
 import { newSource, sourceCard } from './source-card';
+import { containerChip, ContainerEntry, defaultMark, EffectiveRule, entryOf, hereMark, kindBlock, matchSelect, pathNode, readsList } from './where';
 
 export interface ModuleLogsTabs {
     loadProduct(): Promise<void>;
@@ -100,31 +102,6 @@ function stateText(state: string | null | undefined, detail: string | null | und
         node.title = detail;
 
     return node;
-}
-
-// Who set a row: an administrator on this page, or the module's application through its collector (#2118, part 4), from
-// one host or, when the collector had no computer name, for every host.
-function originCell(origin: string | null | undefined, host?: string | null): HTMLTableCellElement {
-    if (origin !== 'collector')
-        return el('td', { className: 'text-body-secondary', text: 'Entered here',
-            attrs: { title: 'Entered on this page: the folder on every host of the product. Only .log and .csv files are read.' } });
-
-    return el('td', { className: 'text-body-secondary', text: host ? `Application (${host})` : 'Application (every host)' });
-}
-
-function stateCell(state: ModuleLog | undefined, refused: readonly string[]): HTMLElement {
-    const td = el('td');
-
-    if (state) {
-        td.appendChild(stateText(state.state, state.detail, refused));
-
-        if (state.detail)
-            td.appendChild(el('div', { className: 'small text-body-secondary text-break', text: state.detail }));
-    }
-    else
-        td.appendChild(el('span', { className: 'text-body-secondary', text: 'Not saved' }));
-
-    return td;
 }
 
 // The state of a source row: the word, its detail in the title; what a person must act on also under it.
@@ -222,6 +199,23 @@ function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
 // Whether a category of a type reads the module's containers rather than files (#2118, server 3.46.18).
 function readsContainer(kind: TypeKind): boolean {
     return kind.readsFrom === 'container';
+}
+
+// What a category of the type's tree reads, as a quiet mark beside its name (mockup v3): "· files" or "· container".
+function readsMark(kind: TypeKind): HTMLElement {
+    return el('span', { className: 'pl-reads-mark', text: `\u00b7 ${readsContainer(kind) ? 'container' : 'files'}`,
+        attrs: { 'data-pl-reads': readsContainer(kind) ? 'container' : 'files', 'aria-hidden': 'true' } });
+}
+
+// A module's default container as a tree write sends it (#2118, server 3.46.20): only beside a container category (left
+// out otherwise, and the server drops it with the category); {} when its name is cleared, which removes it.
+function defaultOfWrite(module: TypeModule): { defaultContainer?: { name?: string; prefix?: boolean } } {
+    if (!module.kinds.some(readsContainer))
+        return {};
+
+    const name = module.defaultContainer?.name?.trim();
+
+    return { defaultContainer: name ? { name, prefix: !!module.defaultContainer?.prefix } : {} };
 }
 
 // The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
@@ -389,6 +383,31 @@ export function initModuleLogs(data: PageData): ModuleLogsTabs {
 
 // === Logs of a product ===
 
+// A module of "Where the logs are" (mockup v3, 2026-12-15): its root folder and its containers, as the product enters
+// them, beside what the type reads there.
+interface WhereRow {
+    module: string;
+    // A module of the type's tree with a category: its name is not typed here.
+    inType: boolean;
+    // Added on this page and not saved yet.
+    added: boolean;
+    fileKinds: TypeKind[];
+    containerKind: TypeKind | null;
+    // The root folder entered here ('' while none), and the state the server answered for it (dropped by an edit).
+    folder: string;
+    folderState?: ModuleLog;
+    // The Root folder kind is drawn: a folder is entered, the row is the product's own, or the type reads files of the
+    // module and no application reports the module's folder.
+    showFolder: boolean;
+    // The product's own containers of the module; null: none, so the type's default is read where there is one.
+    containers: ContainerEntry[] | null;
+    def: ContainerEntry | null;
+    containerState?: ProductModuleContainers;
+    containersEdited: boolean;
+    // Draws again what the type reads in the module's containers ("this container", "these containers") as they are typed.
+    refreshReads?: () => void;
+}
+
 function initProductTab(data: PageData): () => Promise<void> {
     const select = byId<HTMLSelectElement>('plModProductSelect');
     const empty = byId('plModEmpty');
@@ -402,9 +421,11 @@ function initProductTab(data: PageData): () => Promise<void> {
     const typeSelect = byId<HTMLSelectElement>('plModTypeSelect');
     const sourceBody = byId('plModSourceRows');
     const saveBox = byId('plModSaveBox');
+    const ruleNote = byId('plModEffectiveRule');
     let productId: string | null = data.productId ?? null;
     let answer: ProductModuleLogs | null = null;
-    let rows: (ModuleFolder & { state?: ModuleLog })[] = [];
+    let typeTree: TypeModule[] = [];
+    let rows: WhereRow[] = [];
     // The rows the modules reported through their collectors (#2118, part 4): shown, never written by Save.
     let reported: ModuleLog[] = [];
     // The product's effective sources but the module-folder ones, by module (null: not read); or why the read failed.
@@ -415,6 +436,7 @@ function initProductTab(data: PageData): () => Promise<void> {
     let filled = false;
 
     byId('plModOpenLogs').appendChild(openLogsPlaceholder());
+    setText(ruleNote, EffectiveRule);
 
     // Save shows in the card's last row once something changed.
     function markDirty(dirty: boolean): void {
@@ -462,42 +484,318 @@ function initProductTab(data: PageData): () => Promise<void> {
         return button('Remove', 'btn btn-link btn-sm p-0 text-danger pl-small-link', onClick, title);
     }
 
+    // Save writes the folder of a row that has one; a module added here with neither a folder nor a container is sent too,
+    // so the server says what it lacks.
+    function sendsFolder(row: WhereRow): boolean {
+        return row.folder.trim() !== '' || (row.added && row.containers === null);
+    }
+
+    function showsContainers(row: WhereRow): boolean {
+        return row.containerKind !== null || row.containers !== null || !!row.containerState;
+    }
+
+    // The table as the product enters it: the type's modules in the tree's order, then the product's own modules.
+    function buildRows(modules: ModuleLog[], containers: ModuleContainer[], containerModules: ProductModuleContainers[]): WhereRow[] {
+        const built: WhereRow[] = [];
+        const reportedModules = new Set(reported.map(r => r.module));
+        const find = (module: string) => built.find(r => r.module === module);
+        const add = (module: string, inType: boolean): WhereRow => {
+            const row: WhereRow = { module, inType, added: false, fileKinds: [], containerKind: null, folder: '', showFolder: !inType,
+                containers: null, def: null, containersEdited: false };
+            built.push(row);
+            return row;
+        };
+
+        for (const module of typeTree) {
+            if (module.kinds.length === 0)
+                continue;
+
+            const row = add(module.name, true);
+            row.fileKinds = module.kinds.filter(k => !readsContainer(k));
+            row.containerKind = module.kinds.find(readsContainer) ?? null;
+            row.showFolder = row.fileKinds.length > 0 && !reportedModules.has(module.name);
+        }
+
+        for (const module of modules.filter(m => m.origin !== 'collector')) {
+            const row = find(module.module) ?? add(module.module, false);
+            row.folder = module.folder;
+            row.folderState = module;
+            row.showFolder = true;
+        }
+
+        for (const container of containers) {
+            const row = find(container.module) ?? add(container.module, false);
+            row.containers = [...row.containers ?? [], { name: container.name, prefix: !!container.prefix }];
+        }
+
+        for (const state of containerModules) {
+            const row = find(state.module) ?? add(state.module, false);
+            row.containerState = state;
+            row.def = entryOf(state.default);
+        }
+
+        // A product's own module with containers and no folder shows its containers only.
+        for (const row of built)
+            if (!row.inType && !row.folderState && row.containers !== null)
+                row.showFolder = false;
+
+        return built.filter(r => r.showFolder || showsContainers(r));
+    }
+
+    // Each kind's state, from the server: the folder's row state, the containers' module state. "Not saved" after an edit.
+    function stateCell(row: WhereRow): HTMLElement {
+        const td = el('td');
+        const parts: [string, Node][] = [];
+
+        if (row.showFolder) {
+            if (row.folderState && row.folder === row.folderState.folder)
+                parts.push(['Root folder', stateWithDetail(row.folderState.state, row.folderState.detail)]);
+            else if (row.folder.trim())
+                parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'Not saved' })]);
+            else if (row.fileKinds.length > 0)
+                parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'No root folder: its file categories are not read' })]);
+        }
+
+        if (showsContainers(row)) {
+            if (row.containersEdited)
+                parts.push(['Containers', el('span', { className: 'text-body-secondary', text: 'Not saved' })]);
+            else if (row.containerState)
+                parts.push(['Containers', stateWithDetail(row.containerState.state, row.containerState.detail)]);
+        }
+
+        for (const [label, node] of parts)
+            td.appendChild(el('div', { className: 'pl-where-state', attrs: { 'data-pl-state-of': label === 'Root folder' ? 'folder' : 'containers' } },
+                parts.length > 1 ? el('span', { className: 'pl-muted pl-small', text: `${label}: ` }) : null, node));
+
+        if (parts.length === 0)
+            td.appendChild(el('span', { className: 'text-body-secondary', text: 'Not saved' }));
+
+        return td;
+    }
+
+    function stateWithDetail(state: string, detail: string | null): HTMLElement {
+        return el('span', {}, stateText(state, detail, refused),
+            detail ? el('div', { className: 'small text-body-secondary text-break', text: detail }) : null);
+    }
+
+    function fileReads(row: WhereRow, folder: string): HTMLElement {
+        if (!answer?.productType)
+            return readsList([['\u2014', 'Without a product type no module has categories: nothing is read.']]);
+
+        if (row.fileKinds.length === 0)
+            return readsList([['\u2014', `The type has no file category for ${row.module || 'this module'}`]]);
+
+        return readsList(row.fileKinds.map(k => [k.name, folder.trim()
+            ? pathNode(folder, k.mask ?? '')
+            : el('span', { className: 'pl-path pl-muted', text: `<root folder>/${k.mask ?? ''}` })] as [string, Node]));
+    }
+
+    function folderKind(row: WhereRow, index: number): HTMLElement {
+        const input = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input',
+            attrs: { placeholder: '/var/log/app/api or D:\\Logs\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off', spellcheck: 'false',
+                'aria-label': `Root folder of ${row.module || 'the module'}` } });
+        input.value = row.folder;
+        const mark = el('span');
+        const reads = el('div');
+        const refresh = () => {
+            clear(mark);
+            mark.appendChild(row.folder.trim() ? hereMark() : el('span', { className: 'pl-muted pl-small', text: 'none entered' }));
+            clear(reads);
+            reads.appendChild(fileReads(row, row.folder));
+        };
+        refresh();
+
+        input.addEventListener('input', () => {
+            row.folder = input.value;
+            markDirty(true);
+            refresh();
+        });
+
+        return kindBlock({ 'data-pl-root-folder': '' }, 'Root folder', [mark], false, input, reads);
+    }
+
+    function entryRow(row: WhereRow, entry: ContainerEntry, editable: boolean, key: string | null, onRemove?: () => void): HTMLElement {
+        const input = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input',
+            attrs: { 'aria-label': `Container of ${row.module || 'the module'}`, autocomplete: 'off', spellcheck: 'false', placeholder: 'container-name',
+                ...(key ? { 'data-error-key': `${key}.name` } : {}) } });
+        input.value = entry.name;
+        input.readOnly = !editable;
+
+        const match = matchSelect(entry.prefix, 'How the name matches', editable ? prefix => { entry.prefix = prefix; containersChanged(row); } : undefined);
+
+        if (key)
+            match.setAttribute('data-error-key', `${key}.prefix`);
+
+        if (editable)
+            input.addEventListener('input', () => { entry.name = input.value; containersChanged(row); });
+
+        const remove = onRemove ? button('', 'btn btn-link btn-sm p-0 text-body-secondary pl-small-link', onRemove, 'Remove this container') : null;
+
+        if (remove) {
+            remove.appendChild(el('i', { className: 'fa-solid fa-xmark', attrs: { 'aria-hidden': 'true' } }));
+            remove.setAttribute('aria-label', 'Remove this container');
+        }
+
+        return el('div', { className: 'pl-container-entry', attrs: { 'data-pl-container-entry': entry.name } }, input, match, remove ?? el('span'));
+    }
+
+    function containersChanged(row: WhereRow): void {
+        row.containersEdited = true;
+        markDirty(true);
+        row.refreshReads?.();
+    }
+
+    function setContainers(row: WhereRow, containers: ContainerEntry[] | null): void {
+        row.containers = containers && containers.length > 0 ? containers : null;
+        containersChanged(row);
+        render();
+    }
+
+    function containersKind(row: WhereRow): HTMLElement {
+        const own = row.containers;
+        const typeName = answer?.productType ?? null;
+        const marks: (Node | null)[] = [];
+        const body: (Node | null)[] = [];
+
+        if (own) {
+            marks.push(hereMark('Entered here', "This product's own containers: they replace the type's default, never add to it."));
+
+            if (row.def) {
+                const reset = button(`Reset to default (${row.def.name})`, 'btn btn-link btn-sm p-0 pl-small-link', () => setContainers(row, null),
+                    "Removes this module's own containers: its hosts read the type's default again, after Save.");
+                reset.setAttribute('data-pl-reset-default', '');
+                marks.push(reset);
+            }
+
+            own.forEach((entry, j) => body.push(entryRow(row, entry, true, `containers[${containerIndex(row) + j}]`,
+                () => setContainers(row, own.filter((_, i) => i !== j)))));
+        }
+        else if (row.def) {
+            const def = row.def;
+            const change = button('Change', 'btn btn-link btn-sm p-0 pl-small-link', () => {
+                setContainers(row, [{ ...def }]);
+                rowsBody.querySelector<HTMLInputElement>(`tr[data-pl-module-row="${CSS.escape(row.module)}"] [data-pl-containers] input`)?.focus();
+            }, "Copies the type's default into an entry of this product, to edit.");
+            change.setAttribute('data-pl-change-default', '');
+            marks.push(defaultMark(typeName), change);
+            body.push(entryRow(row, def, false, null));
+        }
+        else
+            marks.push(el('span', { className: 'pl-muted pl-small', text: 'none listed' }));
+
+        if (own || !row.def) {
+            const more = button('+ container', 'btn btn-link btn-sm p-0 pl-small-link', () => setContainers(row, [...own ?? [], { name: '', prefix: false }]),
+                'Add a container this module runs as');
+            more.setAttribute('data-pl-add-container', '');
+            body.push(el('div', {}, more));
+        }
+
+        const reads = el('div');
+        row.refreshReads = () => {
+            const read = row.containers ?? (row.def ? [row.def] : []);
+            clear(reads);
+            reads.appendChild(row.containerKind
+                ? readsList([[row.containerKind.name, read.length > 1 || read.some(e => e.prefix) ? 'reads these containers' : 'reads this container']])
+                : readsList([['\u2014', `The type has no container category for ${row.module || 'this module'}`]]));
+        };
+        row.refreshReads();
+        body.push(reads);
+
+        return kindBlock({ 'data-pl-containers': own ? 'product' : row.def ? 'type' : 'none' }, 'Containers', marks, !own && !!row.def, ...body);
+    }
+
+    // The index in the written list of a row's first own container: the rows before it, in order.
+    function containerIndex(row: WhereRow): number {
+        let index = 0;
+
+        for (const other of rows) {
+            if (other === row)
+                break;
+
+            index += other.containers?.length ?? 0;
+        }
+
+        return index;
+    }
+
     function render(): void {
         clear(rowsBody);
 
         // The product's default module is always there (the sources render it); a note only when nothing could be read.
         if (rows.length === 0 && reported.length === 0 && !answer)
-            rowsBody.appendChild(noteRow('No module folder yet.', 5));
+            rowsBody.appendChild(noteRow('No module folder yet.', 4));
+
+        let sent = 0;
 
         rows.forEach((row, index) => {
-            const module = el('input', { className: 'form-control form-control-sm pl-row-input', attrs: { placeholder: 'Api', 'aria-label': 'Module', 'data-error-key': `modules[${index}].module`, autocomplete: 'off' } });
-            const folder = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input', attrs: { placeholder: 'D:\\Logs\\Billing\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off', spellcheck: 'false' } });
-            module.value = row.module;
-            folder.value = row.folder;
-            folder.setAttribute('aria-label', `Log folder of ${row.module || 'the module'}`);
-            module.addEventListener('input', () => { row.module = module.value; row.state = undefined; markDirty(true); });
-            folder.addEventListener('input', () => { row.folder = folder.value; row.state = undefined; markDirty(true); });
+            // The error keys follow the list Save writes (modules[i]).
+            const folderIndex = sendsFolder(row) ? sent++ : sent;
+            let moduleCell: HTMLElement;
 
-            rowsBody.appendChild(el('tr', {},
-                el('td', {}, module),
-                el('td', {}, folder),
-                originCell(row.origin),
-                stateCell(row.state, refused),
-                el('td', { className: 'text-end' }, removeButton(() => { rows.splice(index, 1); markDirty(true); render(); }))));
+            if (row.inType)
+                moduleCell = el('td', { className: 'pl-where-module', text: row.module });
+            else {
+                const module = el('input', { className: 'form-control form-control-sm pl-row-input', attrs: { placeholder: 'Api', 'aria-label': 'Module', 'data-error-key': `modules[${folderIndex}].module`, autocomplete: 'off' } });
+                module.value = row.module;
+                module.addEventListener('input', () => {
+                    row.module = module.value;
+                    row.folderState = undefined;
+                    markDirty(true);
+                });
+                moduleCell = el('td', {}, module);
+            }
+
+            const where = el('td', { className: 'pl-where-cell' },
+                row.showFolder ? folderKind(row, folderIndex) : null,
+                showsContainers(row) ? containersKind(row) : null);
+
+            // A module of the product only: it may get containers too.
+            if (!row.inType && !showsContainers(row)) {
+                const more = button('+ container', 'btn btn-link btn-sm p-0 pl-small-link', () => setContainers(row, [{ name: '', prefix: false }]),
+                    'Add a container this module runs as');
+                more.setAttribute('data-pl-add-container', '');
+                where.appendChild(more);
+            }
+
+            const removable = !row.inType || row.folder.trim() !== '' || row.containers !== null;
+
+            rowsBody.appendChild(el('tr', { attrs: { 'data-pl-module-row': row.module } },
+                moduleCell,
+                where,
+                stateCell(row),
+                el('td', { className: 'text-end' }, removable ? removeButton(() => {
+                    if (row.inType) {
+                        row.folder = '';
+                        row.containers = null;
+                        row.containersEdited = true;
+                    }
+                    else
+                        rows.splice(index, 1);
+
+                    markDirty(true);
+                    render();
+                }, row.inType ? "Removes what this product entered for the module: its root folder and its own containers." : undefined) : null)));
         });
 
         // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
-        for (const row of reported)
+        for (const row of reported) {
+            const kinds = typeTree.find(m => m.name === row.module)?.kinds.filter(k => !readsContainer(k)) ?? [];
+
             rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
                 el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row, refused) : null),
-                cell(row.folder, 'font-monospace small text-break'),
-                originCell(row.origin, row.host),
-                stateCell(row, refused),
+                el('td', { className: 'pl-where-cell' },
+                    kindBlock({ 'data-pl-root-folder': 'reported' }, 'Root folder',
+                        [hereMark(row.host ? `Application (${row.host})` : 'Application (every host)', 'Reported by the module through its collector: shown read-only, Save never sends it.')], false,
+                        el('div', { className: 'font-monospace small text-break', text: row.folder }),
+                        kinds.length > 0 ? readsList(kinds.map(k => [k.name, pathNode(row.folder, k.mask ?? '')] as [string, Node])) : null)),
+                el('td', {}, stateWithDetail(row.state, row.detail)),
                 el('td', { className: 'text-end' },
                     removeButton(() => void removeReported(row), `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`))));
+        }
 
         // Only over a table that was read: after a failed read nothing is known about the reported rows.
         show(byId('plModNoneReported'), !!answer && reported.length === 0);
+        show(ruleNote, rows.some(showsContainers));
         renderSources();
     }
 
@@ -511,7 +809,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             return;
 
         if (sourcesFailure !== null) {
-            sourceBody.appendChild(noteRow(`The product's sources could not be read: ${sourcesFailure}`, 5));
+            sourceBody.appendChild(noteRow(`The product's sources could not be read: ${sourcesFailure}`, 4));
             return;
         }
 
@@ -522,8 +820,8 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         sourceBody.appendChild(el('tr', { attrs: { 'data-pl-source': root.id, 'data-pl-source-module': answer.productName } },
             el('td', { className: 'pl-source-module', text: answer.productName, attrs: { title: DefaultModuleTitle } }),
-            el('td', { className: 'pl-source-cell' }, el('span', { className: 'pl-source-kind', text: root.kind }), ' ', readsNode(root.source)),
-            el('td', { className: 'pl-muted', text: setByText(root), attrs: { title: setByTitle(root, answer.productType) } }),
+            el('td', { className: 'pl-source-cell' }, el('span', { className: 'pl-source-kind', text: root.kind }), ' ', readsNode(root.source), ' ',
+                defaultMark(null, setByText(root)), el('span', { className: 'visually-hidden', text: setByTitle(root, answer.productType) })),
             sourceStateCell(root.state, refused),
             el('td')));
     }
@@ -557,6 +855,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         // The hosts card and the product's sources (with their states from the same hosts answer) are read beside the table.
         const sourcesRead = Promise.all([loadShippingHosts(id, () => id === productId), get<ProductLogs>('Product', { productId: id })]);
         const result = await get<ProductModuleLogs>('ProductModules', { productId: id });
+        // The type's tree: which modules have file categories (and their masks) and a container category.
+        const tree = !failed(result) && result.data.productType ? await get<ProductType>('ProductType', { name: result.data.productType }) : null;
         const [hosts, product] = await sourcesRead;
 
         if (id !== productId)
@@ -580,6 +880,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         }
 
         answer = result.data;
+        typeTree = tree && !failed(tree) ? tree.data.modules ?? [] : [];
         setText(byId('plModProductName'), answer.productName);
         renderType(answer.productType);
         show(typeBox, true);
@@ -591,22 +892,30 @@ function initProductTab(data: PageData): () => Promise<void> {
             return;
         }
 
-        rows = answer.modules.filter(m => m.origin !== 'collector').map(m => ({ module: m.module, folder: m.folder, origin: m.origin, state: m }));
+        rows = buildRows(answer.modules, answer.containers ?? [], answer.containerModules ?? []);
         markDirty(false);
         render();
     }
 
     byId('plModAdd').addEventListener('click', () => {
-        rows.push({ module: '', folder: '', origin: 'administrator' });
+        rows.push({ module: '', inType: false, added: true, fileKinds: [], containerKind: null, folder: '', showFolder: true,
+            containers: null, def: null, containersEdited: false });
         markDirty(true);
         render();
     });
 
-    byId('plModSave').addEventListener('click', () => void whileSaving(pane, async () => {
+    // Drawn again first, so the fields' error keys follow the lists written.
+    byId('plModSave').addEventListener('click', () => { render(); void save(); });
+
+    const save = () => whileSaving(pane, async () => {
         if (!productId || !answer)
             return;
 
-        const body = { modules: rows.map(r => ({ module: r.module.trim(), folder: r.folder.trim() })), expectedRevision: answer.revision };
+        const body = {
+            modules: rows.filter(sendsFolder).map(r => ({ module: r.module.trim(), folder: r.folder.trim() })),
+            containers: rows.flatMap(r => (r.containers ?? []).map(c => ({ module: r.module.trim(), name: c.name.trim(), prefix: c.prefix }))),
+            expectedRevision: answer.revision,
+        };
         const result = await post<unknown>('SetProductModules', { productId }, body);
 
         if (failed(result)) {
@@ -615,7 +924,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         }
 
         await open(productId);
-    }));
+    });
 
     // The product's type, as the Products tab sets it (SetProductType): the module table is read again after it.
     typeChange.addEventListener('click', () => {
@@ -701,7 +1010,16 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const applied = byId('plKindApplied');
     const name = byId<HTMLInputElement>('plKindName');
     const mask = byId<HTMLInputElement>('plKindMask');
-    const maskLabel = byId('plKindMaskLabel');
+    const readsFrom = byId<HTMLSelectElement>('plKindReadsFrom');
+    const filesBox = byId('plKindFilesBox');
+    const filesOn = byId('plKindFilesOn');
+    const containersBox = byId('plKindContainersBox');
+    const containersNote = byId('plKindContainersNote');
+    const containersOn = byId('plKindContainersOn');
+    const defaultsBox = byId('plKindDefaults');
+    const defaultName = byId<HTMLInputElement>('plKindDefaultName');
+    const defaultMatch = byId<HTMLSelectElement>('plKindDefaultMatch');
+    const defaultPrefilled = byId('plKindDefaultPrefilled');
     const parsingSelect = byId<HTMLSelectElement>('plKindParsing');
     const usedBy = byId('plKindUsedBy');
     const parsingFields = byId('plKindParsingFields');
@@ -734,6 +1052,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
     let selected: { module: number; kind: number } | null = null;
     let selectedDeclared: { module: string; kind: string } | null = null;
     let states: Map<string, ModuleLog> = new Map();
+    // The module table of the product in "State of" (its folders, its containers with their states): the "On <product>"
+    // lines of a category's card.
+    let stateModules: ProductModuleLogs | null = null;
+    // The modules whose default container this draft prefilled from the module's name (mockup v3).
+    let prefilled: Set<string> = new Set();
     // The kinds the applications declare, per module and kind name (#2118 part 5c): of the product chosen in "State of",
     // or of every product of the type.
     let declared: Map<string, Map<string, DeclaredOnType>> = new Map();
@@ -915,10 +1238,17 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
             module.kinds.forEach((kind, k) => {
                 const active = selected?.module === m && selected?.kind === k;
-                const kindState = state?.kinds.find(s => s.kind === kind.name && s.origin !== 'application');
+                // A container category's state is its module's containers' (containerModules), a file category's its folder row's.
+                const kindState = readsContainer(kind)
+                    ? stateModules?.containerModules?.find(c => c.module === module.name)?.kinds.find(s => s.kind === kind.name)
+                    : state?.kinds.find(s => s.kind === kind.name && s.origin !== 'application');
+
+                // The mark sits in the button, after the name, hidden from its accessible name.
+                const pickKind = button(kind.name || '(unnamed)', 'pl-tree-pick', () => pick({ module: m, kind: k }));
+                pickKind.appendChild(readsMark(kind));
 
                 kinds.appendChild(el('li', { className: `pl-tree-kind${active ? ' pl-selected' : ''}`, attrs: { 'data-pl-kind': kind.name } },
-                    button(kind.name || '(unnamed)', 'pl-tree-pick', () => pick({ module: m, kind: k })),
+                    pickKind,
                     kindStateOnTree(kindState, refused)));
             });
 
@@ -1183,13 +1513,19 @@ function initTypeTab(data: PageData): () => Promise<void> {
         renderTitle();
         name.value = kind.name;
 
-        // A container category has no files to read (server 3.46.18; edited on this page later): its mask is not shown, and
-        // the field says what it reads instead.
+        // Mockup v3 (#2118, 2026-12-15): a file category names files under the module's root folder, a container category
+        // reads the module's containers; under each, what that is on the product in "State of".
         const container = readsContainer(kind);
-        mask.readOnly = container;
-        mask.value = container ? '' : kind.mask;
-        mask.placeholder = container ? 'Reads from: Container (names set on each product)' : '* Info.log';
-        maskLabel.textContent = container ? 'Reads from' : 'Files to read';
+        const key = `modules[${selected.module}].kinds[${selected.kind}]`;
+        name.setAttribute('data-error-key', `${key}.name`);
+        mask.setAttribute('data-error-key', `${key}.mask`);
+        readsFrom.setAttribute('data-error-key', `${key}.readsFrom`);
+        readsFrom.value = container ? 'container' : 'files';
+        mask.value = kind.mask ?? '';
+        show(filesBox, !container);
+        show(containersBox, container);
+        renderDefaults();
+        renderOnLines();
         fillSelect(parsingSelect, parsings.map(p => ({ value: p.name, text: p.name })), kind.parsing, '(no parsing: lines are stored as they are)');
 
         const parsing = parsingOf(kind);
@@ -1212,6 +1548,72 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         if (kind && selected)
             title.append(modules[selected.module].name, el('span', { className: 'text-body-secondary fw-normal', text: ' / ' }), kind.name || '(new category)');
+    }
+
+    // The module's default container on top of the card, while the module has a container category (mockup v3).
+    function renderDefaults(): void {
+        const module = selected ? modules[selected.module] : null;
+        const shown = !!module && module.kinds.some(readsContainer);
+        show(defaultsBox, shown);
+
+        if (!module || !shown)
+            return;
+
+        setText(byId('plKindDefaultsHead'), `Module ${module.name}: where its logs are, by default`);
+        defaultName.value = module.defaultContainer?.name ?? '';
+        defaultMatch.value = module.defaultContainer?.prefix ? 'prefix' : 'exact';
+        defaultName.setAttribute('data-error-key', `modules[${selected!.module}].defaultContainer.name`);
+        defaultMatch.setAttribute('data-error-key', `modules[${selected!.module}].defaultContainer.prefix`);
+        show(defaultPrefilled, prefilled.has(module.name));
+    }
+
+    // "On <product>": what the open category reads on the product in "State of", from its module table: the full paths
+    // under the module's root folder, or the containers it reads (its own, else the type's default).
+    function renderOnLines(): void {
+        const kind = currentKind();
+        const moduleName = selected ? modules[selected.module]?.name ?? '' : '';
+        const product = stateModules;
+        clear(filesOn);
+        clear(containersOn);
+        setText(containersNote, `The product's containers for ${moduleName}, or the default container above. Read on Linux hosts only.`);
+
+        if (!kind)
+            return;
+
+        if (!product) {
+            const none = 'Choose a product in "State of" to see what it reads.';
+            setText(filesOn, none);
+            setText(containersOn, none);
+            return;
+        }
+
+        const on = el('span', { className: 'pl-muted', text: `On ${product.productName}: ` });
+
+        if (!readsContainer(kind)) {
+            const own = product.modules.find(m => m.module === moduleName && m.origin !== 'collector');
+            const reported = product.modules.filter(m => m.module === moduleName && m.origin === 'collector');
+
+            if (own)
+                filesOn.append(on, el('span', { className: 'pl-chip' }, pathNode(own.folder, kind.mask ?? '')), ' ', hereMark(`entered on ${product.productName}`));
+            else if (reported.length > 0)
+                filesOn.append(on, ...reported.flatMap(r => [el('span', { className: 'pl-chip' }, pathNode(r.folder, kind.mask ?? '')),
+                    hereMark(r.host ? `reported from ${r.host}` : 'reported for every host', 'Reported by the module through its collector.'), ' ']));
+            else
+                filesOn.append(on, el('span', { className: 'text-danger', attrs: { 'data-pl-no-folder': '' }, text: `${product.productName} has no folder for this module` }));
+
+            return;
+        }
+
+        const state = product.containerModules?.find(c => c.module === moduleName);
+        const read = (state?.containers ?? []).map(c => ({ name: c.name, prefix: !!c.prefix }));
+
+        if (read.length === 0) {
+            containersOn.append(on, el('span', { attrs: { 'data-pl-no-containers': '' }, text: `${product.productName} lists no containers for this module` }));
+            return;
+        }
+
+        containersOn.append(on, ...read.map(containerChip), ' ',
+            state?.setBy === 'type' ? defaultMark(null, 'default from type') : hereMark(`entered on ${product.productName}`));
     }
 
     function renderAll(): void {
@@ -1237,7 +1639,50 @@ function initTypeTab(data: PageData): () => Promise<void> {
             kind.mask = mask.value;
             markDirty(true);
             renderTree();
+            renderOnLines();
         }
+    });
+
+    // Files or Container: a module's first container category prefills its default container from the module's name.
+    readsFrom.addEventListener('change', () => {
+        const kind = currentKind();
+
+        if (!kind || !selected)
+            return;
+
+        const module = modules[selected.module];
+        const hadContainer = module.kinds.some(k => k !== kind && readsContainer(k));
+        kind.readsFrom = readsFrom.value;
+
+        if (readsContainer(kind) && !hadContainer && !module.defaultContainer?.name) {
+            module.defaultContainer = { name: module.name, prefix: false };
+            prefilled.add(module.name);
+        }
+
+        markDirty(true);
+        renderAll();
+    });
+
+    defaultName.addEventListener('input', () => {
+        const module = selected ? modules[selected.module] : null;
+
+        if (!module)
+            return;
+
+        module.defaultContainer = { name: defaultName.value, prefix: defaultMatch.value === 'prefix' };
+        prefilled.delete(module.name);
+        show(defaultPrefilled, false);
+        markDirty(true);
+    });
+
+    defaultMatch.addEventListener('change', () => {
+        const module = selected ? modules[selected.module] : null;
+
+        if (!module)
+            return;
+
+        module.defaultContainer = { name: defaultName.value, prefix: defaultMatch.value === 'prefix' };
+        markDirty(true);
     });
 
     parsingSelect.addEventListener('change', () => {
@@ -1365,7 +1810,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
         if (type && treeDirty) {
             const used = new Set(modules.flatMap(m => m.kinds.map(k => k.parsing)).filter(p => !!p));
             const body = {
-                modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: (k.mask ?? '').trim(), parsing: k.parsing, readsFrom: k.readsFrom })) })),
+                modules: modules.map(m => ({
+                    name: m.name,
+                    kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: readsContainer(k) ? null : (k.mask ?? '').trim(), parsing: k.parsing, readsFrom: k.readsFrom })),
+                    ...defaultOfWrite(m),
+                })),
                 parsings: parsings.filter(p => used.has(p.name)),
                 switchedOffKinds: switchedOff,
                 expectedRevision: type.revision,
@@ -1379,6 +1828,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
             type = result.data;
             treeDirty = false;
+            prefilled = new Set();
         }
 
         if (sourcesDirty) {
@@ -1419,7 +1869,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
         // "State of" opens at the type's first product (owner, 2026-12-12); a choice made on the same type is kept.
         const sameType = type?.name === next.name;
         type = next;
-        modules = (next.modules ?? []).map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ ...k })) }));
+        modules = (next.modules ?? []).map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ ...k })), defaultContainer: m.defaultContainer ? { ...m.defaultContainer } : null }));
+        prefilled = new Set();
         parsings = (next.parsings ?? []).map(p => ({ ...p }));
         switchedOff = (next.switchedOffKinds ?? []).map(k => ({ ...k }));
         ownerProduct = null;
@@ -1477,6 +1928,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const products = productId ? [productId] : type?.productIds ?? [];
         const ownerId = ownerProduct?.productId ?? null;
         states = new Map();
+        stateModules = null;
         declared = new Map();
         sources = [];
         sourcesOf = null;
@@ -1516,6 +1968,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         for (const result of results) {
             if (failed(result))
                 continue;
+
+            if (productId)
+                stateModules = result.data;
 
             for (const module of result.data.modules) {
                 if (productId && !states.has(module.module))

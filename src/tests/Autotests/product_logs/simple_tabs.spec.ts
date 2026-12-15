@@ -116,16 +116,15 @@ test.describe('Product logs page: the two simple tabs', () => {
     await expect(page.locator('#plModProductType')).toHaveText(typeName);
     await expect(page.locator('#plModTypeEdit')).toBeHidden();
 
-    // A folder entered here: a row of the card, saved.
-    await page.locator('#plModAdd').click();
-    const row = page.locator('#plModRows tr').filter({ has: page.locator('input') });
-    await row.locator('input').nth(0).fill('Api');
-    await row.locator('input').nth(1).fill('/var/log/pl-simple/api');
+    // The type's module is a row of the card (mockup v3, server 3.46.21): its root folder entered here, saved.
+    const row = page.locator('#plModRows tr[data-pl-module-row="Api"]');
+    await expect(row.getByLabel('Root folder of Api')).toHaveValue('');
+    await row.getByLabel('Root folder of Api').fill('/var/log/pl-simple/api');
     const saved = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductModules'));
     await page.locator('#plModSave').click();
     expect((await saved).ok()).toBe(true);
     await expect(page.locator('#plModDirty')).toBeHidden();
-    await expect(page.locator('#plModRows tr').filter({ has: page.locator('input') })).toContainText('Entered here');
+    await expect(row).toContainText('Entered here');
 
     // The host details under the hosts card say what the server composes for each platform.
     await expect(page.locator('#plModHostDetails')).toBeVisible();
