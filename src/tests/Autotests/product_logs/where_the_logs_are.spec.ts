@@ -190,9 +190,12 @@ test.describe('Product logs page: where the logs are', () => {
     await expect(page.locator('table:has(#plModRows) thead th')).toHaveText(['Module', 'Where the logs are', 'State', 'Actions']);
     await expect(page.locator('#plModEffectiveRule')).toHaveText("A host reads the product's own entry if there is one, otherwise the type's default.");
 
-    // api: a root folder to enter (each file category under it) and its container from the type's default.
+    // api: no root folder yet, reported or entered: said so, with Change and no empty input (each file category under it),
+    // and its container from the type's default.
     const api = row(page, 'api');
-    await expect(api.locator('[data-pl-root-folder] input')).toHaveValue('');
+    await expect(api.locator('[data-pl-root-folder="none"]')).toContainText('The module has not reported its folder yet');
+    await expect(api.locator('[data-pl-root-folder] input')).toHaveCount(0);
+    await expect(api.locator('button[data-pl-change-folder]')).toHaveText('Change');
     await expect(api.locator('[data-pl-root-folder] .pl-where-reads')).toContainText('<root folder>/requests-*.log');
     const apiContainers = api.locator('[data-pl-containers]');
     await expect(apiContainers).toHaveAttribute('data-pl-containers', 'type');
@@ -223,6 +226,10 @@ test.describe('Product logs page: where the logs are', () => {
 
     const api = row(page, 'api');
     await expect(api.locator('[data-pl-state-of="folder"]')).toContainText('No root folder');
+    await api.locator('button[data-pl-change-folder]').click();
+    // Opened empty: nothing to save until a folder is typed.
+    await expect(api.getByLabel('Root folder of api')).toBeFocused();
+    await expect(page.locator('#plModDirty')).toBeHidden();
     await api.getByLabel('Root folder of api').fill('/srv/shop/api');
     // The state follows the edit: the old one is not left beside the new value.
     await expect(api.locator('[data-pl-state-of="folder"]')).toContainText('Not saved');
@@ -242,6 +249,7 @@ test.describe('Product logs page: where the logs are', () => {
     await expect(worker.locator('[data-pl-state-of="containers"]')).toContainText('Not saved');
 
     // A mask written with '\' joins a Linux folder with '/', as the server composes it.
+    await row(page, 'web').locator('button[data-pl-change-folder]').click();
     await row(page, 'web').getByLabel('Root folder of web').fill('/srv/shop/web');
     await expect(row(page, 'web').locator('[data-pl-root-folder] [data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/shop/web/pages/*.log');
     await row(page, 'web').getByLabel('Root folder of web').fill('');
@@ -379,6 +387,7 @@ test.describe('Product logs page: where the logs are', () => {
     await openProduct(page);
 
     // api and backup are written; web (empty) is not, and must not take backup's error key.
+    await row(page, 'web').locator('button[data-pl-change-folder]').click();
     await row(page, 'backup').getByLabel('Root folder of backup').fill('relative/backup');
     const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductModules'));
     await page.locator('#plModSave').click();

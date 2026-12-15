@@ -118,6 +118,8 @@ test.describe('Product logs page: the two simple tabs', () => {
 
     // The type's module is a row of the card (mockup v3, server 3.46.21): its root folder entered here, saved.
     const row = page.locator('#plModRows tr[data-pl-module-row="Api"]');
+    await expect(row).toContainText('The module has not reported its folder yet');
+    await row.locator('button[data-pl-change-folder]').click();
     await expect(row.getByLabel('Root folder of Api')).toHaveValue('');
     await row.getByLabel('Root folder of Api').fill('/var/log/pl-simple/api');
     const saved = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductModules'));

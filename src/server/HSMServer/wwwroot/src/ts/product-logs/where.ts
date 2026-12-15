@@ -1,5 +1,5 @@
 // "Where the logs are" (#2118, the owner's mockup v3 of 2026-12-15): the pieces both simple tabs draw the same way. A
-// module keeps its logs in a root folder (entered on the product) and/or in containers (entered on the product, else the
+// module keeps its logs in a root folder (reported by the module, or entered on the product) and/or in containers (entered on the product, else the
 // type's default container); a type's file category names files under the module's root folder, its container category
 // reads the module's containers. Display only: what is read stays the server's.
 
@@ -83,6 +83,12 @@ export function defaultMark(typeName: string | null, text?: string): HTMLElement
 // "Entered here": the product's own entry is read.
 export function hereMark(text: string = 'Entered here', title?: string): HTMLElement {
     return el('span', { className: 'pl-src pl-src-here', text, attrs: { title: title ?? 'Entered on this product: read on every host of the product.' } });
+}
+
+// "Reported by the module": the folder its collector reported is read (read-only here).
+export function reportedMark(): HTMLElement {
+    return el('span', { className: 'pl-src pl-src-default', text: 'Reported by the module',
+        attrs: { title: 'The module reported its folder through its collector. Change enters another folder on this product.' } });
 }
 
 // A kind of "Where the logs are" (Root folder, Containers): a label line, then what is entered, then what the type reads

@@ -482,6 +482,35 @@
     color: var(--bs-secondary-color);
 }
 
+/* A folder the module reported, per host: its host, the path greyed as any value not entered here, and Remove. */
+#productLogsPage .pl-reported-folder + .pl-reported-folder {
+    margin-top: 8px;
+}
+
+#productLogsPage .pl-reported-line {
+    display: grid;
+    grid-template-columns: 120px minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: baseline;
+}
+
+#productLogsPage .pl-reported-host {
+    font-size: 12px;
+}
+
+#productLogsPage .pl-reported-path {
+    font-size: 12px;
+    background-color: var(--bs-secondary-bg);
+    color: var(--bs-secondary-color);
+    border: 1px solid var(--bs-border-color);
+    border-radius: 4px;
+    padding: 3px 8px;
+}
+
+#productLogsPage .pl-reported-unused {
+    margin-top: 8px;
+}
+
 #productLogsPage .pl-where-reads {
     font-size: 12px;
     color: var(--bs-secondary-color);

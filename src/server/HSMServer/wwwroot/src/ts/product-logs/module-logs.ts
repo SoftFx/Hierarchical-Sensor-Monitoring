@@ -1,9 +1,9 @@
 // The simple path of product logs (#2118), two tabs of the page, laid out as the owner's prototype of 2026-12-08:
 // - "Logs of a product": the product chosen in the header, its product type, and the module table in one card (Module |
-//   Where the logs are | State, mockup v3 of 2026-12-15: each module's root folder and containers, where.ts), the folder
-//   each module writes its logs to, entered here (one folder on every host) or reported by the module through its
-//   collector (#2118 part 4: per host, shown read-only and never sent by Save; an administrator's row of a module wins on
-//   every host; part 5a: with the kinds its application declared, shown read-only;
+//   Where the logs are | State, mockup v3 of 2026-12-15: each module's root folder and containers, where.ts), one row per
+//   module: the folder it reported through its collector (#2118 part 4: per host, shown read-only), which Change replaces
+//   with a folder entered here (one folder, read on every host) and Reset brings back (owner, 2026-12-15);
+//   part 5a: with the kinds its application declared, shown read-only;
 //   part 5c: read, each with its state, or marked overridden where the type has a kind of the same name in the module;
 //   part 5e: or marked switched off on the type); then the card of the hosts that ship the product's logs.
 // - "Logs of a type": the type chosen in the header, the tree module -> category (kind) in one card, each category with one
@@ -33,7 +33,7 @@ import { appMarker, notYet, notYetButton, notYetMark } from './placeholders';
 import { loadShippingHosts } from './shipping-hosts';
 import { DefaultModuleTitle, readsNode, setByText, setByTitle, SourceGroup, SourceRow, SourceState, sourceGroups, sourceState } from './product-sources';
 import { newSource, sourceCard } from './source-card';
-import { containerChip, ContainerEntry, defaultMark, EffectiveRule, entryOf, hereMark, kindBlock, matchSelect, pathNode, readsList } from './where';
+import { containerChip, ContainerEntry, defaultMark, EffectiveRule, entryOf, hereMark, kindBlock, matchSelect, pathNode, readsList, reportedMark } from './where';
 
 export interface ModuleLogsTabs {
     loadProduct(): Promise<void>;
@@ -213,8 +213,9 @@ function defaultOfWrite(module: TypeModule): { defaultContainer?: { name?: strin
 // The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
 // its start pattern and VRL behind an expander. Read from part 5c: each shows its own state (from the row's kinds), or
 // the mark that the type's kind of that name wins, or (part 5e) that the type switched it off. A row that is not read (an
-// administrator's row of the module, the set-aside rule) says why in its own state.
-function declaredKinds(row: ModuleLog, refused: readonly string[]): HTMLElement {
+// administrator's row of the module, the set-aside rule) says why in its own state. `host`: named when several hosts
+// reported the module. `replaced`: a folder is entered here instead, so the kinds are read through the type's only.
+function declaredKinds(row: ModuleLog, refused: readonly string[], host: string | null, replaced: boolean): HTMLElement {
     const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
 
     for (const kind of row.declaredKinds ?? []) {
@@ -224,7 +225,9 @@ function declaredKinds(row: ModuleLog, refused: readonly string[]): HTMLElement 
             el('code', { className: 'small', text: kind.mask }), ' ',
             kind.overriddenByType ? overriddenMark()
                 : kind.switchedOffByType ? switchedOffMark()
-                    : read?.state ? stateText(read.state, read.detail, refused) : null);
+                    : replaced ? el('span', { className: `pl-declared-not-read ${ToneClasses.muted}`, text: 'not read: the folder is entered here',
+                        attrs: { title: "In a folder entered here only the type's categories are read." } })
+                        : read?.state ? stateText(read.state, read.detail, refused) : null);
 
         if (kind.startPattern || kind.vrl) {
             const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-body-secondary', text: 'Parsing' }));
@@ -242,7 +245,7 @@ function declaredKinds(row: ModuleLog, refused: readonly string[]): HTMLElement 
     }
 
     return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: TypeKindWins } },
-        el('div', { className: 'text-body-secondary', text: 'Categories declared by the application' }),
+        el('div', { className: 'text-body-secondary', text: `Categories declared by the application${host ? ` (${host})` : ''}` }),
         list);
 }
 
@@ -379,17 +382,22 @@ export function initModuleLogs(data: PageData): ModuleLogsTabs {
 // them, beside what the type reads there.
 interface WhereRow {
     module: string;
-    // A module of the type's tree with a category: its name is not typed here.
+    // A module of the type's tree with a category.
     inType: boolean;
+    // The folders the module reported through its collector (#2118, part 4), one per host: shown, never written by Save.
+    // Its name is then not typed here, as a type module's is not.
+    reported: ModuleLog[];
     // Added on this page and not saved yet.
     added: boolean;
     fileKinds: TypeKind[];
     containerKind: TypeKind | null;
+    // A folder is entered here (its input is drawn) rather than the module's own; Change and Reset switch it.
+    folderEntered: boolean;
     // The root folder entered here ('' while none), and the state the server answered for it (dropped by an edit).
     folder: string;
     folderState?: ModuleLog;
-    // The Root folder kind is drawn: a folder is entered, the row is the product's own, or the type reads files of the
-    // module and no application reports the module's folder.
+    // The Root folder kind is drawn: a folder is entered or reported, the row is the product's own, or the type reads
+    // files of the module.
     showFolder: boolean;
     // The product's own containers of the module; null: none, so the type's default is read where there is one.
     containers: ContainerEntry[] | null;
@@ -420,7 +428,7 @@ function initProductTab(data: PageData): () => Promise<void> {
     let answer: ProductModuleLogs | null = null;
     let typeTree: TypeModule[] = [];
     let rows: WhereRow[] = [];
-    // The rows the modules reported through their collectors (#2118, part 4): shown, never written by Save.
+    // The rows the modules reported through their collectors (#2118, part 4), drawn in the rows of their modules.
     let reported: ModuleLog[] = [];
     // The product's effective sources but the module-folder ones, by module (null: not read); or why the read failed.
     let groups: SourceGroup[] | null = null;
@@ -500,21 +508,20 @@ function initProductTab(data: PageData): () => Promise<void> {
     // Save writes the folder of a row that has one; a module added here with neither a folder nor a container is sent too,
     // so the server says what it lacks.
     function sendsFolder(row: WhereRow): boolean {
-        return row.folder.trim() !== '' || (row.added && row.containers === null);
+        return (row.folderEntered && row.folder.trim() !== '') || (row.added && row.containers === null);
     }
 
     function showsContainers(row: WhereRow): boolean {
         return row.containerKind !== null || row.containers !== null || !!row.containerState;
     }
 
-    // The table as the product enters it: the type's modules in the tree's order, then the product's own modules.
+    // One row per module: the type's modules in the tree's order, then the product's own modules, then those only reported.
     function buildRows(modules: ModuleLog[], containers: ModuleContainer[], containerModules: ProductModuleContainers[]): WhereRow[] {
         const built: WhereRow[] = [];
-        const reportedModules = new Set(reported.map(r => r.module));
         const find = (module: string) => built.find(r => r.module === module);
         const add = (module: string, inType: boolean): WhereRow => {
-            const row: WhereRow = { module, inType, added: false, fileKinds: [], containerKind: null, folder: '', showFolder: !inType,
-                containers: null, def: null, containersEdited: false };
+            const row: WhereRow = { module, inType, reported: [], added: false, fileKinds: [], containerKind: null, folderEntered: false, folder: '',
+                showFolder: !inType, containers: null, def: null, containersEdited: false };
             built.push(row);
             return row;
         };
@@ -526,11 +533,12 @@ function initProductTab(data: PageData): () => Promise<void> {
             const row = add(module.name, true);
             row.fileKinds = module.kinds.filter(k => !readsContainer(k));
             row.containerKind = module.kinds.find(readsContainer) ?? null;
-            row.showFolder = row.fileKinds.length > 0 && !reportedModules.has(module.name);
+            row.showFolder = row.fileKinds.length > 0;
         }
 
         for (const module of modules.filter(m => m.origin !== 'collector')) {
             const row = find(module.module) ?? add(module.module, false);
+            row.folderEntered = true;
             row.folder = module.folder;
             row.folderState = module;
             row.showFolder = true;
@@ -552,7 +560,31 @@ function initProductTab(data: PageData): () => Promise<void> {
             if (!row.inType && !row.folderState && row.containers !== null)
                 row.showFolder = false;
 
-        return built.filter(r => r.showFolder || showsContainers(r));
+        return placeReported(built).filter(r => r.showFolder || showsContainers(r));
+    }
+
+    // Puts the reported folders in the rows of their modules; a module only its collector names gets a row of its own,
+    // and loses it with its last reported folder unless something was entered for it. Called again when a removal
+    // re-reads the reports beside an unsaved table, so the draft keeps its rows.
+    function placeReported(table: WhereRow[]): WhereRow[] {
+        for (const row of table)
+            row.reported = row.added ? [] : reported.filter(r => r.module === row.module);
+
+        const kept = table.filter(r => r.inType || r.added || r.reported.length > 0 || r.folderEntered || !!r.folderState || showsContainers(r));
+
+        for (const report of reported) {
+            let row = kept.find(r => !r.added && r.module === report.module);
+
+            if (!row) {
+                row = { module: report.module, inType: false, reported: reported.filter(r => r.module === report.module), added: false, fileKinds: [],
+                    containerKind: null, folderEntered: false, folder: '', showFolder: true, containers: null, def: null, containersEdited: false };
+                kept.push(row);
+            }
+
+            row.showFolder = true;
+        }
+
+        return kept;
     }
 
     // Each kind's state, from the server: the folder's row state, the containers' module state. "Not saved" after an edit,
@@ -570,10 +602,14 @@ function initProductTab(data: PageData): () => Promise<void> {
         const parts: [string, Node][] = [];
 
         if (row.showFolder) {
-            if (row.folderState && row.folder === row.folderState.folder)
+            if (row.folderEntered && row.folderState && row.folder === row.folderState.folder)
                 parts.push(['Root folder', stateWithDetail(row.folderState.state, row.folderState.detail)]);
             else if (row.folder.trim() || row.folderState)
                 parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'Not saved' })]);
+            // Nothing entered: each host reads the folder the module reported from it.
+            else if (row.reported.length > 0)
+                for (const report of row.reported)
+                    parts.push([row.reported.length > 1 ? `Root folder, ${hostOf(report)}` : 'Root folder', stateWithDetail(report.state, report.detail)]);
             else if (row.fileKinds.length > 0)
                 parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'No root folder: its file categories are not read' })]);
         }
@@ -586,7 +622,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         }
 
         for (const [label, node] of parts)
-            td.appendChild(el('div', { className: 'pl-where-state', attrs: { 'data-pl-state-of': label === 'Root folder' ? 'folder' : 'containers' } },
+            td.appendChild(el('div', { className: 'pl-where-state', attrs: { 'data-pl-state-of': label === 'Containers' ? 'containers' : 'folder' } },
                 parts.length > 1 ? el('span', { className: 'pl-muted pl-small', text: `${label}: ` }) : null, node));
 
         if (parts.length === 0)
@@ -613,9 +649,70 @@ function initProductTab(data: PageData): () => Promise<void> {
             : el('span', { className: 'pl-path pl-muted', text: `<root folder>/${k.mask ?? ''}` })] as [string, Node]));
     }
 
+    function hostOf(report: ModuleLog): string {
+        return report.host ?? 'every host';
+    }
+
+    // The folders the module reported, one per host, read-only (a report changes with the module's next one). Remove is for
+    // a host that is gone or renamed: it takes the report away on the server at once.
+    function reportedFolders(row: WhereRow, withReads: boolean): HTMLElement[] {
+        const named = row.fileKinds.length > 0 || !row.reported.some(r => r.declaredKinds?.length);
+
+        return row.reported.map(report => el('div', { className: 'pl-reported-folder', attrs: { 'data-pl-reported-host': report.host ?? '' } },
+            el('div', { className: 'pl-reported-line' },
+                el('span', { className: 'pl-reported-host text-break', text: hostOf(report) }),
+                el('div', { className: 'pl-reported-path font-monospace text-break', text: report.folder, attrs: { 'aria-readonly': 'true' } }),
+                removeButton(() => void removeReported(report), `Remove this reported folder (a host that is gone or renamed). ${ReportedRowComesBack}`)),
+            withReads && named ? fileReads(row, report.folder) : null));
+    }
+
+    function focusInFolder(row: WhereRow, what: string): void {
+        rowsBody.querySelector<HTMLElement>(`tr[data-pl-module-row="${CSS.escape(row.module)}"] [data-pl-root-folder] ${what}`)?.focus();
+    }
+
+    // Change: a folder entered here, from the one the module reported (one a host reads, if any is).
+    function changeFolder(row: WhereRow): void {
+        const from = row.reported.find(r => r.state !== 'refused' && r.state !== 'notSent') ?? row.reported[0];
+        row.folderEntered = true;
+        row.folder = from?.folder ?? '';
+
+        // An input opened empty changes nothing until a folder is typed.
+        if (row.folder || row.folderState)
+            markDirty(true);
+
+        render();
+        focusInFolder(row, 'input');
+    }
+
+    // Reset: the module's own folder again. Save then removes the folder entered here; the reported ones were never gone.
+    function resetFolder(row: WhereRow): void {
+        if (row.folder.trim() || row.folderState)
+            markDirty(true);
+
+        row.folderEntered = false;
+        row.folder = '';
+        render();
+        focusInFolder(row, 'button[data-pl-change-folder]');
+    }
+
+    // The root folder of a module (owner, 2026-12-15): the module sets it itself, through its collector, and an
+    // administrator may enter another with Change. Three states: reported, entered here, neither.
     // index: the row's place in the folders Save writes; null when Save does not write its folder (no key, so the error of
     // another row's folder never lands here).
     function folderKind(row: WhereRow, index: number | null): HTMLElement {
+        if (!row.folderEntered) {
+            const isReported = row.reported.length > 0;
+            const change = button('Change', 'btn btn-link btn-sm p-0 pl-small-link', () => changeFolder(row),
+                isReported ? 'Enter another folder here: it is read on every host of the product instead of the reported one.'
+                    : 'Enter the folder here: it is read on every host of the product.');
+            change.setAttribute('data-pl-change-folder', '');
+
+            return isReported
+                ? kindBlock({ 'data-pl-root-folder': 'reported' }, 'Root folder', [reportedMark(), change], false, ...reportedFolders(row, true))
+                : kindBlock({ 'data-pl-root-folder': 'none' }, 'Root folder',
+                    [el('span', { className: 'pl-muted pl-small', text: 'The module has not reported its folder yet' }), change], false, fileReads(row, ''));
+        }
+
         const input = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input',
             attrs: { placeholder: '/var/log/app/api or D:\\Logs\\Api', ...(index !== null ? { 'data-error-key': `modules[${index}].folder` } : {}),
                 autocomplete: 'off', spellcheck: 'false', 'aria-label': `Root folder of ${row.module || 'the module'}` } });
@@ -637,7 +734,19 @@ function initProductTab(data: PageData): () => Promise<void> {
             row.refreshState?.();
         });
 
-        return kindBlock({ 'data-pl-root-folder': '' }, 'Root folder', [mark], false, input, reads);
+        // A module typed here that has nothing but its folder: the row's Remove takes it away.
+        const reset = row.inType || row.reported.length > 0 || row.containers !== null
+            ? button('Reset', 'btn btn-link btn-sm p-0 pl-small-link', () => resetFolder(row), row.reported.length > 0
+                ? 'Removes the folder entered here: each host reads the folder the module reported again, after Save.'
+                : 'Removes the folder entered here, after Save.')
+            : null;
+        reset?.setAttribute('data-pl-reset-folder', '');
+
+        return kindBlock({ 'data-pl-root-folder': 'product' }, 'Root folder',
+            [mark, reset, el('span', { className: 'pl-muted pl-small', text: 'Applies to every host of the product' })], false, input, reads,
+            row.reported.length > 0 ? el('div', { className: 'pl-reported-unused', attrs: { 'data-pl-reported-unused': '' } },
+                el('div', { className: 'pl-muted pl-small', text: 'Reported by the module, not read while a folder is entered here:' }),
+                ...reportedFolders(row, false)) : null);
     }
 
     function entryRow(row: WhereRow, entry: ContainerEntry, editable: boolean, key: string | null, onRemove?: () => void): HTMLElement {
@@ -753,7 +862,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         clear(rowsBody);
 
         // The product's default module is always there (the sources render it); a note only when nothing could be read.
-        if (rows.length === 0 && reported.length === 0 && !answer)
+        if (rows.length === 0 && !answer)
             rowsBody.appendChild(noteRow(loading ? 'Reading the product\u2026' : 'No module folder yet.', 4));
 
         syncBusy();
@@ -768,8 +877,13 @@ function initProductTab(data: PageData): () => Promise<void> {
                 : row.containers?.length ? `containers[${containerIndex(row)}].module` : null;
             let moduleCell: HTMLElement;
 
-            if (row.inType)
-                moduleCell = el('td', { className: 'pl-where-module', text: row.module });
+            const severalHosts = row.reported.length > 1;
+            // Its name is the type's or its collector's: not typed here.
+            const named = row.inType || row.reported.length > 0;
+
+            if (named)
+                moduleCell = el('td', { className: 'pl-where-module' }, row.module,
+                    ...row.reported.filter(r => r.declaredKinds?.length).map(r => declaredKinds(r, refused, severalHosts ? hostOf(r) : null, row.folderEntered)));
             else {
                 const module = el('input', { className: 'form-control form-control-sm pl-row-input',
                     attrs: { placeholder: 'Api', 'aria-label': 'Module', ...(moduleKey ? { 'data-error-key': moduleKey } : {}), autocomplete: 'off' } });
@@ -794,41 +908,26 @@ function initProductTab(data: PageData): () => Promise<void> {
                 where.appendChild(more);
             }
 
-            const removable = !row.inType || row.folder.trim() !== '' || row.containers !== null;
+            const removable = !named || row.folder.trim() !== '' || row.containers !== null;
 
-            rowsBody.appendChild(el('tr', { attrs: { 'data-pl-module-row': row.module } },
+            rowsBody.appendChild(el('tr', { attrs: { 'data-pl-module-row': row.module, ...(row.reported.length > 0 ? { 'data-pl-reported': '' } : {}) } },
                 moduleCell,
                 where,
                 stateCell(row),
                 el('td', { className: 'text-end' }, removable ? removeButton(() => {
-                    if (row.inType) {
+                    if (named) {
+                        row.folderEntered = false;
                         row.folder = '';
+                        row.containersEdited = row.containersEdited || row.containers !== null;
                         row.containers = null;
-                        row.containersEdited = true;
                     }
                     else
                         rows.splice(index, 1);
 
                     markDirty(true);
                     render();
-                }, row.inType ? "Removes what this product entered for the module: its root folder and its own containers." : undefined) : null)));
+                }, named ? "Removes what this product entered for the module: its root folder and its own containers." : undefined) : null)));
         });
-
-        // Read-only: a reported row changes with the module's next report. Remove takes it away on the server at once.
-        for (const row of reported) {
-            const kinds = typeTree.find(m => m.name === row.module)?.kinds.filter(k => !readsContainer(k)) ?? [];
-
-            rowsBody.appendChild(el('tr', { attrs: { 'data-pl-reported': '' } },
-                el('td', {}, row.module, row.declaredKinds?.length ? declaredKinds(row, refused) : null),
-                el('td', { className: 'pl-where-cell' },
-                    kindBlock({ 'data-pl-root-folder': 'reported' }, 'Root folder',
-                        [hereMark(row.host ? `Application (${row.host})` : 'Application (every host)', 'Reported by the module through its collector: shown read-only, Save never sends it.')], false,
-                        el('div', { className: 'font-monospace small text-break', text: row.folder }),
-                        kinds.length > 0 ? readsList(kinds.map(k => [k.name, pathNode(row.folder, k.mask ?? '')] as [string, Node])) : null)),
-                el('td', {}, stateWithDetail(row.state, row.detail)),
-                el('td', { className: 'text-end' },
-                    removeButton(() => void removeReported(row), `Remove this reported row (a host that is gone or renamed). ${ReportedRowComesBack}`))));
-        }
 
         // Only over a table that was read: after a failed read nothing is known about the reported rows.
         show(byId('plModNoneReported'), !!answer && reported.length === 0);
@@ -933,8 +1032,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             reported = [];
 
             // The removal went through, only the re-read failed: the unsaved rows stay; reopening the product reads it again.
-            if (keepDraftAt === undefined)
-                rows = [];
+            rows = keepDraftAt === undefined ? [] : placeReported(rows);
 
             render();
             return;
@@ -954,6 +1052,7 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         if (keepDraftAt !== undefined) {
             answer.revision = keepDraftAt;
+            rows = placeReported(rows);
             render();
             return;
         }
@@ -967,7 +1066,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (loading || !answer)
             return;
 
-        rows.push({ module: '', inType: false, added: true, fileKinds: [], containerKind: null, folder: '', showFolder: true,
+        rows.push({ module: '', inType: false, reported: [], added: true, fileKinds: [], containerKind: null, folderEntered: true, folder: '', showFolder: true,
             containers: null, def: null, containersEdited: false });
         markDirty(true);
         render();

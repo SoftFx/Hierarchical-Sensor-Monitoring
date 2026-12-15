@@ -103,7 +103,8 @@ test.describe('Product logs page: removing a reported row', () => {
 
     const row = reportedRow(page);
     await expect(row).toHaveCount(1);
-    await expect(row).toContainText(`Application (${host})`);
+    await expect(row).toContainText('Reported by the module');
+    await expect(row.locator('[data-pl-reported-host]')).toContainText(host);
 
     // Remove is a working control now; Open logs, in the product's header, is still a placeholder.
     const remove = row.locator('button:not([data-pl-not-yet])', { hasText: 'Remove' });
