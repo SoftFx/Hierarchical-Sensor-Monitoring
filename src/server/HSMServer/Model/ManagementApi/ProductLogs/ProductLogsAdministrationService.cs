@@ -211,6 +211,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Skipped = k.Skipped,
             Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
             Origin = k.Declared ? "application" : "type",
+            DeclaredFrom = k.DeclaredFrom,
             State = ProductLogsDtoMapper.ModuleStateName(k.State),
             Detail = k.Detail,
             Note = k.Note,

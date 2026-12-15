@@ -174,7 +174,8 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="LogSourceOrigin.Administrator"/>, part 2) is the folder on every host of the product, one per module. A
     /// collector's row (<see cref="LogSourceOrigin.Collector"/>, part 4) is the folder a module reported from
     /// <see cref="Host"/>, one per module and host; without a host (the collector has no computer name) it is the folder
-    /// on every host. An administrator's row of a module wins over every collector's row of it, on every host.
+    /// on every host. An administrator's row of a module is the folder read instead of every one its collectors reported, on
+    /// every host; the kinds they declared are read in it.
     /// </summary>
     public sealed record LogModuleFolder
     {

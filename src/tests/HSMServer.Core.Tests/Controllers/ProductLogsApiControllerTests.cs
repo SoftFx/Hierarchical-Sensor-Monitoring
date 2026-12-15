@@ -789,6 +789,34 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(declared, _model.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-a").DeclaredKinds);
         }
 
+        // #2118, owner decision 2026-12-16: a folder entered for a module is read through the kinds it declared too. The
+        // administrator's row answers them with the host each was declared from, over REST and MCP alike; after the folder is
+        // removed they are the reported row's again, under the same source ids.
+        [Fact]
+        public async Task AnEnteredFolder_AnswersTheDeclaredKindsReadInIt_OverRestAndMcp_AndResetGivesThemBack()
+        {
+            var product = await ProductWithReportedRowsAsync();
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false),
+                [new LogDeclaredKind { Name = "counters", Mask = "*.csv" }]));
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+
+            Assert.Equal(200, StatusOf(Controller().SetProductLogModules(product.Id, new SetProductLogModulesRequestDto { Modules = [new LogModuleFolderDto { Module = "Api", Folder = "/opt/api" }] })));
+
+            foreach (var read in new[] { Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id))), tools.GetProductLogModules(product.Id) })
+            {
+                var entered = read.Modules.Single(m => m.Origin == "administrator" && m.Module == "Api");
+                Assert.Equal([("info", "type", null, "module:Api/info"), ("counters", "application", "host-a", "module:Api@host-a/counters")],
+                    entered.Kinds.Select(k => (k.Kind, k.Origin, k.DeclaredFrom, k.SourceId)));
+
+                var hostRow = read.Modules.Single(m => m.Host == "host-a");
+                Assert.Equal(("notSent", 0, "counters"), (hostRow.State, hostRow.Kinds.Count, hostRow.DeclaredKinds.Single().Name));
+            }
+
+            Assert.Equal(200, StatusOf(Controller().SetProductLogModules(product.Id, new SetProductLogModulesRequestDto { Modules = [] })));
+            Assert.Equal([("info", null, "module:Api@host-a/info"), ("counters", null, "module:Api@host-a/counters")],
+                tools.GetProductLogModules(product.Id).Modules.Single(m => m.Host == "host-a").Kinds.Select(k => (k.Kind, k.DeclaredFrom, k.SourceId)));
+        }
+
         // #2118 part 5e: the type's switched-off kinds are read and written with its tree, over REST and MCP alike; a write
         // that leaves them out keeps them; the module table marks a declared kind switched off and does not read it.
         [Fact]

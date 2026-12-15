@@ -458,7 +458,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Folder { get; init; }
 
         // "administrator": entered on the product; "collector": reported by the module's collector (#2118, part 4), shown
-        // read-only. An administrator's row of a module wins over its collectors' rows on every host.
+        // read-only. An administrator's row of a module is read on every host instead of the folders its collectors
+        // reported, through the type's kinds and those the module declared.
         public string Origin { get; init; }
 
         // The host a collector reported the folder from; null on an administrator's row and on a collector's row for every host.
@@ -477,7 +478,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // The kinds the module declared through its collector with this row's latest report (#2118 part 5a); empty on an
         // administrator's row. Read from part 5c: each one the type does not override is also in Kinds (origin
-        // "application"), with its source and state; one the type overrides is marked OverriddenByType and is not read, one
+        // "application"), with its source and state: of this row, or, when an administrator entered a folder for the module,
+        // of the administrator's row (DeclaredFrom: this row's host), where it is read; one the type overrides is marked OverriddenByType and is not read, one
         // the type switched off (part 5e) is marked SwitchedOffByType and is not read either.
         public IReadOnlyList<DeclaredLogKindDto> DeclaredKinds { get; init; }
     }
@@ -524,6 +526,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // "type": a kind of the type's tree; "application": a kind the module declared through its collector (#2118 part 5c).
         public string Origin { get; init; }
+
+        // On an administrator's row, the host a kind of origin "application" was declared from: it alone reads the kind.
+        // Null: every host reads it; on a collector's row, the row's Host says it.
+        public string DeclaredFrom { get; init; }
 
         // The kind's own state (the values of the row's state) and its detail: the row's state is the worst of its kinds'.
         public string State { get; init; }
