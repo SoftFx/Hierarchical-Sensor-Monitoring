@@ -61,6 +61,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             [LogMaskingKind.Regex] = "regex",
         };
 
+        private static readonly Dictionary<LogKindReadsFrom, string> KindReadsFrom = new()
+        {
+            [LogKindReadsFrom.Files] = "files",
+            [LogKindReadsFrom.Container] = "container",
+        };
+
         internal const string OwnNameOrigin = "ownName";
 
 
@@ -93,6 +99,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Implicit = s.Implicit,
             })],
             ModuleFolders = [.. view.Model.ModuleFolders.Select(ToDto)],
+            ModuleContainers = [.. view.Model.ModuleContainers.Select(ToDto)],
             Revision = view.Model.Revision,
             ProductTypeRevision = view.ProductTypeRevision,
             UnreadableRows = view.UnreadableRows.Count > 0 ? view.UnreadableRows : null,
@@ -135,7 +142,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Modules = [.. type.Modules.Select(m => new LogTypeModuleDto
             {
                 Name = m.Name,
-                Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing, ReadsFrom = KindReadsFrom[k.ReadsFrom] })],
             })],
             Parsings = [.. type.Parsings.Select(p => new LogParsingDto { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindDto { Module = k.Module, Kind = k.Kind })],
@@ -162,6 +169,18 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Host = row.Host,
         };
 
+        public static LogModuleContainerDto ToDto(LogModuleContainer container) => new()
+        {
+            Module = container.Module,
+            Name = container.Name,
+            Prefix = container.Prefix,
+            EnteredAt = container.EnteredAt,
+        };
+
+        // The time an entry was entered is the server's (LogModuleContainerDto.EnteredAt): not read. Null keeps the list.
+        public static IReadOnlyList<LogModuleContainer> ToModel(IReadOnlyList<LogModuleContainerDto> containers) =>
+            containers is null ? null : [.. containers.Select(c => c is null ? null : new LogModuleContainer { Module = c.Module, Name = c.Name, Prefix = c.Prefix ?? false })];
+
         // Every row written through this surface is an administrator's (#2118). A row the wire marks "collector" is one a
         // collector reported (part 4), answered by a read and sent back with the table: it is left out, and the stored
         // reported rows stay as they are. Any other origin is not read.
@@ -170,11 +189,21 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 .Where(r => r?.Origin != SourceOrigins[LogSourceOrigin.Collector])
                 .Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
 
-        public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules) =>
-            [.. (modules ?? []).Select(m => m is null ? null : new LogTypeModule
+        // A kind's readsFrom null (or left out) is a file category, as before it was answered (#2118, server 3.46.18); any
+        // other value than files or container, an empty one included, is an error under modules[i].kinds[j].readsFrom.
+        public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules, Errors errors) =>
+            [.. (modules ?? []).Select((m, i) => m is null ? null : new LogTypeModule
             {
                 Name = m.Name,
-                Kinds = [.. (m.Kinds ?? []).Select(k => k is null ? null : new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                Kinds = [.. (m.Kinds ?? []).Select((k, j) => k is null ? null : new LogTypeKind
+                {
+                    Name = k.Name,
+                    Mask = k.Mask,
+                    Parsing = k.Parsing,
+                    ReadsFrom = k.ReadsFrom is null || !TryParse(KindReadsFrom, k.ReadsFrom, "readsFrom", $"modules[{i}].kinds[{j}]", errors, out var readsFrom)
+                        ? LogKindReadsFrom.Files
+                        : readsFrom,
+                })],
             })];
 
         public static IReadOnlyList<LogParsing> ToModel(IReadOnlyList<LogParsingDto> parsings) =>

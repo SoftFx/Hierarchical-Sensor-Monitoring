@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace HSMServer.Core.ProductLogs
 {
@@ -198,6 +199,33 @@ namespace HSMServer.Core.ProductLogs
 
 
     /// <summary>
+    /// A container of a product's module (#2118, a "module container"): the module, the container's name, whether the entry
+    /// names one container (<see cref="Prefix"/> false, the default) or every container whose name starts with
+    /// <see cref="Name"/>, and when the product first listed the name (UTC). A module may list several. Entered by an
+    /// administrator on the product, as a module's log folder is; the type says only which category of the module reads
+    /// them (<see cref="LogKindReadsFrom.Container"/>). <see cref="EnteredAt"/> is set by the server when the name is added
+    /// or changed and kept by every other write (switching <see cref="Prefix"/> alone included); it decides, later, which of
+    /// two products listing one container reads it. Stored and written from server 3.46.18; not read by the host
+    /// configuration until the next step.
+    /// </summary>
+    public sealed record LogModuleContainer
+    {
+        public string Module { get; init; }
+
+        public string Name { get; init; }
+
+        public bool Prefix { get; init; }
+
+        public DateTime EnteredAt { get; init; }
+
+
+        /// <summary>Whether this entry matches the container <paramref name="name"/>: equal, or, for a prefix entry, starting with it.</summary>
+        public bool Matches(string name) =>
+            name is not null && Name is not null && (Prefix ? name.StartsWith(Name, StringComparison.Ordinal) : name == Name);
+    }
+
+
+    /// <summary>
     /// A kind a module declared for its logs through its collector (#2118 part 5a, a "declared kind"): the shape of a kind of
     /// a type's tree with its parsing inline. <see cref="Name"/> is the value of the field <c>kind</c> of its lines,
     /// <see cref="Mask"/> the files under the module's folder, <see cref="StartPattern"/> and <see cref="Vrl"/> its parsing
@@ -230,9 +258,24 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
+    /// <summary>What a category of a type's tree reads (#2118): files under the module's folder, or the module's containers.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public enum LogKindReadsFrom : byte
+    {
+        // The files its mask picks under the module's folder (a product's module table).
+        Files = 0,
+
+        // The output of the module's containers, whose names each product of the type lists (LogModuleContainer).
+        Container = 1,
+    }
+
+
     /// <summary>
-    /// A kind of a module's logs (#2118): the files under the module's folder its mask picks (relative to the folder), the
-    /// value of the field <c>kind</c> of their lines, and the parsing it chose by name (null: none).
+    /// A kind of a module's logs (#2118, a "category" on the pages): what it reads (<see cref="ReadsFrom"/>), the value of
+    /// the field <c>kind</c> of its lines, and the parsing it chose by name (null: none). A file category reads the files
+    /// under the module's folder its mask picks (relative to the folder). A container category (a "container category")
+    /// reads the module's containers named on each product (<see cref="LogModuleContainer"/>) and has no mask; a module has
+    /// at most one. From server 3.46.18 container categories are stored and written, and read by no host until the next step.
     /// </summary>
     public sealed record LogTypeKind
     {
@@ -241,6 +284,13 @@ namespace HSMServer.Core.ProductLogs
         public string Mask { get; init; }
 
         public string Parsing { get; init; }
+
+        // Left out of the journal's text while it is Files, so a tree of file categories is journaled as before.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public LogKindReadsFrom ReadsFrom { get; init; }
+
+        [JsonIgnore]
+        public bool ReadsContainer => ReadsFrom == LogKindReadsFrom.Container;
     }
 
 
@@ -287,10 +337,17 @@ namespace HSMServer.Core.ProductLogs
         // The module table (#2118): module to log folder.
         public IReadOnlyList<LogModuleFolder> ModuleFolders { get; init; } = [];
 
+        // The containers of the product's modules (#2118), entered by an administrator, beside the module table.
+        public IReadOnlyList<LogModuleContainer> ModuleContainers { get; init; } = [];
+
         public long Revision { get; init; }
 
 
-        /// <summary>Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder.</summary>
+        /// <summary>
+        /// Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder. Its
+        /// module containers do not count (yet): they are not read, and a product with nothing else has no host configuration,
+        /// as before them (#2118, server 3.46.18; the step that reads them decides).
+        /// </summary>
         public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
     }
 

@@ -219,6 +219,11 @@ function switchedOffMark(text: string = SwitchedOffOnType): HTMLElement {
         attrs: { title: 'The product type switched this kind off: it is read on no product of the type. Switch it on on "Logs of a type".' } });
 }
 
+// Whether a category of a type reads the module's containers rather than files (#2118, server 3.46.18).
+function readsContainer(kind: TypeKind): boolean {
+    return kind.readsFrom === 'container';
+}
+
 // The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
 // its start pattern and VRL behind an expander. Read from part 5c: each shows its own state (from the row's kinds), or
 // the mark that the type's kind of that name wins, or (part 5e) that the type switched it off. A row that is not read (an
@@ -696,6 +701,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const applied = byId('plKindApplied');
     const name = byId<HTMLInputElement>('plKindName');
     const mask = byId<HTMLInputElement>('plKindMask');
+    const maskLabel = byId('plKindMaskLabel');
     const parsingSelect = byId<HTMLSelectElement>('plKindParsing');
     const usedBy = byId('plKindUsedBy');
     const parsingFields = byId('plKindParsingFields');
@@ -831,8 +837,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         }
     }
 
+    // Only a category of files overrides a declared one, as on the server: a container category reads no folder.
     function isOverridden(moduleName: string, kindName: string): boolean {
-        return modules.some(m => m.name === moduleName && m.kinds.some(k => k.name === kindName));
+        return modules.some(m => m.name === moduleName && m.kinds.some(k => k.name === kindName && !readsContainer(k)));
     }
 
     function pick(next: { module: number; kind: number } | null, nextDeclared: { module: string; kind: string } | null = null, nextSource: string | null = null,
@@ -1175,7 +1182,14 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         renderTitle();
         name.value = kind.name;
-        mask.value = kind.mask;
+
+        // A container category has no files to read (server 3.46.18; edited on this page later): its mask is not shown, and
+        // the field says what it reads instead.
+        const container = readsContainer(kind);
+        mask.readOnly = container;
+        mask.value = container ? '' : kind.mask;
+        mask.placeholder = container ? 'Reads from: Container (names set on each product)' : '* Info.log';
+        maskLabel.textContent = container ? 'Reads from' : 'Files to read';
         fillSelect(parsingSelect, parsings.map(p => ({ value: p.name, text: p.name })), kind.parsing, '(no parsing: lines are stored as they are)');
 
         const parsing = parsingOf(kind);
@@ -1219,7 +1233,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     mask.addEventListener('input', () => {
         const kind = currentKind();
 
-        if (kind) {
+        if (kind && !readsContainer(kind)) {
             kind.mask = mask.value;
             markDirty(true);
             renderTree();
@@ -1351,7 +1365,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         if (type && treeDirty) {
             const used = new Set(modules.flatMap(m => m.kinds.map(k => k.parsing)).filter(p => !!p));
             const body = {
-                modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: k.mask.trim(), parsing: k.parsing })) })),
+                modules: modules.map(m => ({ name: m.name, kinds: m.kinds.map(k => ({ name: k.name.trim(), mask: (k.mask ?? '').trim(), parsing: k.parsing, readsFrom: k.readsFrom })) })),
                 parsings: parsings.filter(p => used.has(p.name)),
                 switchedOffKinds: switchedOff,
                 expectedRevision: type.revision,

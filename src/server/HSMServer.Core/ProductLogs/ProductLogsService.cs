@@ -577,12 +577,18 @@ namespace HSMServer.Core.ProductLogs
         /// Replaces the product's module table (#2118): module to log folder, rows an administrator enters. Pass
         /// expectedRevision (of the product's log model) to refuse a change made over a newer one. Each row is read through
         /// the kinds its module has in the product's type (one folder source per kind); a module without kinds is not read.
+        /// <paramref name="containers"/> (#2118, server 3.46.18) are the containers of the product's modules, written in the
+        /// same row, revision and journal as the table; null keeps the product's list as it is (a caller that predates it),
+        /// an empty list removes every one (<see cref="ProductLogsValidator.NormalizeModuleContainers"/>). An entry keeps the
+        /// time the product first listed its name (<see cref="LogModuleContainer.EnteredAt"/>; switching to or from a prefix
+        /// alone keeps it); a name added or changed is entered now. Not read by the host configuration until the next step.
         /// </summary>
         public ProductLogsResult<ProductLogsView> SetModuleFolders(Guid productId, IReadOnlyList<LogModuleFolder> rows, InitiatorInfo initiator,
-            long? expectedRevision = null)
+            long? expectedRevision = null, IReadOnlyList<LogModuleContainer> containers = null)
         {
             var errors = new ProductLogsValidator.Errors();
             var normalized = ProductLogsValidator.NormalizeModuleFolders(rows, errors);
+            var normalizedContainers = containers is null ? null : ProductLogsValidator.NormalizeModuleContainers(containers, errors);
 
             if (errors.Any)
                 return ProductLogsResult<ProductLogsView>.Invalid(errors.ToDictionary());
@@ -607,10 +613,25 @@ namespace HSMServer.Core.ProductLogs
                     .Concat(after.Except(before, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", "", r)))
                     .ToList();
 
+                var nextContainers = normalizedContainers is null ? current.ModuleContainers : EnteredContainers(current.ModuleContainers, normalizedContainers);
+                var containersBefore = current.ModuleContainers.Select(DescribeContainer).ToList();
+                var containersAfter = nextContainers.Select(DescribeContainer).ToList();
+
+                var containerChanges = containersBefore.Except(containersAfter, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", c, ""))
+                    .Concat(containersAfter.Except(containersBefore, StringComparer.Ordinal).Select(c => new JournalAppender.Change("Module container", "", c)))
+                    .ToList();
+
+                // The same entries in another order change the row, though not what any module lists: journaled as the list,
+                // with a change of the folders or without.
+                if (containerChanges.Count == 0 && !containersBefore.SequenceEqual(containersAfter, StringComparer.Ordinal))
+                    containerChanges.Add(new("Module containers", string.Join(", ", containersBefore), string.Join(", ", containersAfter)));
+
+                changes.AddRange(containerChanges);
+
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                var next = current with { ModuleFolders = [.. normalized, .. reported] };
+                var next = current with { ModuleFolders = [.. normalized, .. reported], ModuleContainers = nextContainers };
 
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
@@ -619,6 +640,21 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+
+        // The entries written, each with the time the product first listed its name: an entry of a name the product listed
+        // keeps that time (a change of the module or of the prefix flag alone included), a new or changed name is entered now.
+        private static IReadOnlyList<LogModuleContainer> EnteredContainers(IReadOnlyList<LogModuleContainer> current, IReadOnlyList<LogModuleContainer> written)
+        {
+            var now = DateTime.UtcNow;
+
+            return [.. written.Select(c => c with
+            {
+                EnteredAt = current.FirstOrDefault(e => e.Name == c.Name) is { } listed ? listed.EnteredAt : now,
+            })];
+        }
+
+        // A module container as the journal names it: the module, then the name or the prefix.
+        private static string DescribeContainer(LogModuleContainer c) => c.Prefix ? $"{c.Module}: names starting with {c.Name}" : $"{c.Module}: {c.Name}";
 
         /// <summary>
         /// A module's log folder its collector reported (#2118, part 4): replaces the row the module reported from the same
@@ -1140,6 +1176,14 @@ namespace HSMServer.Core.ProductLogs
 
             if (errors.Any)
                 return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+            // Checked in the order given (the keys of the errors index the request). Kept as stored: a module's file
+            // categories first, then its container category (stored apart, so that a server before 3.46.18 ignores it),
+            // whose mask is not read and not kept.
+            modules = [.. modules.Select(m => m with
+            {
+                Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer), .. m.Kinds.Where(k => k.ReadsContainer).Select(k => k with { Mask = null })],
+            })];
 
             lock (_lock)
             {
@@ -1981,8 +2025,10 @@ namespace HSMServer.Core.ProductLogs
             if (row is null || !ReadsModules(model, type))
                 return [];
 
+            // A container category reads the module's containers, never its folder (#2118, server 3.46.18).
             var typeKinds = type?.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [];
             var kinds = typeKinds
+                .Where(k => !k.ReadsContainer)
                 .Select(k => new ModuleRowKind(k.Name, k.Mask, k.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == k.Parsing), false))
                 .ToList();
 
@@ -2017,11 +2063,12 @@ namespace HSMServer.Core.ProductLogs
         }
 
         /// <summary>
-        /// Whether a kind a module declared is overridden by the type (#2118, part 5c): the type's tree has a kind of the same
-        /// name in the same module, which is read instead (its mask and parsing; the declared ones are not read).
+        /// Whether a kind a module declared is overridden by the type (#2118, part 5c): the type's tree has a file category of
+        /// the same name in the same module, which is read instead (its mask and parsing; the declared ones are not read). A
+        /// container category reads no folder, so it overrides no declared kind.
         /// </summary>
         public static bool IsDeclaredKindOverridden(LogProductType type, string module, string kind) =>
-            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.Any(k => k.Name == kind) == true;
+            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.Any(k => k.Name == kind && !k.ReadsContainer) == true;
 
         // A declared kind's start pattern and VRL as the parsing of its source; null when it has neither.
         private static LogParsing DeclaredParsing(LogDeclaredKind kind) =>

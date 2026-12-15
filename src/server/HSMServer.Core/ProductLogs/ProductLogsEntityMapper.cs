@@ -26,6 +26,13 @@ namespace HSMServer.Core.ProductLogs
                 Kinds = f.DeclaredKinds is not { Count: > 0 } kinds ? null
                     : [.. kinds.Select(k => new LogDeclaredKindEntity { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
             })],
+            ModuleContainers = model.ModuleContainers.Count == 0 ? null : [.. model.ModuleContainers.Select(c => new LogModuleContainerEntity
+            {
+                Module = c.Module,
+                Name = c.Name,
+                Prefix = c.Prefix,
+                EnteredTicks = c.EnteredAt.Ticks,
+            })],
             Revision = model.Revision,
         };
 
@@ -48,6 +55,13 @@ namespace HSMServer.Core.ProductLogs
                     DeclaredKinds = [.. (f.Kinds ?? []).Where(k => k is not null)
                         .Select(k => new LogDeclaredKind { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
                 })],
+            ModuleContainers = [.. (entity.ModuleContainers ?? []).Where(c => c is not null).Select(c => new LogModuleContainer
+            {
+                Module = c.Module,
+                Name = c.Name,
+                Prefix = c.Prefix,
+                EnteredAt = new DateTime(c.EnteredTicks, DateTimeKind.Utc),
+            })],
             Revision = entity.Revision,
         };
 
@@ -63,7 +77,10 @@ namespace HSMServer.Core.ProductLogs
             Modules = type.Modules.Count == 0 ? null : [.. type.Modules.Select(m => new LogTypeModuleEntity
             {
                 Name = m.Name,
-                Kinds = [.. m.Kinds.Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                ContainerKinds = m.Kinds.Any(k => k.ReadsContainer)
+                    ? [.. m.Kinds.Where(k => k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Parsing = k.Parsing })]
+                    : null,
             })],
             Parsings = type.Parsings.Count == 0 ? null : [.. type.Parsings.Select(p => new LogParsingEntity { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = type.SwitchedOffKinds.Count == 0 ? null : [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindEntity { Module = k.Module, Kind = k.Kind })],
@@ -82,7 +99,10 @@ namespace HSMServer.Core.ProductLogs
             Modules = [.. (entity.Modules ?? []).Where(m => m is not null).Select(m => new LogTypeModule
             {
                 Name = m.Name,
-                Kinds = [.. (m.Kinds ?? []).Where(k => k is not null).Select(k => new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                // The file categories, then the container category (stored apart, LogTypeModuleEntity.ContainerKinds).
+                Kinds = [.. (m.Kinds ?? []).Where(k => k is not null).Select(k => new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing }),
+                         .. (m.ContainerKinds ?? []).Where(k => k is not null)
+                             .Select(k => new LogTypeKind { Name = k.Name, Parsing = k.Parsing, ReadsFrom = LogKindReadsFrom.Container })],
             })],
             Parsings = [.. (entity.Parsings ?? []).Where(p => p is not null).Select(p => new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. (entity.SwitchedOffKinds ?? []).Where(k => k is not null).Select(k => new LogSwitchedOffKind { Module = k.Module, Kind = k.Kind })],
