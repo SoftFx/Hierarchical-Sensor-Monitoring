@@ -170,6 +170,56 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("needs agent", Assert.Single(api.Kinds[0].Hosts).State);
         }
 
+        // #2118, agent 0.18.18: the agent of another product posts the state of this product's container sources in its own
+        // product's tree (Product logs/Sources/<tag>-src-*): its row carries them under this product's source ids, and the
+        // module's state follows them (read, or a problem naming the product that reads the container). The agent's own
+        // product never takes them for its sources. A shared agent on the configuration without module containers posts none.
+        [Fact]
+        public async Task ASharedAgent_PostsPerSourceWhetherItReadsTheProductsContainers()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+
+            var additional = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional);
+            var newer = additional.ModuleContainers;
+            var api = newer.Sources.Single(s => s.SourceId == "container:api/out").ComponentId;
+            var worker = newer.Sources.Single(s => s.SourceId == "container:worker/audit").ComponentId;
+            Assert.StartsWith(HostNaming.TagOf(product.Id) + "-src-container-", api);
+
+            const string lost = "read by product Shop, which listed it first: container 'shop-api' is read there, not by this source";
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{api}", "error", lost);
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{worker}", "ok");
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Sources/src-own", "ok");
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Configuration", "00000000000000b1 applied");
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
+                $"serves also: {product.DisplayName}; {product.DisplayName}: applied {newer.Configuration.VersionFor(knownSources: true)}");
+
+            var states = hosts.GetStates(product.Id);
+            var row = Assert.Single(hosts.GetProductHosts(states, []));
+            Assert.True(row.Shared);
+            Assert.Equal(ProductLogHostState.Applied, row.State);
+            Assert.Equal([("container:api/out", "error", lost), ("container:worker/audit", "ok", null)],
+                row.Sources.OrderBy(s => s.SourceId, StringComparer.Ordinal).Select(s => (s.SourceId, s.State, s.Detail)));
+
+            var model = logs.GetProduct(product.Id).Value.Model;
+            var modules = ModuleLogStates.OfContainers(model, logs.GetProductType(type).Value, states, [row]);
+            Assert.Equal(ModuleLogState.Problem, modules.Single(m => m.Module == "api").State);
+            Assert.Equal($"shared-1: out: error ({lost})", modules.Single(m => m.Module == "api").Detail);
+            Assert.Equal(ModuleLogState.Read, modules.Single(m => m.Module == "worker").State);
+
+            // The agent's own product: the tagged sources are not its own.
+            var own = hosts.GetStates(infra.Id).Hosts.Single();
+            Assert.Equal(["src-own"], own.Sources.Select(s => s.ComponentId));
+
+            // On the configuration without module containers the agent is older: none taken.
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
+                $"serves also: {product.DisplayName}; {product.DisplayName}: applied {additional.Configuration.VersionFor(knownSources: true)}");
+            Assert.Null(Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).Sources);
+        }
+
         // The agents send their plain version (~ci is only in a CI build's Debian package name); the gate compares
         // major.minor.patch and, defensively, drops a Debian suffix or a pre-release should one be sent (review of eaed43ccc,
         // point 7).

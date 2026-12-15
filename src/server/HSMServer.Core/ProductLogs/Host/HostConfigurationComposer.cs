@@ -192,7 +192,7 @@ namespace HSMServer.Core.ProductLogs.Host
             var stamps = new List<(string Id, bool Containers)>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
             var otherContainers = new List<(int File, int Entry, LogSource Source, string ComponentId, string StampId)>();
-            var moduleContainers = new List<(int File, int Entry, ModuleContainerSource Source, string Output)>();
+            var moduleContainers = new List<(int File, int Entry, ModuleContainerSource Source, string Output, string ComponentId)>();
 
             foreach (var effective in input.Sources)
             {
@@ -220,7 +220,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
                 if (skipped is null && effective.ModuleContainer is { } containers)
-                    (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), stampId);
+                    (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
                 // Skipped, not dropped: it stays among the known sources, so an agent that gets them keeps its read positions.
                 // Without the positions the deletion rule takes a file both products have read as the own product's alone, and
@@ -242,7 +242,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
 
                 if (effective.ModuleContainer is { } read)
-                    moduleContainers.Add((files.Count, entries.Count - 1, read, output));
+                    moduleContainers.Add((files.Count, entries.Count - 1, read, output, componentId));
                 else if (source.Kind == LogSourceKind.Containers)
                     otherContainers.Add((files.Count, entries.Count - 1, source, componentId, stampId));
 
@@ -251,10 +251,12 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             // A container belongs to one module (#2118, owner): what a module's containers source reads, no other container
-            // source of the product reads. Only the module sources composed here count, so nothing goes unread. An other
-            // source is never displaced: when leaving the modules' containers out would make it refused (its stamp past
-            // MaxVrlBytes), the module sources that asked it are not sent instead, with the reason, and the other source
-            // stays as it was, reading them; then the exclusions are worked out again without them.
+            // source of the product reads. Only the module sources composed here count. The other source is told what to
+            // leave out for which module source (leaveOut), and the Linux agent leaves it out only while that module source
+            // is applied on the host, so nothing goes unread when the host refuses the module's file. An other source is
+            // never displaced: when its leaveOut would make it refused (past the names it may carry), the module sources
+            // that asked it are not sent instead, with the reason, and the other source stays as it was, reading them; then
+            // the exclusions are worked out again without them.
             var reading = moduleContainers.ToList();
 
             while (true)
@@ -265,7 +267,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 foreach (var other in otherContainers)
                 {
                     var spec = files[other.File].Spec.DeepClone().AsObject();
-                    var asked = LeaveModuleContainersOut(other.Source, [.. reading.Select(m => m.Source)], spec, other.ComponentId, other.StampId);
+                    var asked = LeaveModuleContainersOut(other.Source, [.. reading.Select(m => (m.Source, m.ComponentId))], spec, other.ComponentId);
 
                     if (asked.Count == 0)
                         continue;
@@ -579,25 +581,35 @@ namespace HSMServer.Core.ProductLogs.Host
             return (chain.OutputId, null);
         }
 
-        /// <summary>
-        /// Why a container category's parsing has a start pattern that the hosts do not apply yet (#2118, server 3.46.19):
-        /// the Linux agents up to 0.18.17 refuse an unknown field on a <c>docker_logs</c> source (<c>deny_unknown_fields</c>),
-        /// so the source is composed without it and each line of a container is a record of its own.
-        /// </summary>
-        public const string ContainerStartPatternNotApplied =
-            "The parsing's start pattern is not applied to containers yet: each line of a container is a record of its own until a Linux agent that takes it (after 0.18.17).";
-
         // A source the server generated from a module's containers and its type's container category (#2118, server
         // 3.46.19; known by how it was made, never by its id). Vector's docker_logs includes containers by name prefix
         // only, so when the product lists exact names the stamp drops every line of a container whose name (Vector's
         // container_name, its leading '/' taken off) is neither one of them nor starts with a prefix entry: "shop-api" does
         // not read "shop-api-2". The category's parsing with VRL runs as a program of its own between the stamp and the
-        // containers' chain, as a module folder's (LogVrlGenerator.ModuleParsing). Its start pattern is not sent
-        // (ContainerStartPatternNotApplied). Returns the component the pipeline takes the lines from, or the reason the
-        // source is skipped.
+        // containers' chain, as a module folder's (LogVrlGenerator.ModuleParsing), and its start pattern joins a record's
+        // lines on the source (startPattern, as on a folder). The source tells the Linux agent 0.18.18 (only it gets module
+        // container sources, HostConfiguration.TakesModuleContainers) what the product lists, for its claims between products:
+        // module {product, containers: [{name, prefix, enteredAt}]}, each name once, enteredAt in EnteredAtFormat. Returns
+        // the component the pipeline takes the lines from, or the reason the source is skipped.
         private static (string Output, string Skipped) AddModuleContainers(HostLogInput input, ModuleContainerSource containers, JsonObject spec, string parsingPrefix,
-            string stampId)
+            string componentId, string stampId)
         {
+            var definition = spec["sources"]![componentId]!.AsObject();
+
+            if (containers.Parsing is { StartPattern: { Length: > 0 } startPattern })
+                definition["startPattern"] = startPattern;
+
+            definition["module"] = new JsonObject
+            {
+                ["product"] = input.ProductId.ToString("D"),
+                ["containers"] = new JsonArray([.. (containers.Listed ?? []).Select(c => (JsonNode)new JsonObject
+                {
+                    ["name"] = c.Name,
+                    ["prefix"] = c.Prefix,
+                    ["enteredAt"] = EnteredAtText(c.EnteredAt),
+                })]),
+            };
+
             if (containers.ExactNames.Count > 0)
             {
                 var stamp = spec["transforms"]![stampId]!.AsObject();
@@ -639,16 +651,21 @@ namespace HSMServer.Core.ProductLogs.Host
             return (chain.OutputId, null);
         }
 
-        // How a container source of a product leaves out the containers its modules read (#2118, server 3.46.19, owner: a
-        // container belongs to one module, its lines are stored once). Vector's exclude_containers matches a name by prefix, as
-        // include_containers does: a module's prefix entry is added to the source's excludeContainers, which leaves out exactly
-        // the containers the module reads; a module's exact name cannot be (it would leave out longer names too), so the source's
-        // stamp drops the lines of a container of exactly that name (container_name, its leading '/' taken off). Only what the
-        // source can read is added: a prefix entry that one of the source's names begins or that begins one of them, an exact
-        // name that begins with one of them.
-        // Returns the module sources whose containers it added (none: the spec is as it was).
-        private static List<ModuleContainerSource> LeaveModuleContainersOut(LogSource source, IReadOnlyList<ModuleContainerSource> modules, JsonObject spec,
-            string componentId, string stampId)
+        // The time a module container was listed as the Linux agent compares it (#2118, agent 0.18.18): UTC, seven fraction
+        // digits, so the texts sort as the times do. A time of unknown kind is taken as UTC, as the server stores it.
+        internal static string EnteredAtText(DateTime at) =>
+            (at.Kind == DateTimeKind.Local ? at.ToUniversalTime() : at).ToString(HostConfigurationSchema.EnteredAtFormat, System.Globalization.CultureInfo.InvariantCulture);
+
+        // How a container source of a product leaves out the containers its modules read (#2118, owner: a container belongs to
+        // one module, its lines are stored once). The source gets leaveOut: per module source (its component id), the names
+        // it reads of that module's, each exact or a prefix; the Linux agent 0.18.18 leaves them out only while that module
+        // source is applied on the host (a prefix through excludeContainers, an exact name dropped by the source's stamp, so
+        // longer names stay), and never counts them against another product's sources (its claims). Only what the source can
+        // read is listed: a prefix entry that one of the source's names begins or that begins one of them, an exact name that
+        // begins with one of them.
+        // Returns the module sources whose containers it lists (none: the spec is as it was).
+        private static List<ModuleContainerSource> LeaveModuleContainersOut(LogSource source, IReadOnlyList<(ModuleContainerSource Source, string ComponentId)> modules,
+            JsonObject spec, string componentId)
         {
             if (modules.Count == 0 || source.IncludeNames is not { Count: > 0 } include)
                 return [];
@@ -659,26 +676,31 @@ namespace HSMServer.Core.ProductLogs.Host
             bool Overlaps(string prefix) => include.Any(i => prefix.StartsWith(i, StringComparison.Ordinal) || i.StartsWith(prefix, StringComparison.Ordinal)) &&
                                             !excluded.Any(x => prefix.StartsWith(x, StringComparison.Ordinal));
 
-            var prefixes = modules.SelectMany(m => m.Prefixes).Where(Overlaps).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-            var exact = modules.SelectMany(m => m.ExactNames).Where(Reads).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            var leaveOut = new JsonArray();
+            var asked = new List<ModuleContainerSource>();
 
-            if (prefixes.Count == 0 && exact.Count == 0)
-                return [];
-
-            if (prefixes.Count > 0)
+            foreach (var (module, moduleId) in modules.OrderBy(m => m.ComponentId, StringComparer.Ordinal))
             {
-                var definition = spec["sources"]![componentId]!.AsObject();
-                definition["excludeContainers"] = new JsonArray([.. excluded.Concat(prefixes).Distinct(StringComparer.Ordinal).Select(v => (JsonNode)v)]);
+                var names = module.Prefixes.Where(Overlaps).Select(name => (Name: name, Prefix: true))
+                    .Concat(module.ExactNames.Where(Reads).Select(name => (Name: name, Prefix: false)))
+                    .OrderBy(n => n.Name, StringComparer.Ordinal)
+                    .ToList();
+
+                if (names.Count == 0)
+                    continue;
+
+                leaveOut.Add(new JsonObject
+                {
+                    ["source"] = moduleId,
+                    ["containers"] = new JsonArray([.. names.Select(n => (JsonNode)new JsonObject { ["name"] = n.Name, ["prefix"] = n.Prefix })]),
+                });
+                asked.Add(module);
             }
 
-            if (exact.Count > 0)
-            {
-                var stamp = spec["transforms"]![stampId]!.AsObject();
-                stamp["source"] = (string)stamp["source"] +
-                    $"if includes([{string.Join(", ", exact.Select(LogVrlGenerator.Str))}], replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")) {{ abort }}\n";
-            }
+            if (asked.Count > 0)
+                spec["sources"]![componentId]!["leaveOut"] = leaveOut;
 
-            return [.. modules.Where(m => m.Prefixes.Any(prefixes.Contains) || m.ExactNames.Any(exact.Contains))];
+            return asked;
         }
 
         /// <summary>

@@ -430,8 +430,11 @@ namespace HSMServer.Core.ProductLogs.Host
                     // source they run with the configuration, every minute, so a source last posted well before the
                     // configuration is not run any more; and on a host that runs the current configuration, a source that is
                     // not one of its components is not the product's now, whatever an agent says of it.
+                    // The sources of other products the agent ships (#2118, Linux agent 0.18.18, <tag>-src-*) are theirs
+                    // (GetProductHosts), never this product's.
                     var sources = sensors
-                        .Where(s => s.Path.StartsWith(prefix, StringComparison.Ordinal) && s.Path.Length > prefix.Length && !s.Path[prefix.Length..].Contains('/'))
+                        .Where(s => s.Path.StartsWith(prefix, StringComparison.Ordinal) && s.Path.Length > prefix.Length && !s.Path[prefix.Length..].Contains('/') &&
+                                    !HostNaming.IsTagged(s.Path[prefix.Length..]))
                         .Select(s =>
                         {
                             var component = s.Path[prefix.Length..];
@@ -464,14 +467,17 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var now = _time.GetUtcNow().UtcDateTime;
 
-            ProductLogHost Row(string host, AgentLogReport report, IReadOnlyDictionary<HostPlatform, HostComposition> compositions, bool shared, DateTime at)
+            ProductLogHost Row(string host, AgentLogReport report, IReadOnlyDictionary<HostPlatform, HostComposition> compositions, bool shared, DateTime at,
+                IReadOnlyList<HostReportedSource> sources = null)
             {
                 var platform = PlatformOf(report.Version, compositions, states.Deliveries);
 
                 // The composition the agent runs: with module containers for one that takes them (#2118, server 3.46.19).
                 return ProductLogHosts.Of(host, report, [.. (platform is { } known ? [compositions[known]] : compositions.Values).Select(c => c.Of(report.Version))],
-                    platform, shared, modules, at, now);
+                    platform, shared, modules, at, now, sources);
             }
+
+            var tag = HostNaming.TagOf(product.Id);
 
             var rows = states.Hosts.Select(h => Row(h.Name, h.Applied ? new(AgentLogReportKind.Applied, h.Version)
                 : string.IsNullOrEmpty(h.Problem) ? new(AgentLogReportKind.Unreadable)
@@ -500,12 +506,36 @@ namespace HSMServer.Core.ProductLogs.Host
                 // Posted on a change and after the hourly key check; the agent's own configuration every minute.
                 var own = sensors.FirstOrDefault(s => $"{ReportFolder}/{s.DisplayName}" == ReportConfiguration)?.LastValue?.LastUpdateTime ?? DateTime.MinValue;
 
-                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime));
+                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime,
+                    SharedSources(folder, report.Version, additional.Value, tag, own)));
             }
 
             return [.. rows.GroupBy(r => r.Host ?? Guid.NewGuid().ToString(), StringComparer.OrdinalIgnoreCase)
                 .Select(g => g.OrderBy(r => r.Silent).ThenBy(r => r.State).First())
                 .OrderBy(r => r.Host is null).ThenBy(r => r.Host, StringComparer.OrdinalIgnoreCase)];
+        }
+
+        // What the agent of another product posts of this product's sources in its own report folder (#2118, Linux agent
+        // 0.18.18: its container sources, <tag>-src-*, whether it reads their containers or another product does), each with
+        // this product's source id from the additional configuration it runs. Null when it does not run the one with module
+        // containers (an older agent, which posts none); a source posted well before the agent's own configuration report is
+        // one it no longer runs.
+        private static List<HostReportedSource> SharedSources(ProductModel folder, string version, IReadOnlyDictionary<HostPlatform, HostComposition> additional,
+            string tag, DateTime reportedAt)
+        {
+            if (string.IsNullOrEmpty(version) || additional.Values.Select(c => c.ModuleContainers).FirstOrDefault(c => c?.Configuration?.IsVersion(version) == true) is not { } running)
+                return null;
+
+            var components = running.Sources.Where(s => s.ComponentId is not null).GroupBy(s => s.ComponentId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().SourceId, StringComparer.Ordinal);
+            var prefix = $"{tag}-";
+
+            return [.. folder.SubProducts.Values.Where(p => p.DisplayName == "Sources").SelectMany(p => p.Sensors.Values)
+                .Where(s => s.DisplayName.StartsWith(prefix, StringComparison.Ordinal) && components.ContainsKey(s.DisplayName))
+                .Select(s => new HostReportedSource(s.DisplayName, components[s.DisplayName], (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
+                    s.LastValue?.LastUpdateTime ?? DateTime.MinValue))
+                .Where(s => s.At >= reportedAt - StaleSourceReport)
+                .OrderBy(s => s.ComponentId, StringComparer.Ordinal)];
         }
 
         // The agents' report folders of a product. Walks the folders only: a product may have a hundred thousand sensors.

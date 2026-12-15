@@ -1,9 +1,9 @@
 {
-  "version": "6fef28a8dc06e26c",
+  "version": "ecfbccb1fa1d8ff9",
   "files": [
     {
       "name": "pipeline.json",
-      "version": "f39b93b129726f72",
+      "version": "79ecde1c18601287",
       "spec": {
         "transforms": {
           "logs_mask": {
@@ -74,7 +74,8 @@
               "p-container-api-out-8ea92975-out",
               "p-container-jobs-run-01629e8d-out",
               "stamp-container-worker-main-03fb9460",
-              "stamp-containers"
+              "stamp-containers",
+              "stamp-shop"
             ],
             "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\nif exists(.message) {\n  msg = if is_string(.message) { string!(.message) } else { encode_json(.message) }\n  msg = replace(msg, r'Bearer [A-Za-z0-9._-]+', \"Bearer ***\")\n  hsm_type = %hsm_stamp.product_type\n  if hsm_type == \"gateway\" {\n    msg = replace(msg, r'(^|[\\x01|\\r\\n])(554|925)=[^\\x01|\\r\\n]*', \"$\\{1}$\\{2}=***\")\n    if contains(msg, \"\\\\u\") || contains(msg, \"\\\\\\\"\") {\n      hsm_j, hsm_je = parse_json(msg)\n      if hsm_je == null && (is_object(hsm_j) || is_array(hsm_j)) {\n        hsm_w = {\"v\": hsm_j}\n        hsm_w = map_values(hsm_w, recursive: true) -> |hsm_v1| {\n          if is_string(hsm_v1) {\n            hsm_s1, hsm_e1 = parse_json(string!(hsm_v1))\n            if hsm_e1 == null && (is_object(hsm_s1) || is_array(hsm_s1)) {\n              hsm_w1 = {\"v\": hsm_s1}\n              hsm_w1 = map_values(hsm_w1, recursive: true) -> |hsm_v2| {\n                if is_string(hsm_v2) {\n                  hsm_s2, hsm_e2 = parse_json(string!(hsm_v2))\n                  if hsm_e2 == null && (is_object(hsm_s2) || is_array(hsm_s2)) {\n                    hsm_w2 = {\"v\": hsm_s2}\n                    hsm_w2 = map_values(hsm_w2, recursive: true) -> |hsm_v3| {\n                      if is_string(hsm_v3) {\n                        hsm_s3, hsm_e3 = parse_json(string!(hsm_v3))\n                        if hsm_e3 == null && (is_object(hsm_s3) || is_array(hsm_s3)) {\n                          hsm_w3 = {\"v\": hsm_s3}\n                          hsm_t3 = encode_json(hsm_w3.v)\n                          replace(hsm_t3, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                        } else { hsm_v3 }\n                      } else { hsm_v3 }\n                    }\n                    hsm_t2 = encode_json(hsm_w2.v)\n                    replace(hsm_t2, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n                  } else { hsm_v2 }\n                } else { hsm_v2 }\n              }\n              hsm_t1 = encode_json(hsm_w1.v)\n              replace(hsm_t1, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n            } else { hsm_v1 }\n          } else { hsm_v1 }\n        }\n        msg = encode_json(hsm_w.v)\n      }\n    }\n    msg = replace(msg, r'(\"(?i:password)\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\"***\\\"\")\n    msg = replace(msg, r'(\\\\\"(?i:password)\\\\\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*)(?:\\\\\"(?:[^\"\\\\]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\\"|\\\\\\\\[^\"\\\\]|\\\\[^\"\\\\])*\\\\\"|-?[0-9][0-9.eE+\\-]*|true|false|null|[\\[{](?:[^\\[\\]{}]|[\\[{](?:[^\\[\\]{}]|[\\[{][^\\[\\]{}]*[\\]}])*[\\]}])*[\\]}])', \"$\\{1}\\\\\\\"***\\\\\\\"\")\n    if match(msg, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*[\\[{]') { abort }\n    hsm_d = decode_percent(replace(msg, r'\\\\+u00([0-9a-fA-F]{2})', \"%$1\"))\n    hsm_d = replace(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*\\\\*\"\\*\\*\\*\\\\*\"', \"\")\n    hsm_unmasked = match(hsm_d, r'\\\\*\"(?i:password)\\\\*\"(?:\\s|\\\\+[nrt])*:(?:\\s|\\\\+[nrt])*')\n    if hsm_unmasked { abort }\n  }\n  .message = msg\n}\n",
             "dropOnError": true,
@@ -232,14 +233,25 @@
     },
     {
       "name": "source-container-api-out-8ea92975.json",
-      "version": "fe9d359e53f52a29",
+      "version": "8dbcfac23a15e612",
       "spec": {
         "sources": {
           "src-container-api-out-8ea92975": {
             "type": "docker_logs",
             "includeContainers": [
               "shop-api"
-            ]
+            ],
+            "startPattern": "^\\d{4}-",
+            "module": {
+              "product": "2038a1d4-0000-4000-8000-000000002038",
+              "containers": [
+                {
+                  "name": "shop-api",
+                  "prefix": false,
+                  "enteredAt": "2026-12-01T10:00:00.1234567Z"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -288,14 +300,24 @@
     },
     {
       "name": "source-container-jobs-run-01629e8d.json",
-      "version": "4d8d602baecbd4af",
+      "version": "3c61e1f14b8dcacb",
       "spec": {
         "sources": {
           "src-container-jobs-run-01629e8d": {
             "type": "docker_logs",
             "includeContainers": [
               "shop-job-"
-            ]
+            ],
+            "module": {
+              "product": "2038a1d4-0000-4000-8000-000000002038",
+              "containers": [
+                {
+                  "name": "shop-job-",
+                  "prefix": true,
+                  "enteredAt": "2026-12-04T10:00:00.1234567Z"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -344,7 +366,7 @@
     },
     {
       "name": "source-container-worker-main-03fb9460.json",
-      "version": "7f666bba378e07ca",
+      "version": "398e2758340dd5bd",
       "spec": {
         "sources": {
           "src-container-worker-main-03fb9460": {
@@ -352,7 +374,22 @@
             "includeContainers": [
               "shop-cron",
               "shop-worker-"
-            ]
+            ],
+            "module": {
+              "product": "2038a1d4-0000-4000-8000-000000002038",
+              "containers": [
+                {
+                  "name": "shop-cron",
+                  "prefix": false,
+                  "enteredAt": "2026-12-03T10:00:00.1234567Z"
+                },
+                {
+                  "name": "shop-worker-",
+                  "prefix": true,
+                  "enteredAt": "2026-12-02T10:00:00.1234567Z"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -440,6 +477,62 @@
               "src-root"
             ],
             "source": ".product = \"gateway-eu\"\n.product_type = \"gateway\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\nhsm_m = parse_regex(string(.file) ?? \"\", r'^/var/log/hsm/(?P<module>[^/]+)/(?P<kind>[^/]+)/') ?? {}\n.module = string(hsm_m.module) ?? \"\"\n.kind = string(hsm_m.kind) ?? \"\"\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-shop.json",
+      "version": "e7df864013159154",
+      "spec": {
+        "sources": {
+          "src-shop": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-"
+            ],
+            "leaveOut": [
+              {
+                "source": "src-container-api-out-8ea92975",
+                "containers": [
+                  {
+                    "name": "shop-api",
+                    "prefix": false
+                  }
+                ]
+              },
+              {
+                "source": "src-container-jobs-run-01629e8d",
+                "containers": [
+                  {
+                    "name": "shop-job-",
+                    "prefix": true
+                  }
+                ]
+              },
+              {
+                "source": "src-container-worker-main-03fb9460",
+                "containers": [
+                  {
+                    "name": "shop-cron",
+                    "prefix": false
+                  },
+                  {
+                    "name": "shop-worker-",
+                    "prefix": true
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "transforms": {
+          "stamp-shop": {
+            "type": "remap",
+            "inputs": [
+              "src-shop"
+            ],
+            "source": ".product = \"gateway-eu\"\n.product_type = \"gateway\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\n.module = \"shop\"\n.kind = \"all\"\n"
           }
         }
       }

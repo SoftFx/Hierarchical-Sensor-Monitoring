@@ -69,9 +69,19 @@ namespace HSMServer.Core.ProductLogs
     /// <see cref="ExactNames"/> name one container each, <see cref="Prefixes"/> every container whose name starts with
     /// one. Vector includes containers by prefix only, so the source's stamp drops the lines of a container whose name is
     /// neither one of the exact names nor starts with a prefix (a longer name that shares an exact name's start). Both
-    /// lists are sorted ordinally, so reordering the product's entries changes nothing on the hosts.
+    /// lists are sorted ordinally, so reordering the product's entries changes nothing on the hosts. <see cref="Listed"/>: each
+    /// name once, sorted ordinally, as the Linux agent 0.18.18 takes them for its claims (<c>module.containers</c>): whether
+    /// it is a prefix and since when the product lists it (a type's default container: since when the product uses it).
     /// </summary>
-    public sealed record ModuleContainerSource(string Module, string Kind, LogParsing Parsing, IReadOnlyList<string> ExactNames, IReadOnlyList<string> Prefixes);
+    public sealed record ModuleContainerSource(string Module, string Kind, LogParsing Parsing, IReadOnlyList<string> ExactNames, IReadOnlyList<string> Prefixes,
+        IReadOnlyList<ListedModuleContainer> Listed = null);
+
+
+    /// <summary>
+    /// A name a module container source lists for the Linux agent's claims (#2118, agent 0.18.18): the container itself, or
+    /// with <see cref="Prefix"/> every container whose name starts with it, and since when the product lists it (UTC).
+    /// </summary>
+    public sealed record ListedModuleContainer(string Name, bool Prefix, DateTime EnteredAt);
 
 
     /// <summary>
@@ -2289,6 +2299,18 @@ namespace HSMServer.Core.ProductLogs
                 var prefixes = Names(true);
                 var parsing = kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
 
+                // Each name once: a name listed both ways is a prefix (it covers the exact one), since the first time the
+                // product listed it that way.
+                List<ListedModuleContainer> listed = [.. entries
+                    .GroupBy(e => e.Name, StringComparer.Ordinal)
+                    .Select(g =>
+                    {
+                        var prefix = g.Any(e => e.Prefix);
+
+                        return new ListedModuleContainer(g.Key, prefix, g.Where(e => e.Prefix == prefix).Min(e => e.EnteredAt));
+                    })
+                    .OrderBy(c => c.Name, StringComparer.Ordinal)];
+
                 yield return new EffectiveLogSource(new LogSource
                 {
                     Id = id,
@@ -2297,7 +2319,7 @@ namespace HSMServer.Core.ProductLogs
                     Module = module.Name,
                     LogKind = kind.Name,
                     IncludeNames = [.. exact.Concat(prefixes).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
-                }, false, false, null, new ModuleContainerSource(module.Name, kind.Name, parsing, exact, prefixes));
+                }, false, false, null, new ModuleContainerSource(module.Name, kind.Name, parsing, exact, prefixes, listed));
             }
         }
 

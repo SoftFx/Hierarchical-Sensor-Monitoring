@@ -101,6 +101,10 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>A product's tag: <c>p</c> and the first 8 hex digits of its id, lower case.</summary>
         public static string TagOf(Guid productId) => "p" + productId.ToString("N")[..8];
 
+        /// <summary>Whether a component id is an additional product's (<c>p</c>, 8 hex digits, <c>-</c>), as the agents tell them (additional.rs, tag_of_name).</summary>
+        public static bool IsTagged(string id) =>
+            id is { Length: > 10 } && id[0] == 'p' && id[9] == '-' && id[1..9].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
         /// <summary>
         /// Whether another of <paramref name="products"/> has the product's tag and is older (created earlier; at the same
         /// time, the lower id). Two products whose ids begin with the same 8 hex digits would name their additional answers

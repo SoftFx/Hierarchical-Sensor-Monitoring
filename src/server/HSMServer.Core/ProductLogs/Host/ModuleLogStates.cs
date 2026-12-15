@@ -288,12 +288,11 @@ namespace HSMServer.Core.ProductLogs.Host
             $"Sent only to Linux agents {HostConfiguration.ModuleContainersSinceLinux} or later; no host of the product has applied it yet.";
 
         /// <summary>
-        /// Why the state of a module's containers on a host of another product's agent is not known (#2118, server 3.46.19):
-        /// such an agent reports its whole configuration only, and whether it reads a container another product claims
-        /// (claims.rs) is said per source in its own product's tree, which the server does not read for this product. A
-        /// later agent step reports it per source of the products it ships.
+        /// Why a module's containers are not read yet on a host of another product's agent that runs this product's
+        /// configuration with them (#2118, Linux agent 0.18.18): it posts this source's state in its own product's tree
+        /// (<see cref="ProductLogHost.Sources"/>) with its next report.
         /// </summary>
-        public const string SharedHostNotKnown = "shipped by the agent of another product, which does not report this source on its own: whether it reads the containers is not known.";
+        public const string SharedHostNotReported = "shipped by the agent of another product, which has not reported this source yet.";
 
         /// <summary>
         /// The state of each module that reads containers (#2118, server 3.46.19): each module of the product's type with a
@@ -345,15 +344,13 @@ namespace HSMServer.Core.ProductLogs.Host
                 }
 
                 var sourceId = LogSource.ModuleContainerSourceId(module, kind.Name);
-                var parsing = kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
-                var note = parsing is { StartPattern: { Length: > 0 } } ? HostConfigurationComposer.ContainerStartPatternNotApplied : null;
 
                 if (containers.Count == 0)
                 {
                     const string none = "No containers are listed for this module on the product: its container category reads nothing.";
 
                     result.Add(new ModuleContainersState(module, containers, ModuleLogState.NotSent, none,
-                        [new ModuleKindState(kind.Name, sourceId, null, null, [], false, ModuleLogState.NotSent, none, note)], fromType, @default));
+                        [new ModuleKindState(kind.Name, sourceId, null, null, [], false, ModuleLogState.NotSent, none)], fromType, @default));
                     continue;
                 }
 
@@ -419,17 +416,33 @@ namespace HSMServer.Core.ProductLogs.Host
                         }
                     }
 
-                    // An agent of another product reports its whole configuration only (part 6d): what it does with this source
-                    // is not known, whatever it says of the whole.
+                    // An agent of another product that runs this product's configuration with module containers (the Linux agent
+                    // 0.18.18) posts this source's state in its own product's tree: read, or its containers read by another
+                    // product (its claims, first listed first). One that runs the configuration without them is older.
                     foreach (var host in (productHosts ?? []).Where(h => h.Shared && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
                     {
                         var label = host.Host is null ? "" : $"{host.Host}: ";
                         judged++;
 
-                        if (host.State == ProductLogHostState.Applied)
+                        if (host.State == ProductLogHostState.Applied && host.Sources is null)
                         {
-                            reports.Add(new ModuleKindHostState(host.Host, "not known", SharedHostNotKnown));
-                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotKnown}");
+                            reports.Add(new ModuleKindHostState(host.Host, "needs agent", NeedsAgent));
+                            Note(ModuleLogState.Problem, $"{label}{kind.Name}: {NeedsAgent}");
+                        }
+                        else if (host.State == ProductLogHostState.Applied && host.Sources.Where(s => s.SourceId == sourceId).ToList() is { Count: > 0 } said)
+                        {
+                            foreach (var source in said)
+                            {
+                                reports.Add(new ModuleKindHostState(host.Host, source.State, source.Detail));
+
+                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
+                                    Note(ModuleLogState.Problem, $"{label}{kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
+                            }
+                        }
+                        else if (host.State == ProductLogHostState.Applied)
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not reported", SharedHostNotReported));
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotReported}");
                         }
                         else if (host.State == ProductLogHostState.Waiting)
                             Note(ModuleLogState.Waiting, $"{label}{kind.Name}: the agent of another product has not applied this product's configuration yet.");
@@ -458,7 +471,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 }
 
                 result.Add(new ModuleContainersState(module, containers, worst, detail,
-                    [new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, false, worst, detail, note)], fromType, @default));
+                    [new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, false, worst, detail)], fromType, @default));
             }
 
             return result;

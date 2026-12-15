@@ -19,11 +19,15 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <see cref="Host"/>: the host's name; null when the agent does not say it (a Linux agent before 0.18.16).
     /// <see cref="Text"/>: one of the fixed sentences of <see cref="ProductLogHosts"/>, never the agent's words.
     /// <see cref="Platform"/>: whose configuration it names; null when not known. <see cref="Shared"/>: the agent of
-    /// another product, which reports no state per source. <see cref="RefusedFolders"/>: the module folders of this product
-    /// the host does not allow.
+    /// another product. <see cref="RefusedFolders"/>: the module folders of this product the host does not allow.
+    /// <see cref="Sources"/>: on the host of another product's agent that runs this product's configuration with module
+    /// containers (the Linux agent 0.18.18, #2118), what it posts of this product's container sources in its own product's
+    /// tree (<c>Product logs/Sources/&lt;tag&gt;-src-*</c>), each with this product's source id: whether it reads their
+    /// containers or another product does (its claims). Null for every other host: such an agent reports its whole
+    /// configuration only.
     /// </summary>
     public sealed record ProductLogHost(string Host, ProductLogHostState State, string Text, DateTime LastReport, bool Silent, HostPlatform? Platform, bool Shared,
-        IReadOnlyList<string> RefusedFolders);
+        IReadOnlyList<string> RefusedFolders, IReadOnlyList<HostReportedSource> Sources = null);
 
 
     /// <summary>
@@ -75,7 +79,7 @@ namespace HSMServer.Core.ProductLogs.Host
         /// configuration now for the platforms the agent may be of, as this agent gets it.
         /// </summary>
         public static ProductLogHost Of(string host, AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, HostPlatform? platform, bool shared,
-            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now)
+            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now, IReadOnlyList<HostReportedSource> sources = null)
         {
             var folders = RefusedFolder().Matches(report.Said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
             var (state, text) = Judge(report, compositions, folders);
@@ -84,7 +88,8 @@ namespace HSMServer.Core.ProductLogs.Host
             if (state == ProductLogHostState.Applied && compositions.Any(c => c.Sources.Any(s => s.Skipped == HostConfigurationComposer.ConventionalRootIsShared)))
                 text = $"{text} {HostConfigurationComposer.ConventionalRootIsShared}";
 
-            return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : []);
+            return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : [],
+                sources);
         }
 
         private static (ProductLogHostState, string) Judge(AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, List<string> folders)

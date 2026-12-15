@@ -223,7 +223,18 @@ source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc
             "type": "docker_logs",
             "includeContainers": [
               "shop-api"
-            ]
+            ],
+            "startPattern": "^\\d{4}-",
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-api",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -278,7 +289,17 @@ source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc
             "type": "docker_logs",
             "includeContainers": [
               "shop-db"
-            ]
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-db",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -300,7 +321,17 @@ source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc
             "type": "docker_logs",
             "includeContainers": [
               "shop-worker-"
-            ]
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-worker-",
+                  "prefix": true,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -719,7 +750,18 @@ source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6
             "type": "docker_logs",
             "includeContainers": [
               "shop-api"
-            ]
+            ],
+            "startPattern": "^\\d{4}-",
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-api",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -774,7 +816,17 @@ source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6
             "type": "docker_logs",
             "includeContainers": [
               "shop-db"
-            ]
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-db",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
@@ -796,7 +848,17 @@ source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6
             "type": "docker_logs",
             "includeContainers": [
               "shop-worker-"
-            ]
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-worker-",
+                  "prefix": true,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
           }
         },
         "transforms": {
