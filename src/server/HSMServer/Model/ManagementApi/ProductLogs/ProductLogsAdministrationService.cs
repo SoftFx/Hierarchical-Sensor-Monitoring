@@ -191,12 +191,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     {
                         Module = s.Module,
                         Containers = [.. s.Containers.Select(ProductLogsDtoMapper.ToDto)],
+                        SetBy = s.Containers.Count == 0 ? null : s.FromType ? SetByType : SetByProduct,
+                        Default = ProductLogsDtoMapper.ToDto(s.Default),
                         State = ProductLogsDtoMapper.ModuleStateName(s.State),
                         Detail = s.Detail,
                         Kinds = [.. s.Kinds.Select(KindDto)],
                     })],
                 };
             }));
+
+        private const string SetByProduct = "product";
+        private const string SetByType = "type";
 
         private static ProductModuleKindDto KindDto(ModuleKindState k) => new()
         {

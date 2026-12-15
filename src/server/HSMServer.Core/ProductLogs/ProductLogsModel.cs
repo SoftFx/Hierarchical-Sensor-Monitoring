@@ -226,10 +226,51 @@ namespace HSMServer.Core.ProductLogs
 
         public DateTime EnteredAt { get; init; }
 
+        // An entry made from the type's default container of the module (#2118, server 3.46.20): never stored, only in the
+        // product's effective model (ProductLogsService.EffectiveModel), where EnteredAt is the time the product has used
+        // the default since (ProductLogsService.UsingDefaultSince).
+        public bool FromType { get; init; }
+
 
         /// <summary>Whether this entry matches the container <paramref name="name"/>: equal, or, for a prefix entry, starting with it.</summary>
         public bool Matches(string name) =>
             name is not null && Name is not null && (Prefix ? name.StartsWith(Name, StringComparison.Ordinal) : name == Name);
+
+        /// <summary>Whether this entry and <paramref name="other"/> name a container in common (#2207's rule): the same name, or a prefix of one covers the other's name.</summary>
+        public bool Overlaps(LogModuleContainer other) => other is not null && (Matches(other.Name) || other.Matches(Name));
+    }
+
+
+    /// <summary>
+    /// The default container of a module of a product type (#2118, server 3.46.20, a "default container"): the container a
+    /// product of the type reads for the module when it lists none of its own (<see cref="LogModuleContainer"/>), as
+    /// <see cref="Name"/> exactly or, with <see cref="Prefix"/>, every container whose name starts with it. Only a module with
+    /// a container category has one. <see cref="EnteredAt"/> (UTC) is the server's: set when the name is added or changed,
+    /// kept by every other write of the tree (switching <see cref="Prefix"/> alone included), as a product's entry's is.
+    /// </summary>
+    public sealed record LogDefaultContainer
+    {
+        public string Name { get; init; }
+
+        public bool Prefix { get; init; }
+
+        // Left out of the journal's text of the tree: the server's, and it changes only with the name.
+        [JsonIgnore]
+        public DateTime EnteredAt { get; init; }
+    }
+
+
+    /// <summary>
+    /// Since when a product has read a module's default container (#2118, server 3.46.20): the time the type's default of
+    /// <see cref="Module"/> became the product's effective entry, by the product getting the type or removing its own entries
+    /// of a module that has a default ("Reset to default"). Stored on the product's row only for a module with a default; the
+    /// default's own <see cref="LogDefaultContainer.EnteredAt"/> may be later.
+    /// </summary>
+    public sealed record LogModuleSince
+    {
+        public string Module { get; init; }
+
+        public DateTime Since { get; init; }
     }
 
 
@@ -323,6 +364,11 @@ namespace HSMServer.Core.ProductLogs
         public string Name { get; init; }
 
         public IReadOnlyList<LogTypeKind> Kinds { get; init; } = [];
+
+        // The module's default container (#2118, server 3.46.20): only beside a container category; null: none. Left out of
+        // the journal's text while null, so a tree without defaults is journaled as before.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public LogDefaultContainer DefaultContainer { get; init; }
     }
 
 
@@ -348,6 +394,11 @@ namespace HSMServer.Core.ProductLogs
 
         // The containers of the product's modules (#2118), entered by an administrator, beside the module table.
         public IReadOnlyList<LogModuleContainer> ModuleContainers { get; init; } = [];
+
+        // Since when the product has used its type's default container of a module (#2118, server 3.46.20): one entry per
+        // module whose default became the product's effective entry by the product getting the type or removing its own
+        // entries of the module; only for modules of its type with a default that the product lists no containers for.
+        public IReadOnlyList<LogModuleSince> DefaultContainersSince { get; init; } = [];
 
         public long Revision { get; init; }
 

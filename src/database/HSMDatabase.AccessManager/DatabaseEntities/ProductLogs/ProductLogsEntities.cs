@@ -45,6 +45,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<LogModuleContainerEntity> ModuleContainers { get; set; }
 
+        // Since when the product has used its type's default container of a module (#2118, server 3.46.20). Not written
+        // while there are none, so a row without them is stored byte for byte as before; a server before it ignores the
+        // field and drops it on its next write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<LogModuleSinceEntity> DefaultContainersSince { get; set; }
+
         public long Revision { get; set; }
 
 
@@ -63,6 +69,29 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         public bool Prefix { get; set; }
 
         // UTC ticks of when the product listed the name.
+        public long EnteredTicks { get; set; }
+    }
+
+
+    /// <summary>Since when a product has used its type's default container of a module (#2118, server 3.46.20).</summary>
+    public sealed class LogModuleSinceEntity
+    {
+        public string Module { get; set; }
+
+        // UTC ticks.
+        public long SinceTicks { get; set; }
+    }
+
+
+    /// <summary>The default container of a module of a product type (#2118, server 3.46.20).</summary>
+    public sealed class LogDefaultContainerEntity
+    {
+        public string Name { get; set; }
+
+        // True: every container whose name starts with Name; false: the container of that name.
+        public bool Prefix { get; set; }
+
+        // UTC ticks of when the type got the name.
         public long EnteredTicks { get; set; }
     }
 
@@ -112,6 +141,11 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // it on its next write of the row). Not written while the module has none, so such a row is stored as before.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<LogTypeKindEntity> ContainerKinds { get; set; }
+
+        // The module's default container (#2118, server 3.46.20). Not written while the module has none, so such a row is
+        // stored as before; a server before it ignores it and drops it on its next write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public LogDefaultContainerEntity DefaultContainer { get; set; }
     }
 
 

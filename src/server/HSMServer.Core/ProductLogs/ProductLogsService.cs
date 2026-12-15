@@ -283,10 +283,20 @@ namespace HSMServer.Core.ProductLogs
                 if (current.ProductType == typeName)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                var next = current with { ProductType = typeName };
+                var nextType = typeName is null ? null : _types[typeName];
+                // The product starts to use the new type's default containers now (#2118, server 3.46.20).
+                var next = current with { ProductType = typeName, DefaultContainersSince = SinceOnType(current, nextType, DateTime.UtcNow) };
 
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", [.. conflicts]);
+
+                // Only a collision the new type adds: one the product already has with its current type, the same entries,
+                // does not block the change.
+                var collisionsBefore = DefaultContainerCollisions(current, TypeOfModel(current)).Select(CollisionKey).ToHashSet();
+
+                if (DefaultContainerCollisions(next, nextType).Where(c => !collisionsBefore.Contains(CollisionKey(c))).ToList() is { Count: > 0 } collisions)
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType",
+                        [.. collisions.Select(c => $"The product type is refused: {DescribeCollision(product.DisplayName, typeName, c.Own, c.Default)}")]);
 
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
@@ -631,7 +641,8 @@ namespace HSMServer.Core.ProductLogs
                     .Concat(after.Except(before, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", "", r)))
                     .ToList();
 
-                var nextContainers = normalizedContainers is null ? current.ModuleContainers : EnteredContainers(current.ModuleContainers, normalizedContainers);
+                var now = DateTime.UtcNow;
+                var nextContainers = normalizedContainers is null ? current.ModuleContainers : EnteredContainers(current.ModuleContainers, normalizedContainers, now);
                 var containersBefore = current.ModuleContainers.Select(DescribeContainer).ToList();
                 var containersAfter = nextContainers.Select(DescribeContainer).ToList();
 
@@ -649,7 +660,29 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
 
-                var next = current with { ModuleFolders = [.. normalized, .. reported], ModuleContainers = nextContainers };
+                var next = current with
+                {
+                    ModuleFolders = [.. normalized, .. reported],
+                    ModuleContainers = nextContainers,
+                    DefaultContainersSince = normalizedContainers is null ? current.DefaultContainersSince : SinceAfterWrite(current, TypeOfModel(current), nextContainers, now),
+                };
+
+                // One container, one module, on what the product reads (#2118, server 3.46.20): its own entries and its type's
+                // default containers of the modules it lists none for. Only a collision this write adds is refused: one the
+                // product already had (stored by an earlier server, say) does not block an edit that leaves it as it was.
+                if (normalizedContainers is not null)
+                {
+                    var collisionErrors = new ProductLogsValidator.Errors();
+                    var collisionsBefore = DefaultContainerCollisions(current, TypeOfModel(current)).Select(CollisionKey).ToHashSet();
+
+                    foreach (var collision in DefaultContainerCollisions(next, TypeOfModel(next)))
+                        if (!collisionsBefore.Contains(CollisionKey(collision)))
+                            collisionErrors.Add($"containers[{IndexOfEntry(nextContainers, collision.Own)}].name",
+                                DescribeCollision(product.DisplayName, next.ProductType, collision.Own, collision.Default));
+
+                    if (collisionErrors.Any)
+                        return ProductLogsResult<ProductLogsView>.Invalid(collisionErrors.ToDictionary());
+                }
 
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
                     return ProductLogsResult<ProductLogsView>.Invalid("modules", $"The module table is refused: {tooMany}.");
@@ -661,14 +694,54 @@ namespace HSMServer.Core.ProductLogs
 
         // The entries written, each with the time the product first listed its name: an entry of a name the product listed
         // keeps that time (a change of the module or of the prefix flag alone included), a new or changed name is entered now.
-        private static IReadOnlyList<LogModuleContainer> EnteredContainers(IReadOnlyList<LogModuleContainer> current, IReadOnlyList<LogModuleContainer> written)
-        {
-            var now = DateTime.UtcNow;
-
-            return [.. written.Select(c => c with
+        private static IReadOnlyList<LogModuleContainer> EnteredContainers(IReadOnlyList<LogModuleContainer> current, IReadOnlyList<LogModuleContainer> written,
+            DateTime now) =>
+            [.. written.Select(c => c with
             {
                 EnteredAt = current.FirstOrDefault(e => e.Name == c.Name) is { } listed ? listed.EnteredAt : now,
             })];
+
+        private static int IndexOfEntry(IReadOnlyList<LogModuleContainer> entries, LogModuleContainer entry)
+        {
+            for (var i = 0; i < entries.Count; i++)
+                if (ReferenceEquals(entries[i], entry) || entries[i].Module == entry.Module && entries[i].Name == entry.Name && entries[i].Prefix == entry.Prefix)
+                    return i;
+
+            return -1;
+        }
+
+        // When the product started to use its type's default containers, after a write of its module containers (#2118, server
+        // 3.46.20): a module of the type with a default whose own entries the write removed uses the default from now ("Reset
+        // to default"); a module with entries of its own, or without a default, keeps no time; the others keep theirs. So a
+        // time is kept only where a default is in effect, and a product whose type has no default keeps none.
+        private static IReadOnlyList<LogModuleSince> SinceAfterWrite(ProductLogs current, LogProductType type, IReadOnlyList<LogModuleContainer> next, DateTime now)
+        {
+            bool HasDefault(string module) => type?.Modules.Any(m => m.Name == module && m.DefaultContainer is not null) == true;
+
+            var listed = next.Select(c => c.Module).ToHashSet(StringComparer.Ordinal);
+            var reset = current.ModuleContainers.Select(c => c.Module).Where(m => !listed.Contains(m) && HasDefault(m)).Distinct(StringComparer.Ordinal).ToList();
+
+            return [.. current.DefaultContainersSince.Where(s => !listed.Contains(s.Module) && !reset.Contains(s.Module) && HasDefault(s.Module)),
+                    .. reset.Select(m => new LogModuleSince { Module = m, Since = now })];
+        }
+
+        private static (string, string, bool, string, string, bool) CollisionKey((LogModuleContainer Own, LogModuleContainer Default) c) =>
+            (c.Own.Module, c.Own.Name, c.Own.Prefix, c.Default.Module, c.Default.Name, c.Default.Prefix);
+
+        // When the product started to use the default containers of the type it gets (#2118, server 3.46.20): now, for every
+        // module of the type with a default container the product lists no containers for.
+        private static IReadOnlyList<LogModuleSince> SinceOnType(ProductLogs current, LogProductType type, DateTime now) =>
+            [.. (type?.Modules ?? []).Where(m => m.DefaultContainer is not null && !current.ModuleContainers.Any(c => c.Module == m.Name))
+                .Select(m => new LogModuleSince { Module = m.Name, Since = now })];
+
+        // A collision of a product's own module container with its type's default container of another module (#2118, server 3.46.20).
+        private static string DescribeCollision(string product, string type, LogModuleContainer own, LogModuleContainer @default)
+        {
+            static string Entry(LogModuleContainer c) => c.Prefix ? $"names starting with '{c.Name}'" : $"'{c.Name}'";
+
+            return $"On the product '{product}', the module '{own.Module}' lists {Entry(own)}, and the type '{type}' gives the module '{@default.Module}' " +
+                   $"the default container {Entry(@default)}, read while the product lists no containers of '{@default.Module}': both name the same " +
+                   $"containers, and a container is read for one module. List the containers of '{@default.Module}' on the product, or change one of the two.";
         }
 
         // A module container as the journal names it: the module, then the name or the prefix.
@@ -1188,6 +1261,9 @@ namespace HSMServer.Core.ProductLogs
         /// <paramref name="switchedOffKinds"/> (#2118 part 5e) are the declared kinds switched off on the type, written in the
         /// same row, revision and journal as the tree; null keeps the type's list as it is (a caller that predates it), an
         /// empty list switches every one on again.
+        /// A module's <see cref="LogTypeModule.DefaultContainer"/> (#2118, server 3.46.20): null keeps the default the stored
+        /// module of that name has (a caller that predates it, as an older page or client), unless the module no longer has a
+        /// container category; one without a name (<see cref="LogDefaultContainer.Name"/> null) removes it.
         /// </summary>
         public ProductLogsResult<LogProductType> SetTypeModules(string name, IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings,
             long? expectedRevision, InitiatorInfo initiator, IReadOnlyList<LogSwitchedOffKind> switchedOffKinds = null)
@@ -1195,7 +1271,8 @@ namespace HSMServer.Core.ProductLogs
             var errors = new ProductLogsValidator.Errors();
             modules = [.. (modules ?? []).Select(m => m is null ? null : m with { Kinds = m.Kinds ?? [] })];
             parsings ??= [];
-            ProductLogsValidator.CheckTypeModules(modules, parsings, errors);
+            // A default left out is resolved against the stored tree inside the write's lock (below); a removed one is none.
+            ProductLogsValidator.CheckTypeModules(WithoutRemovedDefaults(modules), parsings, errors);
             ProductLogsValidator.CheckSwitchedOffKinds(switchedOffKinds, errors);
 
             if (errors.Any)
@@ -1209,10 +1286,39 @@ namespace HSMServer.Core.ProductLogs
                 Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer), .. m.Kinds.Where(k => k.ReadsContainer).Select(k => k with { Mask = null })],
             })];
 
+            BeforeTypeModulesLock?.Invoke();
+
             lock (_lock)
             {
                 if (RefusedType(name, expectedRevision, out var current) is { } refused)
                     return refused;
+
+                // A default left out keeps the one the module has in the tree this write replaces (#2118, server 3.46.20), so
+                // a write that predates defaults never brings back one another write removed or changed meanwhile. A kept
+                // default is checked with the others (two defaults naming the same containers).
+                (modules, var kept) = WithKeptDefaults(current, modules);
+
+                if (kept)
+                {
+                    var keptErrors = new ProductLogsValidator.Errors();
+                    ProductLogsValidator.CheckTypeModules(modules, parsings, keptErrors);
+
+                    if (keptErrors.Any)
+                        return ProductLogsResult<LogProductType>.Invalid(keptErrors.ToDictionary());
+                }
+
+                // A default container keeps the time the module got its name (#2118, server 3.46.20; switching to or from a
+                // prefix alone keeps it, as a product's entry does); a name added or changed, or moved from another module, is
+                // entered now: it is a new value for every product that reads the module's default.
+                var now = DateTime.UtcNow;
+
+                modules = [.. modules.Select(m => m.DefaultContainer is not { } given ? m : m with
+                {
+                    DefaultContainer = given with
+                    {
+                        EnteredAt = current.Modules.FirstOrDefault(c => c.Name == m.Name)?.DefaultContainer is { } was && was.Name == given.Name ? was.EnteredAt : now,
+                    },
+                })];
 
                 // Each parsing is a program of its own on the hosts (a remap in the file of each kind that chose it), checked
                 // above as the agents check it; the type's shared pipeline does not change with the tree.
@@ -1245,8 +1351,60 @@ namespace HSMServer.Core.ProductLogs
                 if (tooMany.Count > 0)
                     return ProductLogsResult<LogProductType>.Invalid("modules", [.. tooMany.Take(20)]);
 
+                // A changed default container reaches every product of the type at once (#2118, server 3.46.20): refused when,
+                // on a product that reads it, it names a container one of the product's own entries names too.
+                var collisionErrors = new ProductLogsValidator.Errors();
+
+                foreach (var product in ModelsOfType(name))
+                {
+                    var before = DefaultContainerCollisions(product, current).Select(CollisionKey).ToHashSet();
+
+                    foreach (var (own, @default) in DefaultContainerCollisions(product, next))
+                        if (!before.Contains(CollisionKey((own, @default))))
+                            collisionErrors.Add($"modules[{IndexOfModule(modules, @default.Module)}].defaultContainer.name", DescribeCollision(NameOf(product), name, own, @default));
+                }
+
+                if (collisionErrors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(collisionErrors.ToDictionary());
+
                 return SaveTypeSources(next, initiator, changes);
             }
+        }
+
+        /// <summary>Called right before <see cref="SetTypeModules"/> takes the service's lock (tests: a write in between).</summary>
+        internal Action BeforeTypeModulesLock { get; set; }
+
+        // The modules written with a default container that has no name (a removal) as none.
+        private static IReadOnlyList<LogTypeModule> WithoutRemovedDefaults(IReadOnlyList<LogTypeModule> modules) =>
+            [.. modules.Select(m => m is { DefaultContainer: { Name: null } } ? m with { DefaultContainer = null } : m)];
+
+        // The modules written, a default container left out (null) taken from the stored module of the same name (#2118,
+        // server 3.46.20; a caller that predates it keeps the defaults), unless the module has no container category any more;
+        // a default without a name removed. Kept: whether a default was taken from the stored tree.
+        private static (IReadOnlyList<LogTypeModule> Modules, bool Kept) WithKeptDefaults(LogProductType stored, IReadOnlyList<LogTypeModule> modules)
+        {
+            var kept = false;
+
+            IReadOnlyList<LogTypeModule> result = [.. WithoutRemovedDefaults(modules).Zip(modules, (m, given) =>
+            {
+                if (m is not { DefaultContainer: null } || given.DefaultContainer is not null || !m.Kinds.Any(k => k is not null && k.ReadsContainer) ||
+                    stored?.Modules.FirstOrDefault(s => s.Name == m.Name)?.DefaultContainer is not { } stays)
+                    return m;
+
+                kept = true;
+                return m with { DefaultContainer = stays };
+            })];
+
+            return (result, kept);
+        }
+
+        private static int IndexOfModule(IReadOnlyList<LogTypeModule> modules, string module)
+        {
+            for (var i = 0; i < modules.Count; i++)
+                if (modules[i]?.Name == module)
+                    return i;
+
+            return -1;
         }
 
         // === Masking rules of all types ===
@@ -1941,6 +2099,8 @@ namespace HSMServer.Core.ProductLogs
         /// </summary>
         /// <paramref name="containers"/>: false for the sources an agent that does not take module containers gets
         /// (<see cref="Host.HostConfiguration.TakesModuleContainers"/>): the enumeration of server 3.46.18, the cap included.
+        /// The module containers are the product's effective ones (#2118, server 3.46.20, <see cref="EffectiveModel"/>): its
+        /// own entries of a module, else its type's default container.
         public static IEnumerable<EffectiveLogSource> ModuleSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null, bool containers = true) =>
             AllModuleSources(model, type, taken, containers).Take(ProductLogsValidator.MaxKinds).ToList();
 
@@ -1949,8 +2109,10 @@ namespace HSMServer.Core.ProductLogs
         /// same enumeration as <see cref="ModuleSources"/>, with the same ids taken, so the page names exactly what the host
         /// configuration left out.
         /// </summary>
-        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type) =>
-            AllModuleSources(model, type).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
+        /// <paramref name="containers"/>: false for the enumeration of the agents that do not take module containers, as in
+        /// <see cref="ModuleSources"/>.
+        public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type, bool containers = true) =>
+            AllModuleSources(model, type, containers: containers).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
 
         // The ids EffectiveSources lists before the module sources: the conventional sources (or the product's own of their
         // ids), the product's own sources and its type's sources the product did not turn off.
@@ -2098,6 +2260,9 @@ namespace HSMServer.Core.ProductLogs
         /// </summary>
         public static IEnumerable<EffectiveLogSource> ModuleContainerSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
         {
+            // The effective entries (#2118, server 3.46.20): the product's own of a module, else its type's default container.
+            model = EffectiveModel(model, type);
+
             if (!ReadsModules(model, type) || type is null || model.ModuleContainers.Count == 0)
                 yield break;
 
@@ -2134,6 +2299,63 @@ namespace HSMServer.Core.ProductLogs
                     IncludeNames = [.. exact.Concat(prefixes).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
                 }, false, false, null, new ModuleContainerSource(module.Name, kind.Name, parsing, exact, prefixes));
             }
+        }
+
+        /// <summary>
+        /// The product's effective module containers (#2118, server 3.46.20): what its hosts read, per module its own entries if
+        /// it lists any, else its type's default container of the module (<see cref="LogModuleContainer.FromType"/>, its
+        /// <see cref="LogModuleContainer.EnteredAt"/> the time the product has used it since, <see cref="UsingDefaultSince"/>).
+        /// An entry of the product replaces the default; it is not added to it. Without a default that applies, the model
+        /// itself is answered, so what a product reads without type defaults is composed exactly as before.
+        /// </summary>
+        public static ProductLogs EffectiveModel(ProductLogs model, LogProductType type)
+        {
+            if (model is null || type is null || model.ProductType != type.Name || !type.Modules.Any(m => m.DefaultContainer is not null))
+                return model;
+
+            var defaults = type.Modules
+                .Where(m => m.DefaultContainer is not null && !model.ModuleContainers.Any(c => c.Module == m.Name))
+                .Select(m => new LogModuleContainer
+                {
+                    Module = m.Name,
+                    Name = m.DefaultContainer.Name,
+                    Prefix = m.DefaultContainer.Prefix,
+                    EnteredAt = UsingDefaultSince(model, type, m.Name),
+                    FromType = true,
+                })
+                .ToList();
+
+            return defaults.Count == 0 ? model : model with { ModuleContainers = [.. model.ModuleContainers, .. defaults] };
+        }
+
+        /// <summary>
+        /// Since when the product has read its type's default container of <paramref name="module"/> (#2118, server 3.46.20):
+        /// the later of the time the type gave the default its name (<see cref="LogDefaultContainer.EnteredAt"/>) and the time
+        /// the product started to use the module's default (it got the type, or removed its own entries of the module,
+        /// <see cref="ProductLogs.DefaultContainersSince"/>). So it counts from when the product started using that value: a
+        /// renamed default counts from the rename on every product, and a product that resets to the default counts from the
+        /// reset. Which of two products naming one container reads it is decided by this time, as by a product entry's
+        /// <see cref="LogModuleContainer.EnteredAt"/> (the Linux agent of a later step).
+        /// </summary>
+        public static DateTime UsingDefaultSince(ProductLogs model, LogProductType type, string module)
+        {
+            var entered = type?.Modules.FirstOrDefault(m => m.Name == module)?.DefaultContainer?.EnteredAt ?? DateTime.MinValue;
+            var since = model?.DefaultContainersSince.FirstOrDefault(s => s.Module == module)?.Since ?? DateTime.MinValue;
+
+            return since > entered ? since : entered;
+        }
+
+        /// <summary>
+        /// The pairs of the product's own module container and its type's default container of another module that name a
+        /// container in common (#2118, server 3.46.20; the rule of one container, one module, on the effective entries). The
+        /// defaults among themselves are checked on the type's tree (<see cref="ProductLogsValidator.CheckTypeModules"/>).
+        /// </summary>
+        public static IReadOnlyList<(LogModuleContainer Own, LogModuleContainer Default)> DefaultContainerCollisions(ProductLogs model, LogProductType type)
+        {
+            var effective = EffectiveModel(model, type)?.ModuleContainers ?? [];
+            var defaults = effective.Where(c => c.FromType).ToList();
+
+            return [.. from own in effective where !own.FromType from d in defaults where own.Overlaps(d) select (own, d)];
         }
 
         /// <summary>The container category of <paramref name="module"/> in <paramref name="type"/>'s tree (#2118): at most one; null when none.</summary>

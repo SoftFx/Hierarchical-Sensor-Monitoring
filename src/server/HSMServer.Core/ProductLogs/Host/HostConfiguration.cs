@@ -74,9 +74,10 @@ namespace HSMServer.Core.ProductLogs.Host
             platform == HostPlatform.Linux && ReleaseOf(agentVersion) is { } version && version >= ModuleContainersSinceLinux;
 
         /// <summary>
-        /// The major.minor.patch of an agent's version, without what follows it: a Debian suffix (<c>0.18.18~ci</c>, every
-        /// build of the epic's branch) or a pre-release (<c>0.18.18-rc</c>), both builds of that version's code; null when it
-        /// does not parse.
+        /// The major.minor.patch of an agent's version, without what follows it; null when it does not parse. The agents send
+        /// their plain version (<c>X-Agent-Version</c>: the Linux agent's Cargo <c>CARGO_PKG_VERSION</c>, the Windows agent's
+        /// CMake version); <c>~ci</c> is only in a CI build's Debian package name. Dropping a Debian suffix
+        /// (<c>0.18.18~ci</c>) or a pre-release (<c>0.18.18-rc</c>) is defensive, should one ever be sent.
         /// </summary>
         public static System.Version ReleaseOf(string agentVersion)
         {

@@ -52,8 +52,11 @@ namespace HSMServer.Core.ProductLogs.Host
     /// The state of a module that reads containers (#2118, server 3.46.19): the containers the product lists for it, and its
     /// container category in the product's type (at most one, so <see cref="Kinds"/> holds one kind or none).
     /// </summary>
+    /// <see cref="Containers"/> are the module's effective entries (#2118, server 3.46.20): the product's own, else the type's
+    /// default container (<see cref="FromType"/>); <see cref="Default"/> is the type's default container of the module, null
+    /// when it has none.
     public sealed record ModuleContainersState(string Module, IReadOnlyList<LogModuleContainer> Containers, ModuleLogState State, string Detail,
-        IReadOnlyList<ModuleKindState> Kinds);
+        IReadOnlyList<ModuleKindState> Kinds, bool FromType = false, LogDefaultContainer Default = null);
 
 
     /// <summary>
@@ -117,7 +120,11 @@ namespace HSMServer.Core.ProductLogs.Host
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
         {
             var result = new List<ModuleFolderState>();
-            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
+            // Past the cap of module sources (part 4): in the configuration every agent gets, and in the one with the module
+            // containers the Linux agents from 0.18.18 get (#2118, server 3.46.19), which the containers push further. A
+            // source past the cap only there is read by the agents on the older configuration.
+            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type, containers: false);
+            var overCapWithContainers = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
@@ -222,6 +229,15 @@ namespace HSMServer.Core.ProductLogs.Host
                                         source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
                             }
 
+                    // Past the cap only in the configuration with the module containers (#2118): the agents on it do not read
+                    // the source, those on the older configuration do (and report it above).
+                    if (entry is { Included: true } && overCapWithContainers?.Contains(sourceId) == true &&
+                        composition.ModuleContainers?.Configuration is { } withContainers)
+                        foreach (var host in hosts.Hosts.Where(h => withContainers.IsVersion(h.Version) &&
+                                     (row.Host is null || IsHost(row.Host, h.Name ?? h.Host, platform))))
+                            Note(ModuleLogState.NotSent, $"{host.Label}: {kind.Name}: not sent to this host's agent: with the module containers it takes, " +
+                                                         $"the product has more than {ProductLogsValidator.MaxKinds} module sources.");
+
                     // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
                     if (entry is { Included: true })
                         foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
@@ -297,12 +313,16 @@ namespace HSMServer.Core.ProductLogs.Host
             if (model is null)
                 return result;
 
+            var overCap = ProductLogsService.ModuleSourcesOverCap(model, type);
+
+            // The effective entries (#2118, server 3.46.20): the product's own of a module, else its type's default container.
+            model = ProductLogsService.EffectiveModel(model, type);
+
             var modules = (type?.Modules.Where(m => ProductLogsService.ContainerCategoryOf(type, m.Name) is not null).Select(m => m.Name) ?? [])
                 .Concat(model.ModuleContainers.Select(c => c.Module))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
 
-            var overCap = ProductLogsService.ModuleSourcesOverCap(model, type);
             // The composition of the agents that take module containers (#2118, server 3.46.19); the others get the one without.
             var older = hosts?.Compositions.GetValueOrDefault(HostPlatform.Linux);
             var composition = older?.ModuleContainers ?? older;
@@ -311,6 +331,8 @@ namespace HSMServer.Core.ProductLogs.Host
             {
                 var containers = model.ModuleContainers.Where(c => c.Module == module).ToList();
                 var kind = ProductLogsService.ContainerCategoryOf(type, module);
+                var fromType = containers.Count > 0 && containers.All(c => c.FromType);
+                var @default = type?.Modules.FirstOrDefault(m => m.Name == module)?.DefaultContainer;
 
                 if (kind is null)
                 {
@@ -318,7 +340,7 @@ namespace HSMServer.Core.ProductLogs.Host
                         ? "The product has no type: a module's containers are read through a container category of the product's type."
                         : type is null
                             ? $"The product type '{model.ProductType}' cannot be read: nothing of the module is sent."
-                            : "Not sent: the product type has no container category for this module.", []));
+                            : "Not sent: the product type has no container category for this module.", [], fromType, @default));
                     continue;
                 }
 
@@ -331,7 +353,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     const string none = "No containers are listed for this module on the product: its container category reads nothing.";
 
                     result.Add(new ModuleContainersState(module, containers, ModuleLogState.NotSent, none,
-                        [new ModuleKindState(kind.Name, sourceId, null, null, [], false, ModuleLogState.NotSent, none, note)]));
+                        [new ModuleKindState(kind.Name, sourceId, null, null, [], false, ModuleLogState.NotSent, none, note)], fromType, @default));
                     continue;
                 }
 
@@ -436,7 +458,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 }
 
                 result.Add(new ModuleContainersState(module, containers, worst, detail,
-                    [new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, false, worst, detail, note)]));
+                    [new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, false, worst, detail, note)], fromType, @default));
             }
 
             return result;

@@ -170,8 +170,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("needs agent", Assert.Single(api.Kinds[0].Hosts).State);
         }
 
-        // A Linux agent of the epic's branch sends a Debian suffix (0.18.18~ci), a release candidate a pre-release one: the
-        // gate compares major.minor.patch (review of eaed43ccc, point 7).
+        // The agents send their plain version (~ci is only in a CI build's Debian package name); the gate compares
+        // major.minor.patch and, defensively, drops a Debian suffix or a pre-release should one be sent (review of eaed43ccc,
+        // point 7).
         [Theory]
         [InlineData("0.18.18~ci", true)]
         [InlineData("0.18.18~ci1+g1234abc", true)]
