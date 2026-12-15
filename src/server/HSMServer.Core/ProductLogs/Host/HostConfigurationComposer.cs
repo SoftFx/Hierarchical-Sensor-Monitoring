@@ -175,6 +175,8 @@ namespace HSMServer.Core.ProductLogs.Host
             var files = new List<HostConfigurationFile>();
             var stamps = new List<(string Id, bool Containers)>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
+            var otherContainers = new List<(int File, int Entry, LogSource Source, string ComponentId, string StampId)>();
+            var moduleContainers = new List<ModuleContainerSource>();
 
             foreach (var effective in input.Sources)
             {
@@ -218,9 +220,37 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is not null)
                     continue;
 
+                if (effective.ModuleContainer is { } read)
+                    moduleContainers.Add(read);
+                else if (source.Kind == LogSourceKind.Containers)
+                    otherContainers.Add((files.Count, entries.Count - 1, source, componentId, stampId));
+
                 files.Add(new HostConfigurationFile(fileName, Hash(spec.ToJsonString()), spec));
                 stamps.Add((output, source.Kind == LogSourceKind.Containers));
             }
+
+            // A container belongs to one module (#2118, owner): what a module's containers source reads, no other container
+            // source of the product reads. Only the module sources composed here count, so nothing goes unread.
+            foreach (var other in otherContainers)
+            {
+                var spec = files[other.File].Spec;
+
+                if (!LeaveModuleContainersOut(other.Source, moduleContainers, spec, other.ComponentId, other.StampId))
+                    continue;
+
+                if (HostConfigurationSchema.CheckSpec(spec, platform) is { } problem)
+                {
+                    // Never expected (the names were checked when saved): the other source is not sent rather than read twice.
+                    entries[other.Entry] = entries[other.Entry] with { Skipped = problem };
+                    files[other.File] = null;
+                    stamps.RemoveAll(s => s.Id == other.StampId);
+                    continue;
+                }
+
+                files[other.File] = files[other.File] with { Version = Hash(spec.ToJsonString()) };
+            }
+
+            files.RemoveAll(f => f is null);
 
             if (stamps.Count == 0)
                 return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent." +
@@ -555,6 +585,47 @@ namespace HSMServer.Core.ProductLogs.Host
                 transforms[component.Id] = RemapSpec(component.Definition);
 
             return (chain.OutputId, null);
+        }
+
+        // How a container source of a product leaves out the containers its modules read (#2118, server 3.46.19, owner: a
+        // container belongs to one module, its lines are stored once). Vector's exclude_containers matches a name by prefix, as
+        // include_containers does: a module's prefix entry is added to the source's excludeContainers, which leaves out exactly
+        // the containers the module reads; a module's exact name cannot be (it would leave out longer names too), so the source's
+        // stamp drops the lines of a container of exactly that name (container_name, its leading '/' taken off). Only what the
+        // source can read is added: a prefix entry that one of the source's names begins or that begins one of them, an exact
+        // name that begins with one of them.
+        // Returns true when the spec changed.
+        private static bool LeaveModuleContainersOut(LogSource source, IReadOnlyList<ModuleContainerSource> modules, JsonObject spec, string componentId, string stampId)
+        {
+            if (modules.Count == 0 || source.IncludeNames is not { Count: > 0 } include)
+                return false;
+
+            var excluded = source.ExcludeNames ?? [];
+            bool Reads(string name) => include.Any(i => name.StartsWith(i, StringComparison.Ordinal)) && !excluded.Any(x => name.StartsWith(x, StringComparison.Ordinal));
+
+            var prefixes = modules.SelectMany(m => m.Prefixes)
+                .Where(p => include.Any(i => p.StartsWith(i, StringComparison.Ordinal) || i.StartsWith(p, StringComparison.Ordinal)) &&
+                            !excluded.Any(x => p.StartsWith(x, StringComparison.Ordinal)))
+                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            var exact = modules.SelectMany(m => m.ExactNames).Where(Reads).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+
+            if (prefixes.Count == 0 && exact.Count == 0)
+                return false;
+
+            if (prefixes.Count > 0)
+            {
+                var definition = spec["sources"]![componentId]!.AsObject();
+                definition["excludeContainers"] = new JsonArray([.. excluded.Concat(prefixes).Distinct(StringComparer.Ordinal).Select(v => (JsonNode)v)]);
+            }
+
+            if (exact.Count > 0)
+            {
+                var stamp = spec["transforms"]![stampId]!.AsObject();
+                stamp["source"] = (string)stamp["source"] +
+                    $"if includes([{string.Join(", ", exact.Select(LogVrlGenerator.Str))}], replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")) {{ abort }}\n";
+            }
+
+            return true;
         }
 
         // The source and the remap that stamps its lines, as one file's spec.

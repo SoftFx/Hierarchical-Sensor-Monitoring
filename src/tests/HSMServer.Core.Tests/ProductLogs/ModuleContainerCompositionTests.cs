@@ -323,6 +323,124 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // === A container belongs to one module ===
+
+        // The product's own container sources beside its module containers: the containers convention (named gateway-, as
+        // in every fixture) and an administrator's containers source, each with what it includes.
+        internal static HostLogInput InputWithOthers(LogModel product, string[] convention, params LogSource[] others)
+        {
+            var type = Type();
+            var input = HostConfigurationComposerTests.Input(type, others);
+            var sources = input.Sources.Select(e => e.Source.Id == LogSource.ConventionContainersId
+                ? e with { Source = e.Source with { IncludeNames = convention } }
+                : e);
+
+            return input with { Sources = [.. sources, .. ProductLogsService.ModuleSources(product, type)] };
+        }
+
+        internal static LogSource Containers(string id, string[] include, string[] exclude = null) => new()
+        {
+            Id = id, Kind = LogSourceKind.Containers, Module = "shop", LogKind = "all", IncludeNames = include, ExcludeNames = exclude,
+        };
+
+        internal static HostComposition ComposeWithOthers(LogModel product, string[] convention, params LogSource[] others) =>
+            HostConfigurationComposer.Compose(InputWithOthers(product, convention, others), HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets(),
+                HostConfigurationComposerTests.VersionKey);
+
+        private static JsonObject DockerSourceOf(HostComposition composition, string id) =>
+            SpecOf(composition, id)["sources"]![Entry(composition, id).ComponentId]!.AsObject();
+
+        private const string LeaveOutExact = "if includes([{0}], replace(string(.container_name) ?? \"\", r'^/', \"\")) {{ abort }}\n";
+
+        // A module's exact name that another source of the product reads by a prefix: the other source keeps every longer
+        // name (Vector's excludeContainers would leave them out too, as a prefix), and its stamp drops that one container.
+        [Fact]
+        public void AModulesExactName_IsDroppedByTheStampOfASourceThatReadsItByPrefix_AndLongerNamesStay()
+        {
+            var composition = ComposeWithOthers(Product(), ["gateway-"], Containers("shop", ["shop-"]));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var shop = DockerSourceOf(composition, "shop");
+            Assert.Equal(["shop-"], Strings(shop["includeContainers"]));
+            Assert.Equal(["shop-job-", "shop-worker-"], Strings(shop["excludeContainers"]));
+            Assert.EndsWith(string.Format(LeaveOutExact, "\"shop-api\", \"shop-cron\""), StampOf(composition, "shop"));
+
+            // The modules still read them: their sources are as without the other source.
+            var alone = ComposeWithOthers(Product(), ["gateway-"]);
+            foreach (var id in new[] { "container:api/out", "container:worker/main", "container:jobs/run" })
+                Assert.Equal(SpecOf(alone, id).ToJsonString(), SpecOf(composition, id).ToJsonString());
+        }
+
+        // A module's prefix entry: added to the other source's excludeContainers, whether the other source reads it by a
+        // shorter prefix, by a name the entry begins (a single container), or by the same prefix; no stamp line for it.
+        [Theory]
+        [InlineData("shop-", new[] { "shop-job-" })]
+        [InlineData("shop-job-7", new[] { "shop-job-" })]
+        [InlineData("shop-job-", new[] { "shop-job-" })]
+        public void AModulesPrefix_IsAddedToTheExclusionsOfASourceThatReadsAnyOfIt(string otherInclude, string[] excluded)
+        {
+            var product = Product(new LogModuleContainer { Module = "jobs", Name = "shop-job-", Prefix = true });
+            var composition = ComposeWithOthers(product, ["gateway-"], Containers("shop", [otherInclude], ["shop-old-"]));
+
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var shop = DockerSourceOf(composition, "shop");
+            Assert.Equal([otherInclude], Strings(shop["includeContainers"]));
+            Assert.Equal(["shop-old-", .. excluded], Strings(shop["excludeContainers"]));
+            Assert.DoesNotContain("container_name", StampOf(composition, "shop"));
+        }
+
+        // The containers convention with names is one of the product's sources too.
+        [Fact]
+        public void TheContainersConvention_LeavesOutTheModulesContainers()
+        {
+            var product = Product(
+                new LogModuleContainer { Module = "api", Name = "gateway-api" },
+                new LogModuleContainer { Module = "worker", Name = "gateway-worker-", Prefix = true });
+            var composition = ComposeWithOthers(product, ["gateway-"]);
+
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var convention = DockerSourceOf(composition, LogSource.ConventionContainersId);
+            Assert.Equal(["gateway-"], Strings(convention["includeContainers"]));
+            Assert.Equal(["gateway-worker-"], Strings(convention["excludeContainers"]));
+            Assert.EndsWith(string.Format(LeaveOutExact, "\"gateway-api\""), StampOf(composition, LogSource.ConventionContainersId));
+        }
+
+        // Nothing is added that the other source does not read: a name outside its prefixes, a name it already leaves out, a
+        // prefix entry inside one of its exclusions, a longer name than its one exact-looking prefix does not start with. Its
+        // file is then the file it was without module containers.
+        [Fact]
+        public void ASourceThatReadsNoneOfTheModulesContainers_IsUnchanged()
+        {
+            var product = Product(
+                new LogModuleContainer { Module = "api", Name = "shop-api" },
+                new LogModuleContainer { Module = "worker", Name = "shop-old-worker-", Prefix = true },
+                new LogModuleContainer { Module = "jobs", Name = "shop-a" });
+            var others = new[] { Containers("shop", ["shop-api-", "shop-b"], ["shop-old-"]) };
+
+            var composition = ComposeWithOthers(product, ["gateway-"], others);
+            var without = ComposeWithOthers(Product() with { ModuleContainers = [] }, ["gateway-"], others);
+
+            foreach (var id in new[] { "shop", LogSource.ConventionContainersId })
+                Assert.Equal(SpecOf(without, id).ToJsonString(), SpecOf(composition, id).ToJsonString());
+        }
+
+        // Only what a module's source reads is left out: on Windows no container source is sent, and a module whose type
+        // has no container category reads nothing, so the other source keeps reading its containers.
+        [Fact]
+        public void WhatNoModuleSourceReads_IsNotLeftOut()
+        {
+            var product = Product(new LogModuleContainer { Module = "audit", Name = "shop-audit" });
+            var composition = ComposeWithOthers(product, ["gateway-"], Containers("shop", ["shop-"]));
+
+            Assert.Null(DockerSourceOf(composition, "shop")["excludeContainers"]);
+            Assert.DoesNotContain("container_name", StampOf(composition, "shop"));
+        }
+
+
         // === Golden file shared with the Linux agent ===
 
         /// <summary>

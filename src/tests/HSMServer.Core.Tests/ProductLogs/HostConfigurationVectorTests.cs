@@ -417,6 +417,44 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // A container belongs to one module (#2118, server 3.46.19): another container source of the product that reads a
+        // module's container by a prefix validates in Vector with the module's prefix entries among its exclusions, and its
+        // stamp drops the lines of a module's exact name while a longer name still goes on.
+        [VectorFact]
+        public void AnotherContainerSourceOfTheProduct_LeavesOutTheModulesContainers_InVector()
+        {
+            var product = ModuleContainerCompositionTests.Product(
+                new LogModuleContainer { Module = "api", Name = "shop-api" },
+                new LogModuleContainer { Module = "worker", Name = "shop-worker-", Prefix = true });
+            var composition = ModuleContainerCompositionTests.ComposeWithOthers(product, ["gateway-"], ModuleContainerCompositionTests.Containers("shop", ["shop-"]));
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Validate(composition.Configuration);
+
+            string Stamp(string id) => "stamp-" + composition.Sources.Single(s => s.SourceId == id).ComponentId["src-".Length..];
+
+            var shop = Stamp("shop");
+            var output = $"{HostConfigurationComposer.ContainersRouterId}.short";
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                NoOutput("the module's exact name is not read by the other source", shop,
+                    new JsonObject { ["message"] = "x", ["container_name"] = "/shop-api", ["stream"] = "stdout" }, shop),
+                Test("a longer name goes on in the other source", shop,
+                    new JsonObject { ["message"] = "y", ["container_name"] = "/shop-api-admin", ["stream"] = "stdout" },
+                    output, ".module == \"shop\"", ".kind == \"all\""),
+                Test("the module reads its exact name", Stamp("container:api/out"),
+                    new JsonObject { ["message"] = "z", ["container_name"] = "/shop-api", ["stream"] = "stdout" },
+                    output, ".module == \"api\"", ".kind == \"out\""));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
+
         // Isolation (#2118): each parsing is a program of its own in the file of its kind. In one product, a parsing Vector
         // cannot compile (an unbalanced brace) is a compile error of that one component, and once the agent has taken its
         // file out (the pruning of what reads a refused file) the rest validates; a parsing that aborts drops its own lines
