@@ -20,24 +20,36 @@ export function entryOf(container: ModuleContainer | DefaultContainer | null | u
     return container?.name ? { name: container.name, prefix: !!container.prefix } : null;
 }
 
-// A root folder and a file mask as one path, with the separator the folder uses (a Windows folder has '\').
+// A Windows folder as the server tells one (WindowsPaths.LooksLikeWindows): a drive letter, or a share.
+function windowsFolder(root: string): boolean {
+    return /^[A-Za-z]:/.test(root) || root.startsWith('\\\\');
+}
+
+// A file mask with the separator of the folder's platform, as the server composes it: '/' under a Linux folder, '\'
+// under a Windows one (HostConfigurationComposer).
+export function maskFor(root: string, mask: string): string {
+    return windowsFolder(root.trim()) ? mask.replace(/\//g, '\\') : mask.replace(/\\/g, '/');
+}
+
+// A root folder and a file mask as one path, with the separators of the folder's platform.
 export function joinPath(root: string, mask: string): string {
     const trimmed = root.trim();
+    const windows = windowsFolder(trimmed);
+    const sep = windows ? '\\' : '/';
+    const base = windows ? trimmed.replace(/\\+$/, '') : trimmed.replace(/\/+$/, '');
 
-    if (!trimmed || /[\\/]$/.test(trimmed))
-        return trimmed + mask;
-
-    return trimmed + (trimmed.includes('\\') || /^[A-Za-z]:/.test(trimmed) ? '\\' : '/') + mask;
+    return trimmed ? `${base}${sep}${maskFor(trimmed, mask)}` : maskFor(trimmed, mask);
 }
 
 // A full path: the root part muted, the mask part bold (mockup v3).
 export function pathNode(root: string, mask: string): HTMLElement {
     const full = joinPath(root, mask);
-    const rootPart = full.slice(0, full.length - mask.length);
+    const shown = maskFor(root, mask);
+    const rootPart = full.slice(0, full.length - shown.length);
 
     return el('span', { className: 'pl-path pl-full-path', attrs: { 'data-pl-path': full } },
         el('span', { className: 'pl-path-root', text: rootPart }),
-        el('span', { className: 'pl-path-mask', text: mask }));
+        el('span', { className: 'pl-path-mask', text: shown }));
 }
 
 // A container entry as a chip: its name, and "(names starting with)" for a prefix.

@@ -389,6 +389,8 @@ interface WhereRow {
     containersEdited: boolean;
     // Draws again what the type reads in the module's containers ("this container", "these containers") as they are typed.
     refreshReads?: () => void;
+    // Draws the row's State again after an edit: "Not saved" until Save, never the old state beside the new value.
+    refreshState?: () => void;
 }
 
 function initProductTab(data: PageData): () => Promise<void> {
@@ -416,6 +418,11 @@ function initProductTab(data: PageData): () => Promise<void> {
     // Why the product's host configuration is refused, per platform (refusedReasons): colours a "Not sent" it causes.
     let refused: string[] = [];
     let sourcesFailure: string | null = null;
+    // Why the product's type could not be read: the type's modules and categories are then unknown, not empty.
+    let typeFailure: string | null = null;
+    // A product is being read: its table is not on the page yet, and Save writes nothing (the draft of the product left
+    // must never be written to the one opening).
+    let loading = false;
     let filled = false;
 
     byId('plModOpenLogs').appendChild(openLogsPlaceholder());
@@ -525,15 +532,24 @@ function initProductTab(data: PageData): () => Promise<void> {
         return built.filter(r => r.showFolder || showsContainers(r));
     }
 
-    // Each kind's state, from the server: the folder's row state, the containers' module state. "Not saved" after an edit.
+    // Each kind's state, from the server: the folder's row state, the containers' module state. "Not saved" after an edit,
+    // drawn again as it is made (refreshState).
     function stateCell(row: WhereRow): HTMLElement {
         const td = el('td');
+        row.refreshState = () => fillState(td, row);
+        row.refreshState();
+
+        return td;
+    }
+
+    function fillState(td: HTMLElement, row: WhereRow): void {
+        clear(td);
         const parts: [string, Node][] = [];
 
         if (row.showFolder) {
             if (row.folderState && row.folder === row.folderState.folder)
                 parts.push(['Root folder', stateWithDetail(row.folderState.state, row.folderState.detail)]);
-            else if (row.folder.trim())
+            else if (row.folder.trim() || row.folderState)
                 parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'Not saved' })]);
             else if (row.fileKinds.length > 0)
                 parts.push(['Root folder', el('span', { className: 'text-body-secondary', text: 'No root folder: its file categories are not read' })]);
@@ -552,8 +568,6 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         if (parts.length === 0)
             td.appendChild(el('span', { className: 'text-body-secondary', text: 'Not saved' }));
-
-        return td;
     }
 
     function stateWithDetail(state: string, detail: string | null): HTMLElement {
@@ -562,6 +576,9 @@ function initProductTab(data: PageData): () => Promise<void> {
     }
 
     function fileReads(row: WhereRow, folder: string): HTMLElement {
+        if (typeFailure)
+            return readsList([['\u2014', `The product type could not be read: what it reads here is not known.`]]);
+
         if (!answer?.productType)
             return readsList([['\u2014', 'Without a product type no module has categories: nothing is read.']]);
 
@@ -573,10 +590,12 @@ function initProductTab(data: PageData): () => Promise<void> {
             : el('span', { className: 'pl-path pl-muted', text: `<root folder>/${k.mask ?? ''}` })] as [string, Node]));
     }
 
-    function folderKind(row: WhereRow, index: number): HTMLElement {
+    // index: the row's place in the folders Save writes; null when Save does not write its folder (no key, so the error of
+    // another row's folder never lands here).
+    function folderKind(row: WhereRow, index: number | null): HTMLElement {
         const input = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input',
-            attrs: { placeholder: '/var/log/app/api or D:\\Logs\\Api', 'data-error-key': `modules[${index}].folder`, autocomplete: 'off', spellcheck: 'false',
-                'aria-label': `Root folder of ${row.module || 'the module'}` } });
+            attrs: { placeholder: '/var/log/app/api or D:\\Logs\\Api', ...(index !== null ? { 'data-error-key': `modules[${index}].folder` } : {}),
+                autocomplete: 'off', spellcheck: 'false', 'aria-label': `Root folder of ${row.module || 'the module'}` } });
         input.value = row.folder;
         const mark = el('span');
         const reads = el('div');
@@ -592,6 +611,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             row.folder = input.value;
             markDirty(true);
             refresh();
+            row.refreshState?.();
         });
 
         return kindBlock({ 'data-pl-root-folder': '' }, 'Root folder', [mark], false, input, reads);
@@ -626,6 +646,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         row.containersEdited = true;
         markDirty(true);
         row.refreshReads?.();
+        row.refreshState?.();
     }
 
     function setContainers(row: WhereRow, containers: ContainerEntry[] | null): void {
@@ -677,9 +698,13 @@ function initProductTab(data: PageData): () => Promise<void> {
         row.refreshReads = () => {
             const read = row.containers ?? (row.def ? [row.def] : []);
             clear(reads);
-            reads.appendChild(row.containerKind
-                ? readsList([[row.containerKind.name, read.length > 1 || read.some(e => e.prefix) ? 'reads these containers' : 'reads this container']])
-                : readsList([['\u2014', `The type has no container category for ${row.module || 'this module'}`]]));
+            reads.appendChild(typeFailure
+                ? readsList([['\u2014', 'The product type could not be read: what it reads here is not known.']])
+                : !row.containerKind
+                    ? readsList([['\u2014', `The type has no container category for ${row.module || 'this module'}`]])
+                    : read.length === 0
+                        ? readsList([[row.containerKind.name, 'reads nothing: no containers listed and no default']])
+                        : readsList([[row.containerKind.name, read.length > 1 || read.some(e => e.prefix) ? 'reads these containers' : 'reads this container']]));
         };
         row.refreshReads();
         body.push(reads);
@@ -706,19 +731,23 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         // The product's default module is always there (the sources render it); a note only when nothing could be read.
         if (rows.length === 0 && reported.length === 0 && !answer)
-            rowsBody.appendChild(noteRow('No module folder yet.', 4));
+            rowsBody.appendChild(noteRow(loading ? 'Reading the product\u2026' : 'No module folder yet.', 4));
 
         let sent = 0;
 
         rows.forEach((row, index) => {
-            // The error keys follow the list Save writes (modules[i]).
-            const folderIndex = sendsFolder(row) ? sent++ : sent;
+            // The error keys follow the records Save writes: a row's folder is modules[i] only when it is written, and the
+            // module of a row that writes containers only is that of its first container (containers[j].module).
+            const folderIndex = sendsFolder(row) ? sent++ : null;
+            const moduleKey = folderIndex !== null ? `modules[${folderIndex}].module`
+                : row.containers?.length ? `containers[${containerIndex(row)}].module` : null;
             let moduleCell: HTMLElement;
 
             if (row.inType)
                 moduleCell = el('td', { className: 'pl-where-module', text: row.module });
             else {
-                const module = el('input', { className: 'form-control form-control-sm pl-row-input', attrs: { placeholder: 'Api', 'aria-label': 'Module', 'data-error-key': `modules[${folderIndex}].module`, autocomplete: 'off' } });
+                const module = el('input', { className: 'form-control form-control-sm pl-row-input',
+                    attrs: { placeholder: 'Api', 'aria-label': 'Module', ...(moduleKey ? { 'data-error-key': moduleKey } : {}), autocomplete: 'off' } });
                 module.value = row.module;
                 module.addEventListener('input', () => {
                     row.module = module.value;
@@ -829,7 +858,18 @@ function initProductTab(data: PageData): () => Promise<void> {
     // keepDraftAt: keep the unsaved administrator's rows, to be saved against this revision (after a reported row's removal).
     async function open(id: string | null, keepDraftAt?: number): Promise<void> {
         productId = id;
+        loading = !!id;
         show(summary, false);
+
+        // The product left takes its draft with it: nothing of it stays to be saved while the next one is read.
+        if (keepDraftAt === undefined) {
+            answer = null;
+            rows = [];
+            reported = [];
+            typeFailure = null;
+            markDirty(false);
+            render();
+        }
         show(pane, !!id);
         show(empty, !id);
         show(typeBox, false);
@@ -856,6 +896,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         refused = refusedReasons(hosts);
         sourcesFailure = failed(product) ? product.message : null;
 
+        loading = false;
+
         if (failed(result)) {
             reportFailure(pane, result, summary);
             answer = null;
@@ -871,10 +913,15 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         answer = result.data;
         typeTree = tree && !failed(tree) ? tree.data.modules ?? [] : [];
+        // A type that cannot be read is said so: its modules and categories are unknown, not empty.
+        typeFailure = tree && failed(tree) ? tree.message : null;
         setText(byId('plModProductName'), answer.productName);
         renderType(answer.productType);
         show(typeBox, true);
         reported = answer.modules.filter(m => m.origin === 'collector');
+
+        if (typeFailure)
+            showSummary(summary, `The product type ${answer.productType} could not be read: ${typeFailure.replace(/\.?$/, '.')} What it reads in each module is not shown.`, []);
 
         if (keepDraftAt !== undefined) {
             answer.revision = keepDraftAt;
@@ -898,7 +945,8 @@ function initProductTab(data: PageData): () => Promise<void> {
     byId('plModSave').addEventListener('click', () => { render(); void save(); });
 
     const save = () => whileSaving(pane, async () => {
-        if (!productId || !answer)
+        // Never while a product is read, and only the table of the product open now.
+        if (!productId || !answer || loading || answer.productId !== productId)
             return;
 
         const body = {
@@ -1015,6 +1063,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const parsingName = byId<HTMLInputElement>('plKindParsingName');
     const start = byId<HTMLInputElement>('plKindStart');
     const vrl = byId<HTMLTextAreaElement>('plKindVrl');
+    const startNote = byId('plKindStartNote');
     const newTypeBox = byId('plKindNewTypeBox');
     const newTypeToggle = byId('plKindNewTypeToggle');
     const newTypeName = byId<HTMLInputElement>('plKindNewTypeName');
@@ -1417,6 +1466,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
             selectedDeclared = null;
 
         selectedOwn = own;
+        // A field of the card that is not shown carries no error key: an error of a category or module not open goes to
+        // the summary instead of a hidden field.
+        for (const field of [name, mask, readsFrom, defaultName, defaultMatch])
+            field.removeAttribute('data-error-key');
+
         show(editor, !!kind);
         show(declaredView, !!declaredKind);
         show(ownView, own !== null);
@@ -1440,8 +1494,11 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const container = readsContainer(kind);
         const key = `modules[${selected.module}].kinds[${selected.kind}]`;
         name.setAttribute('data-error-key', `${key}.name`);
-        mask.setAttribute('data-error-key', `${key}.mask`);
         readsFrom.setAttribute('data-error-key', `${key}.readsFrom`);
+
+        if (!container)
+            mask.setAttribute('data-error-key', `${key}.mask`);
+
         readsFrom.value = container ? 'container' : 'files';
         mask.value = kind.mask ?? '';
         show(filesBox, !container);
@@ -1460,6 +1517,12 @@ function initTypeTab(data: PageData): () => Promise<void> {
             start.value = parsing.startPattern ?? '';
             vrl.value = parsing.vrl ?? '';
         }
+
+        // What the server says of the category on the product in "State of" (kinds[].note): on a container category, that
+        // the hosts do not apply the start pattern to containers yet.
+        const note = container ? stateModules?.containerModules?.find(c => c.module === modules[selected!.module]?.name)?.kinds.find(k => k.kind === kind.name)?.note : null;
+        setText(startNote, note ?? '');
+        show(startNote, !!note);
     }
 
     // "<module> / <category>" over the card of a category set here, following its name as it is typed.
@@ -1513,7 +1576,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         if (!readsContainer(kind)) {
             const own = product.modules.find(m => m.module === moduleName && m.origin !== 'collector');
-            const reported = product.modules.filter(m => m.module === moduleName && m.origin === 'collector');
+            const reported = readReported(product.modules.filter(m => m.module === moduleName && m.origin === 'collector'));
 
             if (own)
                 filesOn.append(on, el('span', { className: 'pl-chip' }, pathNode(own.folder, kind.mask ?? '')), ' ', hereMark(`entered on ${product.productName}`));
@@ -1536,6 +1599,14 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         containersOn.append(on, ...read.map(containerChip), ' ',
             state?.setBy === 'type' ? defaultMark(null, 'default from type') : hereMark(`entered on ${product.productName}`));
+    }
+
+    // The reported folders of a module that are read (ProductLogsService.IsSetAsideForHosts): a refused one is read by
+    // nobody, and one for every host is set aside while the module reports from named hosts.
+    function readReported(rows: ModuleLog[]): ModuleLog[] {
+        const taken = rows.filter(r => r.state !== 'refused');
+
+        return taken.some(r => !!r.host) ? taken.filter(r => !!r.host) : taken;
     }
 
     function renderAll(): void {

@@ -179,6 +179,9 @@ export interface ModuleKindState {
     // The kind's own state (the row's state values) and detail.
     state?: string | null;
     detail?: string | null;
+    // What the server says of the kind whatever its state (server 3.46.19): on a container category whose parsing has a
+    // start pattern, that the hosts do not apply it to containers yet.
+    note?: string | null;
 }
 
 export interface ModuleLog {

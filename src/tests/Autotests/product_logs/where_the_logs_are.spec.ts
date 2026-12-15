@@ -12,8 +12,10 @@ test.describe.configure({ mode: 'serial' });
 
 test.describe('Product logs page: where the logs are', () => {
   const productName = uniqueName('Shop');
+  const otherName = uniqueName('ShopB');
   const typeName = `shop-${Date.now().toString(36)}`;
   let productId = '';
+  let otherId = '';
 
   async function token(page: Page): Promise<string> {
     return page.locator('#productLogsPage input[name="__RequestVerificationToken"]').inputValue();
@@ -43,6 +45,9 @@ test.describe('Product logs page: where the logs are', () => {
   async function openCategory(page: Page, module: string, kind: string): Promise<void> {
     await page.goto('/ProductLogs?tab=kinds');
     await page.locator('#plKindTypeSelect').selectOption(typeName);
+    // The type has two products: "State of" is the one these tests enter.
+    await expect(page.locator(`#plKindStateOf option[value="${productId}"]`)).toHaveCount(1);
+    await page.locator('#plKindStateOf').selectOption(productId);
     await expect(page.locator('#plKindStateOf')).toHaveValue(productId);
     await page.locator(`#plKindModules > li[data-pl-module="${module}"] [data-pl-kind="${kind}"]`).getByRole('button', { name: kind, exact: true }).click();
     await expect(page.locator('#plKindTitle')).toHaveText(`${module} / ${kind}`);
@@ -67,33 +72,40 @@ test.describe('Product logs page: where the logs are', () => {
       await page.request.post(`/ProductLogs/SetProductType?productId=${productId}`, { headers: { RequestVerificationToken: await token(page) }, data: { productType: '' } });
       await page.request.post(`/ProductLogs/DeleteProductType?name=${encodeURIComponent(typeName)}`, { headers: { RequestVerificationToken: await token(page) } });
       await cleanup.product(page, productName);
+      await cleanup.product(page, otherName);
     } finally {
       await page.close();
     }
   });
 
   test('A product of a type with file categories, container categories and a default container', async ({ adminPage: page }) => {
-    await page.getByRole('link', { name: 'Products' }).click();
-    await page.getByRole('link', { name: 'Add product' }).click();
-    await page.getByRole('textbox', { name: 'New product name' }).fill(productName);
-    await page.getByRole('button', { name: 'Add' }).click();
-    await expect(page.getByRole('link', { name: productName, exact: true })).toBeVisible();
+    for (const name of [productName, otherName]) {
+      await page.getByRole('link', { name: 'Products' }).click();
+      await page.getByRole('link', { name: 'Add product' }).click();
+      await page.getByRole('textbox', { name: 'New product name' }).fill(name);
+      await page.getByRole('button', { name: 'Add' }).click();
+      await expect(page.getByRole('link', { name, exact: true })).toBeVisible();
+    }
 
     await page.goto('/ProductLogs?tab=kinds');
     const products = await (await page.request.get('/ProductLogs/Products')).json() as { productId: string; productName: string }[];
     productId = products.find(p => p.productName === productName)!.productId;
+    otherId = products.find(p => p.productName === otherName)!.productId;
 
     const type = await write(page, 'CreateProductType', '', { name: typeName, description: 'Where the logs are' });
     await write(page, 'SetProductTypeModules', `name=${encodeURIComponent(typeName)}`, {
       modules: [
         { name: 'api', kinds: [{ name: 'requests', mask: 'requests-*.log', parsing: null }, { name: 'errors', mask: 'errors-*.log', parsing: null }] },
-        { name: 'worker', kinds: [{ name: 'app', mask: null, parsing: null, readsFrom: 'container' }] },
+        // A file-only module, its mask written with a Windows separator.
+        { name: 'web', kinds: [{ name: 'pages', mask: 'pages\\*.log', parsing: null }] },
+        { name: 'worker', kinds: [{ name: 'app', mask: null, parsing: 'worker-lines', readsFrom: 'container' }] },
         { name: 'db', kinds: [{ name: 'app', mask: null, parsing: null, readsFrom: 'container' }], defaultContainer: { name: 'shop-db' } },
       ],
-      parsings: [],
+      parsings: [{ name: 'worker-lines', startPattern: '^\\d{4}-', vrl: null }],
       expectedRevision: type.revision,
     });
     await write(page, 'SetProductType', `productId=${productId}`, { productType: typeName });
+    await write(page, 'SetProductType', `productId=${otherId}`, { productType: typeName });
   });
 
   test('Logs of a type: a file category reads under "<module folder>/", the tree says what each category reads', async ({ adminPage: page }) => {
@@ -135,7 +147,8 @@ test.describe('Product logs page: where the logs are', () => {
     await expect(page.locator('#plKindDefaultPrefilled')).toBeHidden();
     const body = await save(page, '#plKindSave', 'SetProductTypeModules');
     expect(body.modules.find((m: { name: string }) => m.name === 'api').defaultContainer).toEqual({ name: 'shop-api', prefix: false });
-    // A module without a container category sends no default.
+    // A module without a container category sends no default at all (not even {}, which would clear one).
+    expect(body.modules.find((m: { name: string }) => m.name === 'web')).not.toHaveProperty('defaultContainer');
     expect(body.modules.find((m: { name: string }) => m.name === 'api').kinds.map((k: { name: string; mask: string | null; readsFrom: string }) => [k.name, k.mask, k.readsFrom]))
       .toEqual([['requests', 'requests-*.log', 'files'], ['errors', 'errors-*.log', 'files'], ['app', null, 'container']]);
 
@@ -191,10 +204,12 @@ test.describe('Product logs page: where the logs are', () => {
     await expect(apiContainers.locator('.pl-where-reads')).toContainText('app');
     await expect(apiContainers.locator('.pl-where-reads')).toContainText('reads this container');
 
-    // worker: no default, nothing listed.
+    // worker: no default, nothing listed, so its container category reads nothing.
     const worker = row(page, 'worker').locator('[data-pl-containers]');
     await expect(worker).toHaveAttribute('data-pl-containers', 'none');
     await expect(worker).toContainText('none listed');
+    await expect(worker.locator('.pl-where-reads')).toContainText('reads nothing: no containers listed and no default');
+    await expect(worker.locator('.pl-where-reads')).not.toContainText('reads this container');
 
     // Each kind's state comes from the server.
     const modules = await readModules(page);
@@ -207,7 +222,11 @@ test.describe('Product logs page: where the logs are', () => {
     await openProduct(page);
 
     const api = row(page, 'api');
+    await expect(api.locator('[data-pl-state-of="folder"]')).toContainText('No root folder');
     await api.getByLabel('Root folder of api').fill('/srv/shop/api');
+    // The state follows the edit: the old one is not left beside the new value.
+    await expect(api.locator('[data-pl-state-of="folder"]')).toContainText('Not saved');
+    await expect(api.locator('[data-pl-state-of="folder"]')).not.toContainText('No root folder');
     const reads = api.locator('[data-pl-root-folder] .pl-where-reads');
     await expect(reads.locator('[data-pl-path]')).toHaveCount(2);
     await expect(reads.locator('[data-pl-path]').nth(0)).toHaveAttribute('data-pl-path', '/srv/shop/api/requests-*.log');
@@ -220,6 +239,12 @@ test.describe('Product logs page: where the logs are', () => {
     await worker.getByLabel('Container of worker').fill('shop-worker-');
     await worker.getByLabel('How the name matches').selectOption({ label: 'Names starting with' });
     await expect(worker.locator('.pl-where-reads')).toContainText('reads these containers');
+    await expect(worker.locator('[data-pl-state-of="containers"]')).toContainText('Not saved');
+
+    // A mask written with '\' joins a Linux folder with '/', as the server composes it.
+    await row(page, 'web').getByLabel('Root folder of web').fill('/srv/shop/web');
+    await expect(row(page, 'web').locator('[data-pl-root-folder] [data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/shop/web/pages/*.log');
+    await row(page, 'web').getByLabel('Root folder of web').fill('');
 
     const body = await save(page, '#plModSave', 'SetProductModules');
     expect(body.modules).toEqual([{ module: 'api', folder: '/srv/shop/api' }]);
@@ -320,5 +345,115 @@ test.describe('Product logs page: where the logs are', () => {
     await page.locator('#plKindModules > li[data-pl-module="api"] [data-pl-kind="app"]').getByRole('button', { name: 'app', exact: true }).click();
     await expect(page.locator('#plKindContainersOn [data-pl-container-chip="shop-api"]')).toBeVisible();
     await expect(page.locator('#plKindContainersOn')).toContainText('default from type');
+  });
+
+  // Codex review of the pages: switching products while the next one loads must not let the open draft be saved to it.
+  test('Logs of a product: a Save while another product loads writes nothing to that product', async ({ adminPage: page }) => {
+    await openProduct(page);
+    await row(page, 'api').getByLabel('Root folder of api').fill('/srv/shop/api-draft');
+    await expect(page.locator('#plModSave')).toBeVisible();
+
+    const writes: string[] = [];
+    page.on('request', r => { if (r.url().includes('/ProductLogs/SetProductModules')) writes.push(r.url()); });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === otherId, async route => {
+      await held;
+      await route.continue();
+    });
+
+    await page.locator('#plModProductSelect').selectOption(otherId);
+    // The click a hurried administrator makes while the other product loads.
+    await page.locator('#plModSave').dispatchEvent('click');
+    await page.waitForTimeout(500);
+    release();
+    await expect(page.locator('#plModProductName')).toHaveText(otherName);
+
+    expect(writes).toEqual([]);
+    const other = await (await page.request.get(`/ProductLogs/ProductModules?productId=${otherId}`)).json();
+    expect(other.modules.filter((m: { origin: string }) => m.origin !== 'collector')).toEqual([]);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('Logs of a product: a folder error lands on the module sent, and a container-only module\'s name on its Module field', async ({ adminPage: page }) => {
+    await openProduct(page);
+
+    // api and backup are written; web (empty) is not, and must not take backup's error key.
+    await row(page, 'backup').getByLabel('Root folder of backup').fill('relative/backup');
+    const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductModules'));
+    await page.locator('#plModSave').click();
+    expect((await answered).status()).toBe(422);
+    await expect(row(page, 'backup').getByLabel('Root folder of backup')).toHaveClass(/is-invalid/);
+    await expect(row(page, 'web').getByLabel('Root folder of web')).not.toHaveClass(/is-invalid/);
+
+    // A module added with a container and no name: the container's module key lands on its Module field.
+    await openProduct(page);
+    await page.locator('#plModAdd').click();
+    const added = page.locator('#plModRows tr[data-pl-module-row=""]');
+    await added.locator('button[data-pl-add-container]').click();
+    await added.getByLabel('Container of the module').fill('shop-extra');
+    const refused = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductModules'));
+    await page.locator('#plModSave').click();
+    expect((await refused).status()).toBe(422);
+    await expect(added.getByLabel('Module', { exact: true })).toHaveClass(/is-invalid/);
+  });
+
+  test('Logs of a product: a type that cannot be read is said so, not shown as a type without categories', async ({ adminPage: page }) => {
+    await page.route(url => url.pathname === '/ProductLogs/ProductType', route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ message: 'the type row cannot be read' }) }));
+    await page.goto('/ProductLogs?tab=modules');
+    await page.locator('#plModProductSelect').selectOption(productId);
+    await expect(page.locator('#plModProductName')).toHaveText(productName);
+
+    await expect(page.locator('#plModSummary')).toBeVisible();
+    await expect(page.locator('#plModSummary')).toContainText(`The product type ${typeName} could not be read`);
+    await expect(page.locator('#plModRows')).not.toContainText('The type has no file category');
+    await expect(row(page, 'api').locator('[data-pl-root-folder] .pl-where-reads')).toContainText('could not be read');
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('Logs of a type: a refused default container of a module whose card is closed is said in the summary', async ({ adminPage: page }) => {
+    await openCategory(page, 'db', 'app');
+    // Hex digits only: it could also match container ids, so it is refused.
+    await page.locator('#plKindDefaultName').fill('abcdef12');
+    // web reads files only: its card has no default container.
+    await page.locator('#plKindModules > li[data-pl-module="web"] [data-pl-kind="pages"]').getByRole('button', { name: 'pages', exact: true }).click();
+    await expect(page.locator('#plKindDefaults')).toBeHidden();
+
+    const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductTypeModules'));
+    await page.locator('#plKindSave').click();
+    expect((await answered).status()).toBe(422);
+    await expect(page.locator('#plKindSummary')).toBeVisible();
+    await expect(page.locator('#plKindSummary')).toContainText('defaultContainer');
+  });
+
+  test('Logs of a type: a container category says its parsing\'s start pattern is not applied to containers yet', async ({ adminPage: page }) => {
+    await openCategory(page, 'worker', 'app');
+    await expect(page.locator('#plKindStart')).toHaveValue('^\\d{4}-');
+    await expect(page.locator('#plKindStartNote')).toBeVisible();
+    await expect(page.locator('#plKindStartNote')).toContainText('not applied to containers yet');
+
+    await page.locator('#plKindModules > li[data-pl-module="api"] [data-pl-kind="requests"]').getByRole('button', { name: 'requests', exact: true }).click();
+    await expect(page.locator('#plKindStartNote')).toBeHidden();
+  });
+
+  test('Logs of a type: an every-host folder set aside by a named host\'s is not listed as read', async ({ adminPage: page }) => {
+    // Two reports of web: one for every host, one from host-1. The server reads host-1's and sets the other aside.
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === productId, async route => {
+      const response = await route.fetch();
+      const answer = await response.json();
+      const reported = { module: 'web', origin: 'collector', kinds: [], declaredKinds: [] };
+      answer.modules = [...answer.modules.filter((m: { module: string }) => m.module !== 'web'),
+        { ...reported, folder: '/srv/old/web', host: null, state: 'notSent', detail: 'Set aside: this module reports per host, so each host reads the folder it reported.' },
+        { ...reported, folder: '/srv/new/web', host: 'host-1', state: 'waiting', detail: null }];
+      await route.fulfill({ response, json: answer });
+    });
+
+    await openCategory(page, 'web', 'pages');
+    const on = page.locator('#plKindFilesOn');
+    await expect(on.locator('[data-pl-path]')).toHaveCount(1);
+    await expect(on.locator('[data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/new/web/pages/*.log');
+    await expect(on).toContainText('reported from host-1');
+    await expect(on).not.toContainText('/srv/old/web');
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 });
