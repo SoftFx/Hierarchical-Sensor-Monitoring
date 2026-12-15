@@ -87,58 +87,78 @@ namespace HSMServer.Core.Tests.ProductLogs
                 Assert.Contains("\"shop-database\"", Newer(p).Files.Single(f => f.Name.Contains("container-db-out", StringComparison.Ordinal)).Spec.ToJsonString());
         }
 
-        // The Windows agents take no module containers, so they enumerate the module sources without them: a Windows folder
-        // past the cap only with the containers counted is sent to them, its report is taken with its declared kinds, and its
-        // state does not say it is past the cap (#2118; a default container makes every product of a type count one).
-        private async Task<(ProductLogsService Logs, HostLogConfigurationService Hosts, string Type, ProductModel Product)> FiftyAdministratorSourcesAndAContainerAsync(
-            bool defaultFirst)
+        // A Windows report never takes the place of a Linux source (review of a084f1e47): it is counted with the module
+        // containers, as the Linux configuration with them holds every row, so a Windows row before a Linux one in the table
+        // cannot push the Linux one past the cap. Here a Windows row's report that would do so keeps its folder and loses
+        // its declared kinds, as any report past the cap does.
+        [Fact]
+        public async Task AWindowsReport_NeverPushesALinuxSourcePastTheCap()
         {
             var (logs, hosts) = CreateServices();
             var type = CreateType(logs);
-            var api = new LogTypeModule { Name = "api", Kinds = [.. Enumerable.Range(1, 50).Select(i => new LogTypeKind { Name = $"k{i}", Mask = $"k{i}.log" })] };
-            var db = new LogTypeModule { Name = "db", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] };
-            var withDefault = db with { DefaultContainer = new LogDefaultContainer { Name = "shop-db" } };
-
-            Assert.True(logs.SetTypeModules(type, [api, defaultFirst ? withDefault : db], [], null, Admin).Success);
+            Assert.True(logs.SetTypeModules(type,
+                [new LogTypeModule { Name = "db", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }], DefaultContainer = new LogDefaultContainer { Name = "shop-db" } }],
+                [], null, Admin).Success);
             var product = await AddProductAsync(logs, type);
-            Assert.True(logs.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "api", Folder = "/srv/shop/api" }], Admin).Success);
 
-            return (logs, hosts, type, product);
+            static LogDeclaredKind[] Kinds(string prefix, int count) => [.. Enumerable.Range(1, count).Select(i => new LogDeclaredKind { Name = $"{prefix}{i}", Mask = $"{prefix}{i}.log" })];
+
+            Assert.Null(logs.ReportModuleFolder(product.Id, "win-1", "win", @"D:\Shop\Win", InitiatorInfo.AsCollector("win-key", false), Kinds("w", 49)));
+            Assert.Null(logs.ReportModuleFolder(product.Id, "lin-1", "lin", "/srv/shop/lin", InitiatorInfo.AsCollector("lin-key", false), Kinds("l", 50)));
+
+            // One container source and 99 folder sources: the Windows row, before the Linux one, reports one kind more.
+            var answer = logs.ReportModuleFolder(product.Id, "win-1", "win", @"D:\Shop\Win", InitiatorInfo.AsCollector("win-key", false), Kinds("w", 50));
+            Assert.NotNull(answer);
+
+            var model = logs.GetProduct(product.Id).Value.Model;
+            Assert.DoesNotContain(ProductLogsService.ModuleSourcesOverCap(model, logs.GetProductType(type).Value), id => id.StartsWith("module:lin@", StringComparison.Ordinal));
+
+            var linux = hosts.Get(product.Id, HostPlatform.Linux);
+            foreach (var composition in new[] { linux, linux.For(HostPlatform.Linux, NewerAgent) })
+                Assert.Equal(50, composition.Sources.Count(s => s.SourceId.StartsWith("module:lin@lin-1/", StringComparison.Ordinal) && s.Included));
         }
 
-        private static readonly LogDeclaredKind[] FiftyDeclaredKinds = [.. Enumerable.Range(1, 50).Select(i => new LogDeclaredKind { Name = $"w{i}", Mask = $"w{i}.log" })];
-
+        // A folder past the cap only in the configuration with the module containers is read by the agents on the older one
+        // (review of a084f1e47): its state is not "not sent" while no host runs the newer configuration; a host that runs it
+        // is named as not reading it.
         [Fact]
-        public async Task AWindowsReport_IsCountedWithoutTheModuleContainers_TheWindowsAgentsDoNotTake()
+        public async Task AFolderPastTheCapOnlyWithTheContainers_IsNotSentOnlyToTheHostsThatTakeThem()
         {
-            var (logs, _, _, product) = await FiftyAdministratorSourcesAndAContainerAsync(defaultFirst: true);
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            var db = new LogTypeModule { Name = "db", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] };
+            Assert.True(logs.SetTypeModules(type, [new LogTypeModule { Name = "w", Kinds = [new LogTypeKind { Name = "main", Mask = "*.log" }] }, db], [], null, Admin).Success);
+            var product = await AddProductAsync(logs, type);
 
-            Assert.Null(logs.ReportModuleFolder(product.Id, "win-1", "win", @"D:\Shop\Win", InitiatorInfo.AsCollector("win-key", false), FiftyDeclaredKinds));
+            for (var i = 1; i <= ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(logs.ReportModuleFolder(product.Id, $"h{i}", "w", "/srv/shop/w", InitiatorInfo.AsCollector("w-key", false)));
 
-            Assert.Equal(50, logs.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Module == "win").DeclaredKinds.Count);
-        }
-
-        [Fact]
-        public async Task AWindowsFolderPastTheCapOnlyWithTheContainers_IsNotShownPastIt()
-        {
-            var (logs, hosts, type, product) = await FiftyAdministratorSourcesAndAContainerAsync(defaultFirst: false);
-            Assert.Null(logs.ReportModuleFolder(product.Id, "win-1", "win", @"D:\Shop\Win", InitiatorInfo.AsCollector("win-key", false), FiftyDeclaredKinds));
-
-            // The default container then counts one more module source on Linux.
+            // A default container: one module source more, before the reported rows, in the newer configuration only.
             var current = logs.GetProductType(type).Value;
             Assert.True(logs.SetTypeModules(type, [current.Modules[0], current.Modules[1] with { DefaultContainer = new LogDefaultContainer { Name = "shop-db" } }],
                 [], current.Revision, Admin).Success);
 
-            var model = logs.GetProduct(product.Id).Value.Model;
-            Assert.Contains("module:win@win-1/w50", ProductLogsService.ModuleSourcesOverCap(model, logs.GetProductType(type).Value));
+            LogProductType Type() => logs.GetProductType(type).Value;
+            ModuleKindState Last() => ModuleLogStates.Of(logs.GetProduct(product.Id).Value.Model, Type(), hosts.GetStates(product.Id))
+                .Single(s => s.Row.Host == $"h{ProductLogsValidator.MaxKinds}").Kinds.Single();
 
-            var windows = hosts.Get(product.Id, HostPlatform.Windows);
-            Assert.Contains(windows.Sources, s => s.SourceId == "module:win@win-1/w50" && s.Included);
+            var all = hosts.Get(product.Id, HostPlatform.Linux);
+            var sourceId = $"module:w@h{ProductLogsValidator.MaxKinds}/main";
+            Assert.Contains(all.Sources, s => s.SourceId == sourceId && s.Included);
+            Assert.DoesNotContain(all.ModuleContainers.Sources, s => s.SourceId == sourceId && s.Included);
 
-            var row = ModuleLogStates.Of(model, logs.GetProductType(type).Value, hosts.GetStates(product.Id)).Single(s => s.Row.Module == "win");
-            var w50 = row.Kinds.Single(k => k.Kind == "w50");
-            Assert.DoesNotContain("module sources", w50.Detail ?? "");
-            Assert.NotNull(w50.ComponentId);
+            var last = Last();
+            Assert.Equal(ModuleLogState.Waiting, last.State);
+            Assert.DoesNotContain("module sources", last.Detail);
+
+            // A host on the configuration with the containers does not read it.
+            var key = AddKey(product, LogKey);
+            await AddValueAsync(key, product, $"h{ProductLogsValidator.MaxKinds}/.module/Product logs/Configuration",
+                $"{all.ModuleContainers.Configuration.VersionFor(knownSources: true)} applied");
+
+            last = Last();
+            Assert.Equal(ModuleLogState.NotSent, last.State);
+            Assert.Contains($"h{ProductLogsValidator.MaxKinds}: main: not sent to this host's agent", last.Detail);
         }
     }
 }

@@ -381,5 +381,65 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsOutcome.Invalid, added.Outcome);
             Assert.Equal(["containers[1].name"], added.Errors.Keys);
         }
+
+        // A tree written without defaults keeps those of the tree it replaces, read inside the write (review of a084f1e47):
+        // a default another write removed or changed meanwhile is not brought back.
+        [Fact]
+        public void ATreeWrittenWithoutDefaults_KeepsTheDefaultsOfTheTreeItReplaces_NotOnesReadBeforeIt()
+        {
+            var service = CreateService();
+            var type = Unique("type").ToLowerInvariant();
+            CreateType(service, type);
+            Assert.True(service.SetTypeModules(type, TreeWithDefaults(api: new LogDefaultContainer { Name = "shop-api" }, db: new LogDefaultContainer { Name = "shop-db" }),
+                [], null, Admin).Success);
+
+            // Another administrator removes api's default and renames db's while this write is under way.
+            var meanwhile = false;
+            service.BeforeTypeModulesLock = () =>
+            {
+                if (meanwhile)
+                    return;
+
+                meanwhile = true;
+                Assert.True(service.SetTypeModules(type, TreeWithDefaults(api: NoDefault, db: new LogDefaultContainer { Name = "shop-database" }), [], null, Admin).Success);
+            };
+
+            var older = service.SetTypeModules(type, TreeWithDefaults(), [], null, Admin);
+            Assert.True(older.Success, older.Message);
+            Assert.True(meanwhile);
+            Assert.Equal([null, "shop-database", null], older.Value.Modules.Select(m => m.DefaultContainer?.Name));
+            Assert.Equal([null, "shop-database", null], CreateService().GetProductType(type).Value.Modules.Select(m => m.DefaultContainer?.Name));
+        }
+
+        // Giving a product another type refuses only the collisions the new type adds: one the product already has with its
+        // current type (the same entry and the same default) does not block it.
+        [Fact]
+        public async Task ANewTypeWithACollisionTheProductAlreadyHas_IsTaken_AndOneWithANewCollisionIsRefused()
+        {
+            var (service, type, product) = await TypedProductAsync(TreeWithDefaults(db: new LogDefaultContainer { Name = "shop-db-", Prefix = true }));
+
+            // As a server before 3.46.20 stored it: api lists what db's default names.
+            _database.PutProductLogs(ProductLogsEntityMapper.ToEntity(service.GetProduct(product.Id).Value.Model with
+            {
+                ModuleContainers = [new LogModuleContainer { Module = "api", Name = "shop-db-main", EnteredAt = DateTime.UtcNow }],
+            }));
+            service = CreateService();
+
+            var same = Unique("type").ToLowerInvariant();
+            CreateType(service, same);
+            Assert.True(service.SetTypeModules(same, TreeWithDefaults(db: new LogDefaultContainer { Name = "shop-db-", Prefix = true }), [], null, Admin).Success);
+
+            var other = Unique("type").ToLowerInvariant();
+            CreateType(service, other);
+            Assert.True(service.SetTypeModules(other, TreeWithDefaults(db: new LogDefaultContainer { Name = "shop-db-main" }), [], null, Admin).Success);
+
+            var refused = service.SetProductType(product.Id, other, Admin);
+            Assert.Equal(ProductLogsOutcome.Invalid, refused.Outcome);
+            Assert.Contains("'api' lists 'shop-db-main'", Assert.Single(refused.Errors["productType"]));
+
+            var taken = service.SetProductType(product.Id, same, Admin);
+            Assert.True(taken.Success, taken.Message + string.Join("; ", taken.Errors?.Select(e => $"{e.Key}: {string.Join(" ", e.Value)}") ?? []));
+            Assert.Equal(same, service.GetProduct(product.Id).Value.Model.ProductType);
+        }
     }
 }

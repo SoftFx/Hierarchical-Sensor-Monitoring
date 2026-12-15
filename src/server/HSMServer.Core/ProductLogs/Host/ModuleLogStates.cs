@@ -120,13 +120,11 @@ namespace HSMServer.Core.ProductLogs.Host
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
         {
             var result = new List<ModuleFolderState>();
-            // Past the cap of module sources, per platform: the Windows agents, like every agent that does not take module
-            // containers, enumerate without them (#2118), so a Windows folder past the cap only with them is sent.
-            var overCap = model is null ? null : new Dictionary<HostPlatform, IReadOnlySet<string>>
-            {
-                [HostPlatform.Linux] = ProductLogsService.ModuleSourcesOverCap(model, type),
-                [HostPlatform.Windows] = ProductLogsService.ModuleSourcesOverCap(model, type, containers: false),
-            };
+            // Past the cap of module sources (part 4): in the configuration every agent gets, and in the one with the module
+            // containers the Linux agents from 0.18.18 get (#2118, server 3.46.19), which the containers push further. A
+            // source past the cap only there is read by the agents on the older configuration.
+            var overCap = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type, containers: false);
+            var overCapWithContainers = model is null ? null : ProductLogsService.ModuleSourcesOverCap(model, type);
 
             foreach (var row in model?.ModuleFolders ?? [])
             {
@@ -200,7 +198,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     var reports = new List<ModuleKindHostState>();
 
                     // Stored rows past the product's cap of module sources are not generated (part 4).
-                    if (overCap?[platform].Contains(sourceId) == true)
+                    if (overCap?.Contains(sourceId) == true)
                         Note(ModuleLogState.NotSent, $"{kind.Name}: not sent, the product has more than {ProductLogsValidator.MaxKinds} module sources (one per module folder and kind).");
                     else if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
                         Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
@@ -230,6 +228,15 @@ namespace HSMServer.Core.ProductLogs.Host
                                     NoteRefusal(host.Label, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
                                         source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
                             }
+
+                    // Past the cap only in the configuration with the module containers (#2118): the agents on it do not read
+                    // the source, those on the older configuration do (and report it above).
+                    if (entry is { Included: true } && overCapWithContainers?.Contains(sourceId) == true &&
+                        composition.ModuleContainers?.Configuration is { } withContainers)
+                        foreach (var host in hosts.Hosts.Where(h => withContainers.IsVersion(h.Version) &&
+                                     (row.Host is null || IsHost(row.Host, h.Name ?? h.Host, platform))))
+                            Note(ModuleLogState.NotSent, $"{host.Label}: {kind.Name}: not sent to this host's agent: with the module containers it takes, " +
+                                                         $"the product has more than {ProductLogsValidator.MaxKinds} module sources.");
 
                     // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
                     if (entry is { Included: true })

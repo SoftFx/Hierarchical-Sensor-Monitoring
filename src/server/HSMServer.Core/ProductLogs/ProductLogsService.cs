@@ -290,7 +290,11 @@ namespace HSMServer.Core.ProductLogs
                 if (ProductLogsValidator.ChannelConflicts(EffectiveSources(next).Select(s => s.Source)) is { Count: > 0 } conflicts)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType", [.. conflicts]);
 
-                if (DefaultContainerCollisions(next, nextType) is { Count: > 0 } collisions)
+                // Only a collision the new type adds: one the product already has with its current type, the same entries,
+                // does not block the change.
+                var collisionsBefore = DefaultContainerCollisions(current, TypeOfModel(current)).Select(CollisionKey).ToHashSet();
+
+                if (DefaultContainerCollisions(next, nextType).Where(c => !collisionsBefore.Contains(CollisionKey(c))).ToList() is { Count: > 0 } collisions)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType",
                         [.. collisions.Select(c => $"The product type is refused: {DescribeCollision(product.DisplayName, typeName, c.Own, c.Default)}")]);
 
@@ -835,12 +839,10 @@ namespace HSMServer.Core.ProductLogs
 
                 // The product's module sources, its declared kinds' included (part 5c). Past the cap with the report's kinds
                 // and not without them, the kinds are left out and the folder is taken; past it without them, the report is
-                // refused. A Windows folder is counted as the Windows agents enumerate, without the module containers they
-                // do not take (#2118).
+                // refused.
                 var nextModel = With(next);
-                var withContainers = !Host.WindowsPaths.LooksLikeWindows(folder);
 
-                if (ModuleSourcesProblem(current, type, nextModel, type, withContainers) is { } tooMany)
+                if (ModuleSourcesProblem(current, type, nextModel, type) is { } tooMany)
                 {
                     if (next.DeclaredKinds.Count == 0)
                         return $"The log folder report is refused: {tooMany}.";
@@ -848,7 +850,7 @@ namespace HSMServer.Core.ProductLogs
                     next = next with { DeclaredKinds = [] };
                     nextModel = With(next);
 
-                    if (ModuleSourcesProblem(current, type, nextModel, type, withContainers) is { } bareTooMany)
+                    if (ModuleSourcesProblem(current, type, nextModel, type) is { } bareTooMany)
                         return $"The log folder report is refused: {bareTooMany}.";
 
                     capProblem = tooMany;
@@ -1268,9 +1270,9 @@ namespace HSMServer.Core.ProductLogs
         {
             var errors = new ProductLogsValidator.Errors();
             modules = [.. (modules ?? []).Select(m => m is null ? null : m with { Kinds = m.Kinds ?? [] })];
-            modules = WithKeptDefaults(name, modules);
             parsings ??= [];
-            ProductLogsValidator.CheckTypeModules(modules, parsings, errors);
+            // A default left out is resolved against the stored tree inside the write's lock (below); a removed one is none.
+            ProductLogsValidator.CheckTypeModules(WithoutRemovedDefaults(modules), parsings, errors);
             ProductLogsValidator.CheckSwitchedOffKinds(switchedOffKinds, errors);
 
             if (errors.Any)
@@ -1284,10 +1286,26 @@ namespace HSMServer.Core.ProductLogs
                 Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer), .. m.Kinds.Where(k => k.ReadsContainer).Select(k => k with { Mask = null })],
             })];
 
+            BeforeTypeModulesLock?.Invoke();
+
             lock (_lock)
             {
                 if (RefusedType(name, expectedRevision, out var current) is { } refused)
                     return refused;
+
+                // A default left out keeps the one the module has in the tree this write replaces (#2118, server 3.46.20), so
+                // a write that predates defaults never brings back one another write removed or changed meanwhile. A kept
+                // default is checked with the others (two defaults naming the same containers).
+                (modules, var kept) = WithKeptDefaults(current, modules);
+
+                if (kept)
+                {
+                    var keptErrors = new ProductLogsValidator.Errors();
+                    ProductLogsValidator.CheckTypeModules(modules, parsings, keptErrors);
+
+                    if (keptErrors.Any)
+                        return ProductLogsResult<LogProductType>.Invalid(keptErrors.ToDictionary());
+                }
 
                 // A default container keeps the time the module got its name (#2118, server 3.46.20; switching to or from a
                 // prefix alone keeps it, as a product's entry does); a name added or changed, or moved from another module, is
@@ -1353,24 +1371,31 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+        /// <summary>Called right before <see cref="SetTypeModules"/> takes the service's lock (tests: a write in between).</summary>
+        internal Action BeforeTypeModulesLock { get; set; }
+
+        // The modules written with a default container that has no name (a removal) as none.
+        private static IReadOnlyList<LogTypeModule> WithoutRemovedDefaults(IReadOnlyList<LogTypeModule> modules) =>
+            [.. modules.Select(m => m is { DefaultContainer: { Name: null } } ? m with { DefaultContainer = null } : m)];
+
         // The modules written, a default container left out (null) taken from the stored module of the same name (#2118,
         // server 3.46.20; a caller that predates it keeps the defaults), unless the module has no container category any more;
-        // a default without a name removed.
-        private IReadOnlyList<LogTypeModule> WithKeptDefaults(string name, IReadOnlyList<LogTypeModule> modules)
+        // a default without a name removed. Kept: whether a default was taken from the stored tree.
+        private static (IReadOnlyList<LogTypeModule> Modules, bool Kept) WithKeptDefaults(LogProductType stored, IReadOnlyList<LogTypeModule> modules)
         {
-            LogProductType stored;
+            var kept = false;
 
-            lock (_lock)
-                stored = name is null ? null : _types.GetValueOrDefault(name);
-
-            return [.. modules.Select(m => m switch
+            IReadOnlyList<LogTypeModule> result = [.. WithoutRemovedDefaults(modules).Zip(modules, (m, given) =>
             {
-                null => null,
-                { DefaultContainer: { Name: null } } => m with { DefaultContainer = null },
-                { DefaultContainer: null } when m.Kinds.Any(k => k is not null && k.ReadsContainer) &&
-                                                stored?.Modules.FirstOrDefault(s => s.Name == m.Name)?.DefaultContainer is { } kept => m with { DefaultContainer = kept },
-                _ => m,
+                if (m is not { DefaultContainer: null } || given.DefaultContainer is not null || !m.Kinds.Any(k => k is not null && k.ReadsContainer) ||
+                    stored?.Modules.FirstOrDefault(s => s.Name == m.Name)?.DefaultContainer is not { } stays)
+                    return m;
+
+                kept = true;
+                return m with { DefaultContainer = stays };
             })];
+
+            return (result, kept);
         }
 
         private static int IndexOfModule(IReadOnlyList<LogTypeModule> modules, string module)
@@ -2084,8 +2109,8 @@ namespace HSMServer.Core.ProductLogs
         /// same enumeration as <see cref="ModuleSources"/>, with the same ids taken, so the page names exactly what the host
         /// configuration left out.
         /// </summary>
-        /// <paramref name="containers"/>: false for the enumeration of the agents that do not take module containers (every
-        /// Windows agent), as in <see cref="ModuleSources"/>.
+        /// <paramref name="containers"/>: false for the enumeration of the agents that do not take module containers, as in
+        /// <see cref="ModuleSources"/>.
         public static IReadOnlySet<string> ModuleSourcesOverCap(ProductLogs model, LogProductType type, bool containers = true) =>
             AllModuleSources(model, type, containers: containers).Skip(ProductLogsValidator.MaxKinds).Select(s => s.Source.Id).ToHashSet(StringComparer.Ordinal);
 
@@ -2110,14 +2135,12 @@ namespace HSMServer.Core.ProductLogs
         /// which keeps its host configuration under the agents' limits however many hosts report. A report that does not add
         /// to them is taken. Counted by the enumeration the composition and the page use (<see cref="AllModuleSources"/>):
         /// an id a source of the product or its type already holds is not generated, so it is not counted either.
-        /// <paramref name="containers"/>: false to count as the agents that do not take module containers enumerate (every
-        /// Windows agent, #2118).
         /// </summary>
-        public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType, bool containers = true)
+        public static string ModuleSourcesProblem(ProductLogs current, LogProductType currentType, ProductLogs next, LogProductType nextType)
         {
-            var after = AllModuleSources(next, nextType, containers: containers).Count();
+            var after = AllModuleSources(next, nextType).Count();
 
-            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType, containers: containers).Count()
+            return after > ProductLogsValidator.MaxKinds && after > AllModuleSources(current, currentType).Count()
                 ? $"the product would get {after} module sources (one per module folder and kind of its module, the declared kinds included), at most {ProductLogsValidator.MaxKinds}"
                 : null;
         }
