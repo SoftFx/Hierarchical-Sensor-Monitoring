@@ -106,10 +106,11 @@ namespace HSMServer.Core.ProductLogs.Host
 
     /// <summary>
     /// What became of one log source of the product in the host configuration. <see cref="ModuleFolder"/>: a source the
-    /// server generated from a module's folder (#2118).
+    /// server generated from a module's folder (#2118). <see cref="ModuleContainer"/>: one it generated from a module's
+    /// containers and its type's container category (#2118, server 3.46.19).
     /// </summary>
     public sealed record HostSourceEntry(string SourceId, LogSourceKind Kind, bool FromProductType, string ComponentId, string FileName, string Skipped,
-        bool ModuleFolder = false)
+        bool ModuleFolder = false, bool ModuleContainer = false)
     {
         public bool Included => Skipped is null;
     }

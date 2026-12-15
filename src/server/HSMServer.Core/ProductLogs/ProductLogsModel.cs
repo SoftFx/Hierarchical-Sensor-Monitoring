@@ -158,6 +158,14 @@ namespace HSMServer.Core.ProductLogs
         // for every host has the id of an administrator's row, which it never meets (the administrator's row wins).
         public static string ModuleSourceId(string module, string kind, string host = null) =>
             host is null ? $"module:{module}/{kind}" : $"module:{module}@{host.ToLowerInvariant()}/{kind}";
+
+        // The id of the source that reads a module's containers through its type's container category (#2118, server
+        // 3.46.19): one per module of a product, generated from the product's module containers and the category. Its own
+        // prefix, not module:, because a module may also declare a file kind of the category's name (a declared kind is not
+        // overridden by a container category), whose source has the id module:<module>/<kind>. The '/' keeps it out of the
+        // ids an administrator can write, as ModuleSourceId's. Vector's docker_logs source keeps no read position, so a
+        // renamed module or category changes the id, component and state sensor, and nothing is read twice.
+        public static string ModuleContainerSourceId(string module, string kind) => $"container:{module}/{kind}";
     }
 
 
@@ -205,8 +213,8 @@ namespace HSMServer.Core.ProductLogs
     /// administrator on the product, as a module's log folder is; the type says only which category of the module reads
     /// them (<see cref="LogKindReadsFrom.Container"/>). <see cref="EnteredAt"/> is set by the server when the name is added
     /// or changed and kept by every other write (switching <see cref="Prefix"/> alone included); it decides, later, which of
-    /// two products listing one container reads it. Stored and written from server 3.46.18; not read by the host
-    /// configuration until the next step.
+    /// two products listing one container reads it. Stored and written from server 3.46.18; read from 3.46.19 through the
+    /// type's container category of the module (<see cref="ProductLogsService.ModuleContainerSources"/>).
     /// </summary>
     public sealed record LogModuleContainer
     {
@@ -275,7 +283,8 @@ namespace HSMServer.Core.ProductLogs
     /// the field <c>kind</c> of its lines, and the parsing it chose by name (null: none). A file category reads the files
     /// under the module's folder its mask picks (relative to the folder). A container category (a "container category")
     /// reads the module's containers named on each product (<see cref="LogModuleContainer"/>) and has no mask; a module has
-    /// at most one. From server 3.46.18 container categories are stored and written, and read by no host until the next step.
+    /// at most one. Stored and written from server 3.46.18; read from 3.46.19 (one <c>docker_logs</c> source per module of a
+    /// product that lists containers for it, <see cref="ProductLogsService.ModuleContainerSources"/>).
     /// </summary>
     public sealed record LogTypeKind
     {
@@ -345,8 +354,9 @@ namespace HSMServer.Core.ProductLogs
 
         /// <summary>
         /// Whether the product's logs are in use: it has a type, a name beyond its own, a source or a module folder. Its
-        /// module containers do not count (yet): they are not read, and a product with nothing else has no host configuration,
-        /// as before them (#2118, server 3.46.18; the step that reads them decides).
+        /// module containers need not count (#2118, server 3.46.19): they are read only through a container category of the
+        /// product's type, and a product with a type has its logs in use already; a product without a type reads none of
+        /// them, so with containers alone it has no host configuration, as before them.
         /// </summary>
         public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
     }

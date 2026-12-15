@@ -1042,7 +1042,10 @@ Modules:
   `HSM_HOST_CONFIGURATION_CONTRACT`, through the envelope check, the schema, a permissive policy
   (its read roots, journal units and `containers: ["gateway-"]`) and pruning: every file renders
   but an unfiltered container source, and a pruning note is allowed only for what read a refused
-  file; a missing golden file fails the test), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
+  file; a missing golden file fails the test; the server's module containers golden
+  `host-configuration.module-containers.json`, or `HSM_MODULE_CONTAINERS_HOST_CONFIGURATION_CONTRACT`, the
+  same way with `containers: ["gateway-", "shop-"]`: its three `source-container-*` files are
+  `docker_logs` sources the helper takes), `src/schema.rs` (about 50 refusals), `tests/vector_host.rs` (real Vector,
   `#[ignore]`, run by `build-deb.sh` with `--features insecure-test-sinks`: every schema component
   accepted by real Vector (the remap drop options and a `.dropped` input included), the golden
   configuration rendered and pruned validates, a source with VRL Vector refuses leaves the shared

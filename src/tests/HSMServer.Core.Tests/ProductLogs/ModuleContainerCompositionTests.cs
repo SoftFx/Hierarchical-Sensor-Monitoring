@@ -1,0 +1,446 @@
+using HSMCommon.Model;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.ProductLogs.Host;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+using LogModel = HSMServer.Core.ProductLogs.ProductLogs;
+
+namespace HSMServer.Core.Tests.ProductLogs
+{
+    /// <summary>
+    /// The composition of a product's module containers (#2118, server 3.46.19): one <c>docker_logs</c> source per module
+    /// of the type with a container category and containers listed on the product, holding every name of the module; its
+    /// stamp keeps the exact names exact (Vector includes by prefix); the category's parsing runs on its lines; it is a Linux
+    /// source; it counts toward the cap of module sources; and its state on the module table.
+    /// </summary>
+    public sealed class ModuleContainerCompositionTests
+    {
+        internal const string ParsingVrl = ModuleFolderPathTests.ParsingVrl;
+
+        // Neutral data: api reads files and its containers (exact names), worker its containers (an exact name and a prefix),
+        // jobs its containers by prefix only, db has a container category and no containers listed; audit has no container
+        // category and containers listed.
+        internal static LogProductType Type() => HostConfigurationComposerTests.GatewayType() with
+        {
+            Modules =
+            [
+                new LogTypeModule
+                {
+                    Name = "api",
+                    Kinds =
+                    [
+                        new LogTypeKind { Name = "info", Mask = "*.log" },
+                        new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container, Parsing = "api-json" },
+                    ],
+                },
+                new LogTypeModule { Name = "worker", Kinds = [new LogTypeKind { Name = "main", ReadsFrom = LogKindReadsFrom.Container }] },
+                new LogTypeModule { Name = "jobs", Kinds = [new LogTypeKind { Name = "run", ReadsFrom = LogKindReadsFrom.Container, Parsing = "plain" }] },
+                new LogTypeModule { Name = "db", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] },
+                new LogTypeModule { Name = "audit", Kinds = [new LogTypeKind { Name = "trail", Mask = "*.log" }] },
+            ],
+            Parsings =
+            [
+                new LogParsing { Name = "api-json", StartPattern = @"^\d{4}-", Vrl = ParsingVrl },
+                new LogParsing { Name = "plain", Vrl = ".parsed_by = \"plain\"" },
+            ],
+        };
+
+        internal static LogModel Product(params LogModuleContainer[] containers) => new()
+        {
+            ProductType = "gateway",
+            ModuleFolders = [new LogModuleFolder { Module = "api", Folder = "/srv/shop/api/logs", Origin = LogSourceOrigin.Administrator }],
+            ModuleContainers = containers.Length > 0 ? containers :
+            [
+                new LogModuleContainer { Module = "api", Name = "shop-api" },
+                new LogModuleContainer { Module = "worker", Name = "shop-worker-", Prefix = true },
+                new LogModuleContainer { Module = "worker", Name = "shop-cron" },
+                new LogModuleContainer { Module = "jobs", Name = "shop-job-", Prefix = true },
+                new LogModuleContainer { Module = "audit", Name = "shop-audit" },
+            ],
+        };
+
+        internal static HostLogInput Input(LogProductType type = null, LogModel product = null) =>
+            ModuleFolderPathTests.InputWith(type ?? Type(), product ?? Product());
+
+        private static HostComposition Compose(LogProductType type = null, LogModel product = null, HostPlatform platform = HostPlatform.Linux, HostNaming naming = null) =>
+            HostConfigurationComposer.Compose(Input(type, product), HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets(),
+                HostConfigurationComposerTests.VersionKey, platform, naming);
+
+        private static HostSourceEntry Entry(HostComposition composition, string id) => composition.Sources.Single(s => s.SourceId == id);
+
+        private static JsonObject SpecOf(HostComposition composition, string id) =>
+            HostConfigurationComposerTests.FileSpec(composition, Entry(composition, id).FileName);
+
+        private static string StampOf(HostComposition composition, string id)
+        {
+            var entry = Entry(composition, id);
+
+            return (string)SpecOf(composition, id)["transforms"]!["stamp-" + entry.ComponentId["src-".Length..]]!["source"];
+        }
+
+        private static string[] Strings(JsonNode node) => [.. node!.AsArray().Select(n => (string)n)];
+
+
+        // === The sources ===
+
+        [Fact]
+        public void OneSourcePerModuleWithACategoryAndContainers_HoldingEveryNameOfTheModule()
+        {
+            var sources = ProductLogsService.ModuleContainerSources(Product(), Type()).ToList();
+
+            Assert.Equal(["container:api/out", "container:worker/main", "container:jobs/run"], sources.Select(s => s.Source.Id));
+            Assert.All(sources, s =>
+            {
+                Assert.Equal(LogSourceKind.Containers, s.Source.Kind);
+                Assert.Equal(LogSourceOrigin.Administrator, s.Source.Origin);
+                Assert.False(s.FromProductType);
+                Assert.False(s.Implicit);
+                Assert.Null(s.ModuleFolder);
+                Assert.NotNull(s.ModuleContainer);
+            });
+
+            var worker = sources[1];
+            Assert.Equal("worker", worker.Source.Module);
+            Assert.Equal("main", worker.Source.LogKind);
+            Assert.Equal(["shop-cron", "shop-worker-"], worker.Source.IncludeNames);
+            Assert.Equal(["shop-cron"], worker.ModuleContainer.ExactNames);
+            Assert.Equal(["shop-worker-"], worker.ModuleContainer.Prefixes);
+
+            Assert.Equal("api-json", sources[0].ModuleContainer.Parsing.Name);
+            Assert.Null(worker.ModuleContainer.Parsing);
+        }
+
+        [Fact]
+        public void NoSource_WithoutACategory_WithoutContainers_WithoutAType_OrWithAnUnreadableType()
+        {
+            Assert.DoesNotContain(ProductLogsService.ModuleContainerSources(Product(), Type()), s => s.Source.Module is "db" or "audit");
+            Assert.Empty(ProductLogsService.ModuleContainerSources(Product() with { ModuleContainers = [] }, Type()));
+            Assert.Empty(ProductLogsService.ModuleContainerSources(Product() with { ProductType = null }, null));
+            Assert.Empty(ProductLogsService.ModuleContainerSources(Product(), null));
+        }
+
+        // The sources follow the names, never the order of the product's entries: reordering them changes no file.
+        [Fact]
+        public void TheProductsOrderOfEntries_ChangesNothing()
+        {
+            var product = Product();
+            var reversed = product with { ModuleContainers = [.. product.ModuleContainers.Reverse()] };
+
+            Assert.Equal(Compose(product: product).Configuration.ToJson(knownSources: true), Compose(product: reversed).Configuration.ToJson(knownSources: true));
+        }
+
+        // The containers come after the administrator's module rows and before the rows collectors reported, so the cap of
+        // module sources cuts them after the first and before the second; a product without containers enumerates as before.
+        [Fact]
+        public void ContainerSources_ComeAfterTheAdministratorsRows_AndBeforeTheReportedOnes()
+        {
+            var product = Product() with
+            {
+                ModuleFolders =
+                [
+                    new LogModuleFolder { Module = "api", Folder = "/srv/shop/api/logs", Origin = LogSourceOrigin.Administrator },
+                    new LogModuleFolder { Module = "audit", Folder = "/srv/shop/audit", Origin = LogSourceOrigin.Collector, Host = "host-1" },
+                ],
+            };
+
+            Assert.Equal(["module:api/info", "container:api/out", "container:worker/main", "container:jobs/run", "module:audit@host-1/trail"],
+                ProductLogsService.ModuleSources(product, Type()).Select(s => s.Source.Id));
+
+            Assert.Equal(["module:api/info", "module:audit@host-1/trail"],
+                ProductLogsService.ModuleSources(product with { ModuleContainers = [] }, Type()).Select(s => s.Source.Id));
+        }
+
+        // A container source is a module source: it counts toward MaxKinds, past which the composition cuts and the state says so.
+        [Fact]
+        public void ContainerSources_CountTowardTheCapOfModuleSources()
+        {
+            var type = Type() with
+            {
+                Modules = [.. Enumerable.Range(0, 100).Select(i => new LogTypeModule { Name = $"m{i:D3}", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] })],
+                Parsings = [],
+            };
+            var product = new LogModel
+            {
+                ProductType = "gateway",
+                ModuleContainers = [.. Enumerable.Range(0, 100).Select(i => new LogModuleContainer { Module = $"m{i:D3}", Name = $"shop-m{i:D3}" })],
+            };
+
+            Assert.Equal(ProductLogsValidator.MaxKinds, ProductLogsService.ModuleSources(product, type).Count());
+            Assert.Empty(ProductLogsService.ModuleSourcesOverCap(product, type));
+
+            var more = product with { ModuleFolders = [new LogModuleFolder { Module = "m000", Folder = "/srv/m000", Origin = LogSourceOrigin.Collector, Host = "host-1" }] };
+            var typeWithFile = type with { Modules = [type.Modules[0] with { Kinds = [.. type.Modules[0].Kinds, new LogTypeKind { Name = "file", Mask = "*.log" }] }, .. type.Modules.Skip(1)] };
+
+            Assert.Contains($"{ProductLogsValidator.MaxKinds + 1} module sources", ProductLogsService.ModuleSourcesProblem(product, typeWithFile, more, typeWithFile));
+
+            // An administrator's write counts the containers too: one more module with containers is past the cap.
+            var typeWithOneMore = type with { Modules = [.. type.Modules, new LogTypeModule { Name = "m100", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] }] };
+            var oneMore = product with { ModuleContainers = [.. product.ModuleContainers, new LogModuleContainer { Module = "m100", Name = "shop-m100" }] };
+
+            Assert.NotNull(ProductLogsService.AdministratorSourcesProblem(product, typeWithOneMore, oneMore, typeWithOneMore));
+            Assert.Equal(["container:m100/out"], ProductLogsService.ModuleSourcesOverCap(oneMore, typeWithOneMore));
+
+            var composition = HostConfigurationComposer.Compose(ModuleFolderPathTests.InputWith(typeWithOneMore, oneMore), HostConfigurationComposerTests.Store(),
+                HostConfigurationComposerTests.Secrets(), HostConfigurationComposerTests.VersionKey);
+            var state = ModuleLogStates.OfContainers(oneMore, typeWithOneMore, States(composition)).Single(s => s.Module == "m100");
+
+            Assert.Equal(ModuleLogState.NotSent, state.State);
+            Assert.Contains($"more than {ProductLogsValidator.MaxKinds} module sources", state.Detail);
+        }
+
+
+        // === The composition ===
+
+        [Fact]
+        public void AModulesContainers_AreOneDockerLogsSource_WithItsNames_AndTheHelperChecksPass()
+        {
+            var composition = Compose();
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+
+            var api = Entry(composition, "container:api/out");
+            Assert.Null(api.Skipped);
+            Assert.True(api.ModuleContainer);
+            Assert.False(api.ModuleFolder);
+            Assert.Equal(LogSourceKind.Containers, api.Kind);
+            Assert.Matches("^src-container-api-out-[0-9a-f]{8}$", api.ComponentId);
+            Assert.Equal($"source-{api.ComponentId["src-".Length..]}.json", api.FileName);
+
+            var source = SpecOf(composition, "container:api/out")["sources"]![api.ComponentId]!.AsObject();
+
+            // Exactly what the Linux agent 0.18.17 takes on a docker_logs source: no start pattern, no logFilesOnly.
+            Assert.Equal(["type", "includeContainers"], source.Select(p => p.Key));
+            Assert.Equal("docker_logs", (string)source["type"]);
+            Assert.Equal(["shop-api"], Strings(source["includeContainers"]));
+
+            var worker = SpecOf(composition, "container:worker/main")["sources"]![Entry(composition, "container:worker/main").ComponentId]!;
+            Assert.Equal(["shop-cron", "shop-worker-"], Strings(worker["includeContainers"]));
+        }
+
+        // Vector includes a container whose name starts with a filter, so an exact name would read a longer name too: the
+        // stamp drops the lines of every container that is not an exact name and does not start with a prefix entry. A module
+        // listed by prefix only has no such filter.
+        [Fact]
+        public void TheStamp_SetsModuleAndCategory_AndKeepsExactNamesExact()
+        {
+            var composition = Compose();
+
+            var api = StampOf(composition, "container:api/out");
+            Assert.Contains(".module = \"api\"", api);
+            Assert.Contains(".kind = \"out\"", api);
+            Assert.Contains(".product_type = \"gateway\"", api);
+            Assert.Contains("hsm_c = replace(string(.container_name) ?? \"\", r'^/', \"\")", api);
+            Assert.EndsWith("if !(includes([\"shop-api\"], hsm_c)) { abort }\n", api);
+
+            var worker = StampOf(composition, "container:worker/main");
+            Assert.Contains(".module = \"worker\"", worker);
+            Assert.Contains(".kind = \"main\"", worker);
+            Assert.EndsWith("if !(includes([\"shop-cron\"], hsm_c) || starts_with(hsm_c, \"shop-worker-\")) { abort }\n", worker);
+
+            var jobs = StampOf(composition, "container:jobs/run");
+            Assert.Contains(".module = \"jobs\"", jobs);
+            Assert.DoesNotContain("hsm_c", jobs);
+            Assert.DoesNotContain("abort", jobs);
+        }
+
+        // The category's parsing runs on the container's lines as on a module folder's: a program of its own in the source's
+        // file, read by the containers' chain; its start pattern is not sent (the agent refuses the field on docker_logs).
+        [Fact]
+        public void TheCategorysParsing_RunsInTheSourcesFile_AndFeedsTheContainersChain_WithoutItsStartPattern()
+        {
+            var composition = Compose();
+            var api = Entry(composition, "container:api/out");
+            var key = api.ComponentId["src-".Length..];
+            var transforms = SpecOf(composition, "container:api/out")["transforms"]!.AsObject();
+
+            Assert.Equal(ParsingVrl, (string)transforms[$"p-{key}-parse"]!["source"]);
+            Assert.Equal([$"stamp-{key}"], Strings(transforms[$"p-{key}-mask"]!["inputs"]));
+            Assert.Contains(".module = \"api\"", (string)transforms[$"p-{key}-out"]!["source"]);
+            Assert.DoesNotContain(SpecOf(composition, "container:api/out").ToJsonString(), "startPattern");
+
+            var pipeline = HostConfigurationComposerTests.FileSpec(composition, HostConfigurationComposer.PipelineFile)["transforms"]!.AsObject();
+            var containersMask = Strings(pipeline[$"{HostConfigurationComposer.ContainersIdPrefix}mask"]!["inputs"]);
+            var filesMask = Strings(pipeline[$"{HostConfigurationComposer.IdPrefix}mask"]!["inputs"]);
+
+            Assert.Contains($"p-{key}-out", containersMask);
+            Assert.DoesNotContain($"p-{key}-out", filesMask);
+            Assert.Contains($"stamp-{Entry(composition, "container:worker/main").ComponentId["src-".Length..]}", containersMask);
+
+            var jobs = Entry(composition, "container:jobs/run").ComponentId["src-".Length..];
+            Assert.Contains($"p-{jobs}-out", containersMask);
+
+            // The containers' lines go to the disk-buffered sinks, never to the files' memory-buffered ones.
+            var sinks = HostConfigurationComposerTests.FileSpec(composition, HostConfigurationComposer.PipelineFile)["sinks"]!.AsObject();
+            Assert.Equal("disk", (string)sinks[HostConfigurationComposer.SinkId("short", containers: true)]!["buffer"]);
+        }
+
+        [Fact]
+        public void OnWindows_AContainerSource_IsSkippedWithItsReason()
+        {
+            var composition = Compose(platform: HostPlatform.Windows);
+
+            foreach (var id in new[] { "container:api/out", "container:worker/main", "container:jobs/run" })
+            {
+                Assert.Contains("no containers on Windows agents", Entry(composition, id).Skipped);
+                Assert.Contains(Entry(composition, id).ComponentId, composition.Configuration?.KnownSources ?? []);
+            }
+        }
+
+        // An agent of another product gets them too, tagged: they are listed, not added by the server on its own.
+        [Fact]
+        public void TheAdditionalAnswer_HasThemTagged()
+        {
+            var input = Input();
+            var naming = HostNaming.Additional(input.ProductId);
+            var composition = HostConfigurationComposer.Compose(input, HostConfigurationComposerTests.Store(), HostConfigurationComposerTests.Secrets(),
+                HostConfigurationComposerTests.VersionKey, HostPlatform.Linux, naming);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            var api = Entry(composition, "container:api/out");
+            Assert.Null(api.Skipped);
+            Assert.StartsWith(HostNaming.TagOf(input.ProductId) + "-src-container-api-out-", api.ComponentId);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+        }
+
+        [Fact]
+        public void AProductWithoutModuleContainers_ComposesAsBefore()
+        {
+            var type = Type();
+            var withContainers = Compose(type, Product());
+            var without = Compose(type, Product() with { ModuleContainers = [] });
+
+            Assert.DoesNotContain(without.Sources, s => s.ModuleContainer);
+
+            // Every file but the pipeline (which gains the containers' chain) is the same, byte for byte.
+            foreach (var file in without.Configuration.Files.Where(f => f.Name != HostConfigurationComposer.PipelineFile))
+                Assert.Equal(file.Version, withContainers.Configuration.Files.Single(f => f.Name == file.Name).Version);
+        }
+
+
+        // === Golden file shared with the Linux agent ===
+
+        /// <summary>
+        /// The composed configuration of a product with module containers, kept as
+        /// <c>tests/contracts/product-logs/host-configuration.module-containers.json</c>: the Linux agent's contract test takes
+        /// it through the helper's schema, policy and pruning, so agent 0.18.17's schema is shown to take the container sources
+        /// this server composes. Regenerate with HSM_UPDATE_GOLDEN=1.
+        /// </summary>
+        [Fact]
+        public void AProductWithModuleContainers_MatchesTheGoldenFile()
+        {
+            var json = JsonNode.Parse(Compose().Configuration.ToJson(knownSources: true))!.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }).Replace("\r\n", "\n") + "\n";
+
+            var path = Path.Combine(HostConfigurationComposerTests.RepositoryRoot(), "tests", "contracts", "product-logs", "host-configuration.module-containers.json");
+
+            if (Environment.GetEnvironmentVariable("HSM_UPDATE_GOLDEN") == "1")
+                File.WriteAllText(path, json);
+
+            Assert.True(File.Exists(path), $"{path} is missing: run with HSM_UPDATE_GOLDEN=1");
+            Assert.Equal(File.ReadAllText(path).Replace("\r\n", "\n"), json);
+        }
+
+
+        // === The state of a module that reads containers ===
+
+        private static HostLogStates States(HostComposition linux, HostComposition windows = null, params (string Host, string ComponentId, string State, string Detail, HostPlatform? Platform)[] reports)
+        {
+            var compositions = new Dictionary<HostPlatform, HostComposition> { [HostPlatform.Linux] = linux };
+
+            if (windows is not null)
+                compositions[HostPlatform.Windows] = windows;
+
+            return new(Guid.Empty, compositions, [],
+                [.. reports.GroupBy(r => r.Host).Select(g => new HostReportedState(g.Key, "v", true, null, null, SensorStatus.Ok, DateTime.UtcNow,
+                    [.. g.Where(r => r.ComponentId is not null).Select(r => new HostReportedSource(r.ComponentId, null, r.State, r.Detail, DateTime.UtcNow))], g.First().Platform))]);
+        }
+
+        [Fact]
+        public void TheStateOfAModulesContainers_FollowsTheCategoryTheContainersAndWhatTheHostsReport()
+        {
+            var type = Type();
+            var product = Product();
+            var composition = Compose(type, product);
+            var api = Entry(composition, "container:api/out").ComponentId;
+            var worker = Entry(composition, "container:worker/main").ComponentId;
+
+            var states = ModuleLogStates.OfContainers(product, type, States(composition, null,
+                ("host-1", api, "ok", null, HostPlatform.Linux),
+                ("host-1", worker, "problem", "read by product Other: it listed 'shop-cron' first", HostPlatform.Linux)));
+
+            // The type's modules with a container category first, then the product's modules without one.
+            Assert.Equal(["api", "worker", "jobs", "db", "audit"], states.Select(s => s.Module));
+
+            var apiState = states[0];
+            Assert.Equal(ModuleLogState.Read, apiState.State);
+            Assert.Equal(["shop-api"], apiState.Containers.Select(c => c.Name));
+            var apiKind = Assert.Single(apiState.Kinds);
+            Assert.Equal("out", apiKind.Kind);
+            Assert.Equal("container:api/out", apiKind.SourceId);
+            Assert.Equal(api, apiKind.ComponentId);
+            Assert.Equal("host-1", Assert.Single(apiKind.Hosts).Host);
+            Assert.Equal(HostConfigurationComposer.ContainerStartPatternNotApplied, apiKind.Note);
+
+            Assert.Equal(ModuleLogState.Problem, states[1].State);
+            Assert.Contains("read by product Other", states[1].Detail);
+            Assert.Null(states[1].Kinds[0].Note);
+
+            Assert.Equal(ModuleLogState.Waiting, states[2].State);
+            Assert.Contains("no host reports it yet", states[2].Detail);
+
+            Assert.Equal(ModuleLogState.NotSent, states[3].State);
+            Assert.StartsWith("No containers are listed for this module", states[3].Detail);
+            Assert.Empty(states[3].Containers);
+            Assert.Equal("out", Assert.Single(states[3].Kinds).Kind);
+
+            Assert.Equal(ModuleLogState.NotSent, states[4].State);
+            Assert.Equal("Not sent: the product type has no container category for this module.", states[4].Detail);
+            Assert.Empty(states[4].Kinds);
+        }
+
+        [Fact]
+        public void TheStateOfAModulesContainers_WithoutATypeOrWithOnlyWindowsHosts_IsNotSent()
+        {
+            var untyped = Product() with { ProductType = null };
+            var none = ModuleLogStates.OfContainers(untyped, null, null);
+
+            Assert.All(none, s => Assert.Equal(ModuleLogState.NotSent, s.State));
+            Assert.StartsWith("The product has no type", none[0].Detail);
+
+            var type = Type();
+            var product = Product();
+            var windowsOnly = ModuleLogStates.OfContainers(product, type, States(Compose(type, product), Compose(type, product, HostPlatform.Windows),
+                ("win-1", null, null, null, HostPlatform.Windows)));
+
+            Assert.Equal(ModuleLogState.NotSent, windowsOnly[0].State);
+            Assert.Equal(ModuleLogStates.NoContainersOnWindows, windowsOnly[0].Detail);
+
+            // A Linux host beside it: waiting for it, not "not sent".
+            var mixed = ModuleLogStates.OfContainers(product, type, States(Compose(type, product), null,
+                ("win-1", null, null, null, HostPlatform.Windows), ("host-1", null, null, null, HostPlatform.Linux)));
+
+            Assert.Equal(ModuleLogState.Waiting, mixed[0].State);
+        }
+
+        // A container source past the store's reach: the composition's reason, as for a module folder.
+        [Fact]
+        public void TheStateOfAModulesContainers_WithoutAComposition_SaysWhy()
+        {
+            var type = Type();
+            var refused = HostComposition.Refuse("The log store has no storage class.");
+            var states = ModuleLogStates.OfContainers(Product(), type, States(refused));
+
+            Assert.Equal(ModuleLogState.NotSent, states[0].State);
+            Assert.Equal("The log store has no storage class.", states[0].Detail);
+        }
+    }
+}

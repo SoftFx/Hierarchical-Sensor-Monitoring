@@ -105,6 +105,39 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
     the_helper_takes(&configuration);
 }
 
+/// #2118 (server 3.46.19): a product whose modules read containers through its type's container
+/// categories, `host-configuration.module-containers.json`: one `docker_logs` source per module,
+/// with the container names only (no start pattern, which this agent does not take on a
+/// container source), its stamp and the category's parsing chain, is taken as every other file.
+#[test]
+fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
+    let (path, text) = golden_file(
+        "HSM_MODULE_CONTAINERS_HOST_CONFIGURATION_CONTRACT",
+        "host-configuration.module-containers.json",
+    );
+    eprintln!("golden file: {}", path.display());
+    let configuration = HostConfiguration::parse(&text).expect("the envelope parses");
+    configuration.check().expect("the envelope checks");
+    known_sources_are_the_sources_not_run(&configuration);
+    let module_containers: Vec<&str> = configuration
+        .files
+        .iter()
+        .filter(|file| file.name.starts_with("source-container-"))
+        .map(|file| file.name.as_str())
+        .collect();
+    assert_eq!(module_containers.len(), 3, "{module_containers:?}");
+    for file in configuration
+        .files
+        .iter()
+        .filter(|file| file.name.starts_with("source-container-"))
+    {
+        for (_, source) in file.spec["sources"].as_object().into_iter().flatten() {
+            assert_eq!(source["type"], "docker_logs", "{}", file.name);
+        }
+    }
+    the_helper_takes_with(&configuration, &["gateway-", "shop-"]);
+}
+
 /// The tag of the standard product's additional answer: `p` and the first 8 hex digits of its id.
 const STANDARD_TAG: &str = "p2038a1d4";
 
@@ -207,6 +240,12 @@ fn component_ids(spec: &Value) -> Vec<String> {
 
 /// A Linux configuration through the helper's schema, policy, pruning and topology.
 fn the_helper_takes(configuration: &HostConfiguration) {
+    // The prefix the server's composer uses for the gateway's containers.
+    the_helper_takes_with(configuration, &["gateway-"]);
+}
+
+/// As [`the_helper_takes`], under a policy that allows the container name prefixes given.
+fn the_helper_takes_with(configuration: &HostConfiguration, allowed_containers: &[&str]) {
     // Every file is inside the schema, whatever the policy.
     for file in &configuration.files {
         FileSpec::parse(&file.spec).unwrap_or_else(|error| panic!("{}: {error}", file.name));
@@ -245,8 +284,7 @@ fn the_helper_takes(configuration: &HostConfiguration) {
             "sinkHosts": ["logs.example.com"],
             "readRoots": read_roots,
             "journaldUnits": units,
-            // The prefix the server's composer uses for the gateway's containers.
-            "containers": ["gateway-"],
+            "containers": allowed_containers,
         })
         .to_string(),
     )
@@ -284,8 +322,10 @@ fn the_helper_takes(configuration: &HostConfiguration) {
         .collect();
     assert_eq!(refused, expected_refused);
     assert!(
-        containers.iter().all(|name| name.starts_with("gateway-")),
-        "the golden file reads containers outside the policy's prefix: {containers:?}"
+        containers.iter().all(|name| allowed_containers
+            .iter()
+            .any(|prefix| name.starts_with(prefix))),
+        "the golden file reads containers outside the policy's prefixes: {containers:?}"
     );
     eprintln!(
         "rendered {} of {} files: {:?}",

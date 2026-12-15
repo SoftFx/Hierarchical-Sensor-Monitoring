@@ -56,9 +56,22 @@ namespace HSMServer.Core.ProductLogs
     /// A source in effect for a product: its own, its type's, or a convention source it did not list.
     /// <see cref="ModuleFolder"/> is set only on the sources the server generates from the product's module table and its
     /// type's tree (#2118): the composer knows them by it, never by their id, so no source an administrator wrote or a
-    /// stored row holds is taken for one.
+    /// stored row holds is taken for one. <see cref="ModuleContainer"/> is set only on the sources the server generates from
+    /// the product's module containers and its type's container categories (#2118, server 3.46.19), known by it in the same way.
     /// </summary>
-    public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null);
+    public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null,
+        ModuleContainerSource ModuleContainer = null);
+
+
+    /// <summary>
+    /// The module and container category a generated <c>docker_logs</c> source reads (#2118, server 3.46.19), the parsing
+    /// the category chose (null: none), and the product's entries of the module split by how they match:
+    /// <see cref="ExactNames"/> name one container each, <see cref="Prefixes"/> every container whose name starts with
+    /// one. Vector includes containers by prefix only, so the source's stamp drops the lines of a container whose name is
+    /// neither one of the exact names nor starts with a prefix (a longer name that shares an exact name's start). Both
+    /// lists are sorted ordinally, so reordering the product's entries changes nothing on the hosts.
+    /// </summary>
+    public sealed record ModuleContainerSource(string Module, string Kind, LogParsing Parsing, IReadOnlyList<string> ExactNames, IReadOnlyList<string> Prefixes);
 
 
     /// <summary>
@@ -581,7 +594,9 @@ namespace HSMServer.Core.ProductLogs
         /// same row, revision and journal as the table; null keeps the product's list as it is (a caller that predates it),
         /// an empty list removes every one (<see cref="ProductLogsValidator.NormalizeModuleContainers"/>). An entry keeps the
         /// time the product first listed its name (<see cref="LogModuleContainer.EnteredAt"/>; switching to or from a prefix
-        /// alone keeps it); a name added or changed is entered now. Not read by the host configuration until the next step.
+        /// alone keeps it); a name added or changed is entered now. From server 3.46.19 they are read through the container
+        /// category of their module in the product's type (<see cref="ModuleContainerSources"/>), and count toward the cap of
+        /// module sources as the administrator's rows do.
         /// </summary>
         public ProductLogsResult<ProductLogsView> SetModuleFolders(Guid productId, IReadOnlyList<LogModuleFolder> rows, InitiatorInfo initiator,
             long? expectedRevision = null, IReadOnlyList<LogModuleContainer> containers = null)
@@ -1978,7 +1993,21 @@ namespace HSMServer.Core.ProductLogs
 
             taken ??= IdsBeforeModuleSources(model, type);
 
+            // The module containers (#2118, server 3.46.19) are an administrator's entries: their sources come after the
+            // administrator's rows of the table and before the rows collectors reported, so under the cap they are cut only
+            // after those. A product without module containers enumerates exactly as before.
+            var containersListed = false;
+
             foreach (var row in RowsRead(model))
+            {
+                if (!containersListed && row.IsReported)
+                {
+                    containersListed = true;
+
+                    foreach (var source in ModuleContainerSources(model, type, taken))
+                        yield return source;
+                }
+
                 foreach (var kind in KindsOfRow(model, type, row))
                 {
                     // A declared kind has the id a type's kind of its name would have: none collides, since the type's
@@ -1999,7 +2028,67 @@ namespace HSMServer.Core.ProductLogs
                         Include = [kind.Mask],
                     }, false, false, new ModuleFolderSource(row.Module, kind.Name, kind.Parsing, row.Host, kind.Declared));
                 }
+            }
+
+            if (!containersListed)
+                foreach (var source in ModuleContainerSources(model, type, taken))
+                    yield return source;
         }
+
+        /// <summary>
+        /// The sources that read the product's module containers (#2118, server 3.46.19): one <c>docker_logs</c> source per
+        /// module of the type (in the type's order) that has a container category (<see cref="ContainerCategoryOf"/>) and
+        /// for which the product lists containers, holding every name the product lists for the module: as Vector's
+        /// <c>includeContainers</c> (which matches by prefix) all of them, and in <see cref="ModuleContainerSource"/> which
+        /// are exact names and which prefixes, for the stamp's filter. Its lines are stamped with the module and the
+        /// category's name and parsed by the category's parsing. Id <see cref="LogSource.ModuleContainerSourceId"/>,
+        /// origin administrator, not <c>fromProductType</c>. A module listed on the product without a container category in
+        /// the type, and a category without listed containers, give none (their states say so). An id
+        /// <paramref name="taken"/> holds is not generated.
+        /// </summary>
+        public static IEnumerable<EffectiveLogSource> ModuleContainerSources(ProductLogs model, LogProductType type, IReadOnlySet<string> taken = null)
+        {
+            if (!ReadsModules(model, type) || type is null || model.ModuleContainers.Count == 0)
+                yield break;
+
+            taken ??= IdsBeforeModuleSources(model, type);
+
+            foreach (var module in type.Modules)
+            {
+                if (ContainerCategoryOf(type, module.Name) is not { } kind)
+                    continue;
+
+                var entries = model.ModuleContainers.Where(c => c.Module == module.Name).ToList();
+
+                if (entries.Count == 0)
+                    continue;
+
+                var id = LogSource.ModuleContainerSourceId(module.Name, kind.Name);
+
+                if (taken.Contains(id))
+                    continue;
+
+                List<string> Names(bool prefix) => [.. entries.Where(e => e.Prefix == prefix).Select(e => e.Name).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+
+                var exact = Names(false);
+                var prefixes = Names(true);
+                var parsing = kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
+
+                yield return new EffectiveLogSource(new LogSource
+                {
+                    Id = id,
+                    Kind = LogSourceKind.Containers,
+                    Origin = LogSourceOrigin.Administrator,
+                    Module = module.Name,
+                    LogKind = kind.Name,
+                    IncludeNames = [.. exact.Concat(prefixes).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
+                }, false, false, null, new ModuleContainerSource(module.Name, kind.Name, parsing, exact, prefixes));
+            }
+        }
+
+        /// <summary>The container category of <paramref name="module"/> in <paramref name="type"/>'s tree (#2118): at most one; null when none.</summary>
+        public static LogTypeKind ContainerCategoryOf(LogProductType type, string module) =>
+            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.FirstOrDefault(k => k.ReadsContainer);
 
         // The rows of the module table that are read. An administrator's row of a module wins over the rows its collectors
         // reported, on every host, with their declared kinds; a module that reports per host is read through those rows only

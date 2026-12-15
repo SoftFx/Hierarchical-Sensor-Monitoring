@@ -370,6 +370,53 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        // Module containers (#2118, server 3.46.19): a product whose modules read containers through its type's container
+        // categories validates in Vector; a line of a listed container arrives with the module and the category stamped, the
+        // category's parsing applied and its container_name kept; a line of a container that only shares an exact name's
+        // start (Vector includes by prefix) is dropped by the stamp; a prefix entry keeps every name that starts with it.
+        [VectorFact]
+        public void ModuleContainers_ValidateInVector_AndTheirStampKeepsExactNamesExact()
+        {
+            var composition = HostConfigurationComposer.Compose(ModuleContainerCompositionTests.Input(), HostConfigurationComposerTests.Store(),
+                HostConfigurationComposerTests.Secrets(), HostConfigurationComposerTests.VersionKey);
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Validate(composition.Configuration);
+
+            string Stamp(string id) => "stamp-" + composition.Sources.Single(s => s.SourceId == id).ComponentId["src-".Length..];
+
+            var api = Stamp("container:api/out");
+            var worker = Stamp("container:worker/main");
+            var output = $"{HostConfigurationComposer.ContainersRouterId}.short";
+
+            var whole = Whole(composition.Configuration);
+            whole["tests"] = new JsonArray(
+                Test("a listed container's line is stamped, parsed and keeps its container name", api,
+                    new JsonObject { ["message"] = "{\"user\": \"u1\", \"module\": \"forged\"}", ["container_name"] = "/shop-api", ["stream"] = "stdout" },
+                    output, ".module == \"api\"", ".kind == \"out\"", ".user == \"u1\"", ".parsed_by == \"api-json\"", ".product == \"gateway-eu\"",
+                    ".container_name == \"/shop-api\""),
+                Test("a container name without the leading slash is the same name", api,
+                    new JsonObject { ["message"] = "plain", ["container_name"] = "shop-api", ["stream"] = "stderr" },
+                    output, ".module == \"api\"", ".kind == \"out\"", ".message == \"plain\""),
+                NoOutput("a longer name that starts with an exact name is not read", api,
+                    new JsonObject { ["message"] = "other", ["container_name"] = "/shop-api-admin", ["stream"] = "stdout" }, api),
+                Test("an exact name beside a prefix", worker,
+                    new JsonObject { ["message"] = "tick", ["container_name"] = "/shop-cron", ["stream"] = "stdout" },
+                    output, ".module == \"worker\"", ".kind == \"main\""),
+                Test("a name that starts with a prefix entry", worker,
+                    new JsonObject { ["message"] = "job", ["container_name"] = "/shop-worker-7", ["stream"] = "stdout" },
+                    output, ".module == \"worker\"", ".kind == \"main\""),
+                NoOutput("a name that is neither", worker,
+                    new JsonObject { ["message"] = "x", ["container_name"] = "/shop-cron-old", ["stream"] = "stdout" }, worker));
+
+            Run(folder =>
+            {
+                File.WriteAllText(Path.Combine(folder, "vector.json"), whole.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                return "test /w/vector.json";
+            }, composition.Configuration);
+        }
+
+
         // Isolation (#2118): each parsing is a program of its own in the file of its kind. In one product, a parsing Vector
         // cannot compile (an unbalanced brace) is a compile error of that one component, and once the agent has taken its
         // file out (the pruning of what reads a refused file) the rest validates; a parsing that aborts drops its own lines

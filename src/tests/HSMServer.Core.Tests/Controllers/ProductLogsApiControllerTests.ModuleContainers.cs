@@ -1,5 +1,7 @@
 using System.Linq;
 using System.Threading.Tasks;
+using HSMServer.Core.ProductLogs;
+using HSMServer.Core.TableOfChanges;
 using HSMServer.Mcp;
 using HSMServer.Model.ManagementApi;
 using HSMServer.Model.ManagementApi.ProductLogs;
@@ -9,7 +11,7 @@ using Xunit;
 namespace HSMServer.Core.Tests.Controllers
 {
     // The containers of a product's modules and the container categories of a type (#2118, server 3.46.18) over REST and
-    // MCP: written with the module table and the tree, answered by their reads, refused by field.
+    // MCP: written with the module table and the tree, answered by their reads (from 3.46.19 with their state), refused by field.
     public sealed partial class ProductLogsApiControllerTests
     {
         [Fact]
@@ -39,6 +41,45 @@ namespace HSMServer.Core.Tests.Controllers
             var table = tools.GetProductLogs(product.Id).ModuleFolders.ToArray();
             Assert.Equal(written, tools.SetProductLogModules(product.Id, table).ModuleContainers);
             Assert.Empty(tools.SetProductLogModules(product.Id, table, containers: []).ModuleContainers);
+        }
+
+        // From server 3.46.19 the module table's read answers each module that reads containers with its state: a module of
+        // the type with a container category (here without a host configuration: not sent, with the reason), a category
+        // without containers, and containers without a category.
+        [Fact]
+        public async Task ContainerModules_AreAnsweredWithTheirState_OverRestAndMcp()
+        {
+            var (product, type) = await WorldAsync();
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            var setup = InitiatorInfo.AsUser("setup");
+
+            Assert.True(_model.SetTypeModules(type,
+            [
+                new LogTypeModule { Name = "worker", Kinds = [new LogTypeKind { Name = "main", ReadsFrom = LogKindReadsFrom.Container }] },
+                new LogTypeModule { Name = "cache", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] },
+            ], [], null, setup).Success);
+            Assert.True(_model.SetProductType(product.Id, type, setup).Success);
+            Assert.True(_model.SetModuleFolders(product.Id, [], setup, containers:
+            [
+                new LogModuleContainer { Module = "worker", Name = "shop-worker-", Prefix = true },
+                new LogModuleContainer { Module = "db", Name = "shop-db" },
+            ]).Success);
+
+            var read = Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id)));
+
+            Assert.Equal(["worker", "cache", "db"], read.ContainerModules.Select(m => m.Module));
+            Assert.All(read.ContainerModules, m => Assert.Equal("notSent", m.State));
+
+            var worker = read.ContainerModules[0];
+            Assert.Equal(["shop-worker-"], worker.Containers.Select(c => c.Name));
+            var kind = Assert.Single(worker.Kinds);
+            Assert.Equal(("main", "container:worker/main", "type"), (kind.Kind, kind.SourceId, kind.Origin));
+
+            Assert.StartsWith("No containers are listed", read.ContainerModules[1].Detail);
+            Assert.Empty(read.ContainerModules[2].Kinds);
+            Assert.Contains("no container category", read.ContainerModules[2].Detail);
+
+            Assert.Equal(read.ContainerModules.Select(m => (m.Module, m.State, m.Detail)), tools.GetProductLogModules(product.Id).ContainerModules.Select(m => (m.Module, m.State, m.Detail)));
         }
 
         [Fact]

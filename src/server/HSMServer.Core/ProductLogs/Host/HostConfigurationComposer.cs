@@ -201,6 +201,9 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleFolder is { } module)
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
+                if (skipped is null && effective.ModuleContainer is { } containers)
+                    (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), stampId);
+
                 // Skipped, not dropped: it stays among the known sources, so an agent that gets them keeps its read positions.
                 // Without the positions the deletion rule takes a file both products have read as the own product's alone, and
                 // deletes it after the quiet period instead of the retention.
@@ -209,7 +212,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
-                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null));
+                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null,
+                    effective.ModuleContainer is not null));
 
                 if (skipped is not null)
                     continue;
@@ -483,6 +487,66 @@ namespace HSMServer.Core.ProductLogs.Host
                 return (null, module.Declared
                     ? $"The VRL module '{module.Module}' declared for its kind '{module.Kind}' cannot be generated: {ex.Message}"
                     : $"The parsing '{module.Parsing.Name}' cannot be generated: {ex.Message}");
+            }
+
+            var transforms = spec["transforms"]!.AsObject();
+
+            foreach (var component in chain.Components)
+                transforms[component.Id] = RemapSpec(component.Definition);
+
+            return (chain.OutputId, null);
+        }
+
+        /// <summary>
+        /// Why a container category's parsing has a start pattern that the hosts do not apply yet (#2118, server 3.46.19):
+        /// the Linux agents up to 0.18.17 refuse an unknown field on a <c>docker_logs</c> source (<c>deny_unknown_fields</c>),
+        /// so the source is composed without it and each line of a container is a record of its own.
+        /// </summary>
+        public const string ContainerStartPatternNotApplied =
+            "The parsing's start pattern is not applied to containers yet: each line of a container is a record of its own until a Linux agent that takes it (after 0.18.17).";
+
+        // A source the server generated from a module's containers and its type's container category (#2118, server
+        // 3.46.19; known by how it was made, never by its id). Vector's docker_logs includes containers by name prefix
+        // only, so when the product lists exact names the stamp drops every line of a container whose name (Vector's
+        // container_name, its leading '/' taken off) is neither one of them nor starts with a prefix entry: "shop-api" does
+        // not read "shop-api-2". The category's parsing with VRL runs as a program of its own between the stamp and the
+        // containers' chain, as a module folder's (LogVrlGenerator.ModuleParsing). Its start pattern is not sent
+        // (ContainerStartPatternNotApplied). Returns the component the pipeline takes the lines from, or the reason the
+        // source is skipped.
+        private static (string Output, string Skipped) AddModuleContainers(HostLogInput input, ModuleContainerSource containers, JsonObject spec, string parsingPrefix,
+            string stampId)
+        {
+            if (containers.ExactNames.Count > 0)
+            {
+                var stamp = spec["transforms"]![stampId]!.AsObject();
+                var kept = new List<string> { $"includes([{string.Join(", ", containers.ExactNames.Select(LogVrlGenerator.Str))}], hsm_c)" };
+
+                kept.AddRange(containers.Prefixes.Select(prefix => $"starts_with(hsm_c, {LogVrlGenerator.Str(prefix)})"));
+
+                try
+                {
+                    stamp["source"] = (string)stamp["source"] +
+                        $"hsm_c = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")\n" +
+                        $"if !({string.Join(" || ", kept)}) {{ abort }}\n";
+                }
+                catch (ArgumentException ex)
+                {
+                    return (null, $"The source cannot be generated: {ex.Message}");
+                }
+            }
+
+            if (containers.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
+                return (stampId, null);
+
+            VrlStage chain;
+
+            try
+            {
+                chain = LogVrlGenerator.ModuleParsing(input.Rules, stampId, parsingPrefix, input.ProductName, input.ProductType, containers.Module, containers.Kind, vrl);
+            }
+            catch (ArgumentException ex)
+            {
+                return (null, $"The parsing '{containers.Parsing.Name}' cannot be generated: {ex.Message}");
             }
 
             var transforms = spec["transforms"]!.AsObject();

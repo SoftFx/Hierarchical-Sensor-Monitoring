@@ -10,10 +10,11 @@ using Xunit;
 
 namespace HSMServer.Core.Tests.ProductLogs
 {
-    // The module containers of a product and the container categories of a type (#2118, server 3.46.18) are stored and
-    // written, and read by nothing yet: what a host reads is composed from the product's module folders and its type's file
-    // categories exactly as before. The golden file was composed by the server of 3.46.17 (commit 000fb1d84) from the same
-    // fixture with the same snapshot code.
+    // The module containers of a product and the container categories of a type (#2118, stored from server 3.46.18, read
+    // from 3.46.19): what a host reads from the product's module folders and its type's file categories is composed exactly
+    // as before, and each module with a container category and containers listed adds one docker_logs source. The golden
+    // file typed-product-module-folders was composed by the server of 3.46.17 (commit 000fb1d84) from the same fixture
+    // with the same snapshot code; typed-product-module-containers by 3.46.19.
     public sealed partial class HostLogConfigurationServiceTests
     {
         private const string ModuleFoldersGolden = "typed-product-module-folders.golden.json";
@@ -32,14 +33,69 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(File.ReadAllText(path).ReplaceLineEndings("\n"), snapshot);
         }
 
+        private const string ModuleContainersGolden = "typed-product-module-containers.golden.json";
+
         // The same product with containers listed for its modules and container categories in its type (one beside the
-        // file categories of a module with a folder, one alone in a module without one): every platform and answer is
-        // composed exactly as without them, the golden file of the server before them.
+        // file categories of a module with a folder, one beside a module's reported folder whose declared kind has the
+        // category's name, one alone in a module without a folder), from server 3.46.19: one docker_logs source per module is
+        // added, and every other file of every platform and answer is composed exactly as the server of 3.46.17 composed it
+        // (only pipeline.json changes, by the containers' chain), so the hosts keep the folder sources' versions and read
+        // positions. The new sources are pinned by a golden file of their own.
         [Fact]
-        public async Task ModuleContainersAndContainerCategories_ComposeNothingYet()
+        public async Task ModuleContainersAndContainerCategories_AddTheirSources_AndLeaveEveryOtherFileAsItWas()
         {
             var (logs, hosts) = CreateServices();
             var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            var before = Compositions(hosts, product);
+
+            Assert.Equal(File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n"), Snapshot(hosts, product, type));
+
+            AddModuleContainers(logs, type, product);
+
+            var snapshot = Snapshot(hosts, product, type);
+            var path = Path.Combine(GoldenFolder(), ModuleContainersGolden);
+
+            if (Environment.GetEnvironmentVariable("HSM_WRITE_PRODUCT_LOGS_GOLDEN") == "1")
+                File.WriteAllText(path, snapshot);
+
+            Assert.Equal(File.ReadAllText(path).ReplaceLineEndings("\n"), snapshot);
+
+            foreach (var (key, composition) in Compositions(hosts, product))
+            {
+                var old = before[key];
+
+                // Linux: one source per module with a category and containers; Windows: the same, skipped with the reason.
+                var added = composition.Sources.Where(s => s.ModuleContainer).ToList();
+                Assert.Equal(["container:api/out", "container:worker/audit", "container:db/out"], added.Select(s => s.SourceId));
+                Assert.All(added, s => Assert.Equal(key.Item1 == HostPlatform.Windows, s.Skipped is not null));
+                Assert.Equal(old.Sources, composition.Sources.Where(s => !s.ModuleContainer));
+                Assert.Equal(old.Outcome, composition.Outcome);
+
+                if (old.Configuration is null)
+                    continue;
+
+                foreach (var file in old.Configuration.Files.Where(f => !f.Name.EndsWith(HostConfigurationComposer.PipelineFile, StringComparison.Ordinal)))
+                    Assert.Equal(file.Spec.ToJsonString(), composition.Configuration.Files.Single(f => f.Name == file.Name).Spec.ToJsonString());
+            }
+        }
+
+        // Containers listed for modules whose type has no container category compose nothing: the 3.46.17 golden as it is.
+        [Fact]
+        public async Task ModuleContainers_WithoutAContainerCategory_ComposeNothing()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+
+            var containers = logs.SetModuleFolders(product.Id, [.. logs.GetProduct(product.Id).Value.Model.ModuleFolders.Where(r => !r.IsReported)], Admin,
+                containers: [new LogModuleContainer { Module = "api", Name = "shop-api" }, new LogModuleContainer { Module = "db", Name = "shop-db" }]);
+            Assert.True(containers.Success, containers.Message);
+
+            Assert.Equal(File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n"), Snapshot(hosts, product, type));
+        }
+
+        // Container categories in three modules of the type, containers for them on the product.
+        private static void AddModuleContainers(ProductLogsService logs, string type, HSMServer.Core.Model.ProductModel product)
+        {
             var current = logs.GetProductType(type).Value;
 
             var tree = logs.SetTypeModules(type,
@@ -59,8 +115,6 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ]);
             Assert.True(containers.Success, containers.Message);
             Assert.Equal(3, logs.GetProduct(product.Id).Value.Model.ModuleContainers.Count);
-
-            Assert.Equal(File.ReadAllText(Path.Combine(GoldenFolder(), ModuleFoldersGolden)).ReplaceLineEndings("\n"), Snapshot(hosts, product, type));
         }
 
         // A product with no logs in use (no type, no name beyond its own, no source, no folder) that gets containers for its
