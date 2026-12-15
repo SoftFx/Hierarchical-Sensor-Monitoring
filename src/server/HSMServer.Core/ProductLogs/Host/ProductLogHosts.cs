@@ -102,7 +102,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     : "The server cannot make this host's configuration now; the server's log says why.");
 
             var kept = StaysInEffect().IsMatch(said) || said.Contains("rolled back: ", StringComparison.Ordinal) ? KeepsPrevious : string.Empty;
-            var isCurrent = compositions.Any(c => c.Configuration?.IsVersion(report.Version) == true);
+            var isCurrent = compositions.Any(c => c.IsVersion(report.Version));
 
             switch (report.Kind)
             {

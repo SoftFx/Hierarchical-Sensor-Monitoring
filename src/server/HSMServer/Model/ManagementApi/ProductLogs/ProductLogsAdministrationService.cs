@@ -157,7 +157,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 // No value: the product has no type, or its type's row cannot be read.
                 var type = _model.GetProductType(view.Model.ProductType).Value;
                 var hosts = _hosts?.GetStates(productId);
-                var states = ModuleLogStates.Of(view.Model, type, hosts, hosts is null ? null : _hosts.GetProductHosts(hosts, view.Model.ModuleFolders));
+                var productHosts = hosts is null ? null : _hosts.GetProductHosts(hosts, view.Model.ModuleFolders);
+                var states = ModuleLogStates.Of(view.Model, type, hosts, productHosts);
+                var containerStates = ModuleLogStates.OfContainers(view.Model, type, hosts, productHosts);
 
                 return new ProductModuleLogsDto
                 {
@@ -173,17 +175,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         Host = s.Row.Host,
                         State = ProductLogsDtoMapper.ModuleStateName(s.State),
                         Detail = s.Detail,
-                        Kinds = [.. s.Kinds.Select(k => new ProductModuleKindDto
-                        {
-                            Kind = k.Kind,
-                            SourceId = k.SourceId,
-                            ComponentId = k.ComponentId,
-                            Skipped = k.Skipped,
-                            Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
-                            Origin = k.Declared ? "application" : "type",
-                            State = ProductLogsDtoMapper.ModuleStateName(k.State),
-                            Detail = k.Detail,
-                        })],
+                        Kinds = [.. s.Kinds.Select(KindDto)],
                         DeclaredKinds = [.. s.Row.DeclaredKinds.Select(k => new DeclaredLogKindDto
                         {
                             Name = k.Name,
@@ -195,8 +187,29 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         })],
                     })],
                     Containers = [.. view.Model.ModuleContainers.Select(ProductLogsDtoMapper.ToDto)],
+                    ContainerModules = [.. containerStates.Select(s => new ProductModuleContainersDto
+                    {
+                        Module = s.Module,
+                        Containers = [.. s.Containers.Select(ProductLogsDtoMapper.ToDto)],
+                        State = ProductLogsDtoMapper.ModuleStateName(s.State),
+                        Detail = s.Detail,
+                        Kinds = [.. s.Kinds.Select(KindDto)],
+                    })],
                 };
             }));
+
+        private static ProductModuleKindDto KindDto(ModuleKindState k) => new()
+        {
+            Kind = k.Kind,
+            SourceId = k.SourceId,
+            ComponentId = k.ComponentId,
+            Skipped = k.Skipped,
+            Hosts = [.. k.Hosts.Select(h => new ProductModuleKindHostDto { Host = h.Host, State = h.State, Detail = h.Detail })],
+            Origin = k.Declared ? "application" : "type",
+            State = ProductLogsDtoMapper.ModuleStateName(k.State),
+            Detail = k.Detail,
+            Note = k.Note,
+        };
 
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>
         public ManagementReadResult<ProductLogHostRulesDto> GetHostRules(Guid productId, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
@@ -325,7 +338,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
                     foreach (var host in states.Hosts)
                     {
-                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found : null;
+                        // The composition the host runs: with module containers for an agent that takes them (#2118, server 3.46.19).
+                        var composition = host.Platform is { } hostPlatform && states.Compositions.TryGetValue(hostPlatform, out var found) ? found.Of(host.Version) : null;
                         // Either version of the configuration (with or without knownSources, #2102) is the current one.
                         var current = states.IsCurrent(host);
 

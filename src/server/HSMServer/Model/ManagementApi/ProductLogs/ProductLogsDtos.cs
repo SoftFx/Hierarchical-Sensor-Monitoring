@@ -28,14 +28,15 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<string> DisabledTypeSourceIds { get; init; }
 
-        // What the product's hosts read: its own sources, its type's (unless switched off), the conventional ones and one
-        // per module folder and kind (#2118).
+        // What the product's hosts read: its own sources, its type's (unless switched off), the conventional ones, one per
+        // module folder and kind, and one per module whose containers its type's container category reads (#2118).
         public IReadOnlyList<EffectiveLogSourceDto> EffectiveSources { get; init; }
 
         // The module table (#2118): module to log folder.
         public IReadOnlyList<LogModuleFolderDto> ModuleFolders { get; init; }
 
-        // The containers of the product's modules (#2118, server 3.46.18); not read by the hosts until the next step.
+        // The containers of the product's modules (#2118, server 3.46.18), read from 3.46.19 through the container category
+        // of their module in the product's type.
         public IReadOnlyList<LogModuleContainerDto> ModuleContainers { get; init; }
 
         public long Revision { get; init; }
@@ -278,7 +279,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // "files" (the default: null or left out reads as it) or "container" (#2118, server 3.46.18): the module's
         // containers, named on each product (LogModuleContainerDto); at most one per module, listed after its file
-        // categories. Not read by the hosts until the next step.
+        // categories. Read from server 3.46.19: one docker_logs source per product that lists containers for the module.
         public string ReadsFrom { get; init; }
     }
 
@@ -391,9 +392,35 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<ProductModuleLogDto> Modules { get; init; }
 
-        // The containers of the product's modules (#2118, server 3.46.18), as stored; no state yet: not read by the hosts
-        // until the next step.
+        // The containers of the product's modules (#2118, server 3.46.18), as stored.
         public IReadOnlyList<LogModuleContainerDto> Containers { get; init; }
+
+        // Each module that reads containers (#2118, server 3.46.19) with its state: the modules of the type with a container
+        // category, then those the product lists containers for without one.
+        public IReadOnlyList<ProductModuleContainersDto> ContainerModules { get; init; }
+    }
+
+
+    /// <summary>
+    /// A module that reads containers (#2118, server 3.46.19): the containers the product lists for it and its container
+    /// category, read through one docker_logs source on the Linux hosts.
+    /// </summary>
+    public sealed record ProductModuleContainersDto
+    {
+        public string Module { get; init; }
+
+        // The containers the product lists for the module.
+        public IReadOnlyList<LogModuleContainerDto> Containers { get; init; }
+
+        // The values of a module row's state: notSent (the type has no container category of the module, the product lists
+        // no containers for it, every host is a Windows host, or the server sends it to no host), problem (a host refuses
+        // it or reports another state than ok), waiting (no host reports it yet), read.
+        public string State { get; init; }
+
+        public string Detail { get; init; }
+
+        // The module's container category (one, or none when the type has none), with its source and what each host reports.
+        public IReadOnlyList<ProductModuleKindDto> Kinds { get; init; }
     }
 
 
@@ -475,6 +502,10 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string State { get; init; }
 
         public string Detail { get; init; }
+
+        // What the server says of the kind whatever its state (#2118, server 3.46.19): on a container category whose parsing
+        // has a start pattern, that the hosts do not apply it to containers yet. Null when nothing.
+        public string Note { get; init; }
     }
 
 
@@ -767,6 +798,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public IReadOnlyList<ProductLogHostFileDto> Files { get; init; } = [];
 
         public IReadOnlyList<ProductLogHostSourceDto> Sources { get; init; } = [];
+
+        // The configuration served instead to the agents that take module containers (#2118, server 3.46.19: Linux agents
+        // from 0.18.18), with its own state, version, files and sources; null when the product has none or the platform is
+        // not Linux. The fields above are what every other agent gets.
+        public ProductLogHostPlatformDto ModuleContainers { get; init; }
     }
 
     public sealed record ProductLogHostFileDto

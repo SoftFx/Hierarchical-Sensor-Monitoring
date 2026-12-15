@@ -18,7 +18,23 @@ namespace HSMServer.Core.ProductLogs.Host
     /// still the product's, so the agents keep their read positions.
     /// </summary>
     public sealed record HostLogInput(Guid ProductId, string ProductName, string ProductType, LogTenant Tenant,
-        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules, IReadOnlyList<string> SwitchedOffSourceIds = null);
+        IReadOnlyList<EffectiveLogSource> Sources, LogRuleSet Rules, IReadOnlyList<string> SwitchedOffSourceIds = null)
+    {
+        /// <summary>
+        /// The sources of an agent that does not take module containers (#2118, server 3.46.19,
+        /// <see cref="HostConfiguration.TakesModuleContainers"/>): <see cref="Sources"/> without the module container
+        /// sources, enumerated as server 3.46.18 did; null when <see cref="Sources"/> holds none.
+        /// </summary>
+        public IReadOnlyList<EffectiveLogSource> SourcesForOlderAgents { get; init; }
+
+        /// <summary>
+        /// The components the configuration of the older agents has (its sources and its knownSources), for the one of the
+        /// agents that take module containers (#2118, server 3.46.19): each one this configuration does not run is among its
+        /// knownSources, so an agent upgraded to it keeps every read position it had, a folder source the module container
+        /// sources pushed past the cap included, and a downgrade or a removed container reads nothing twice.
+        /// </summary>
+        public IReadOnlyCollection<string> KnownToOlderAgents { get; init; }
+    }
 
 
     /// <summary>
@@ -175,6 +191,8 @@ namespace HSMServer.Core.ProductLogs.Host
             var files = new List<HostConfigurationFile>();
             var stamps = new List<(string Id, bool Containers)>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
+            var otherContainers = new List<(int File, int Entry, LogSource Source, string ComponentId, string StampId)>();
+            var moduleContainers = new List<(int File, int Entry, ModuleContainerSource Source, string Output)>();
 
             foreach (var effective in input.Sources)
             {
@@ -201,6 +219,9 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleFolder is { } module)
                     (output, skipped) = AddModuleFolder(input, module, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
+                if (skipped is null && effective.ModuleContainer is { } containers)
+                    (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), stampId);
+
                 // Skipped, not dropped: it stays among the known sources, so an agent that gets them keeps its read positions.
                 // Without the positions the deletion rule takes a file both products have read as the own product's alone, and
                 // deletes it after the quiet period instead of the retention.
@@ -209,14 +230,73 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 skipped ??= HostConfigurationSchema.CheckSpec(spec, platform);
 
-                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null));
+                // Every container source feeds one transform, which takes at most MaxComponents inputs: the module container
+                // sources past it are left out, the product's own and its type's (at most 201 together) never.
+                if (skipped is null && effective.ModuleContainer is { } past && stamps.Count(s => s.Containers) >= HostConfigurationSchema.MaxComponents)
+                    skipped = ModuleContainersPastInputs(past);
+
+                entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null,
+                    effective.ModuleContainer is not null));
 
                 if (skipped is not null)
                     continue;
 
+                if (effective.ModuleContainer is { } read)
+                    moduleContainers.Add((files.Count, entries.Count - 1, read, output));
+                else if (source.Kind == LogSourceKind.Containers)
+                    otherContainers.Add((files.Count, entries.Count - 1, source, componentId, stampId));
+
                 files.Add(new HostConfigurationFile(fileName, Hash(spec.ToJsonString()), spec));
                 stamps.Add((output, source.Kind == LogSourceKind.Containers));
             }
+
+            // A container belongs to one module (#2118, owner): what a module's containers source reads, no other container
+            // source of the product reads. Only the module sources composed here count, so nothing goes unread. An other
+            // source is never displaced: when leaving the modules' containers out would make it refused (its stamp past
+            // MaxVrlBytes), the module sources that asked it are not sent instead, with the reason, and the other source
+            // stays as it was, reading them; then the exclusions are worked out again without them.
+            var reading = moduleContainers.ToList();
+
+            while (true)
+            {
+                var patches = new List<(int File, JsonObject Spec)>();
+                (LogSource Source, List<ModuleContainerSource> Asked, string Problem)? refused = null;
+
+                foreach (var other in otherContainers)
+                {
+                    var spec = files[other.File].Spec.DeepClone().AsObject();
+                    var asked = LeaveModuleContainersOut(other.Source, [.. reading.Select(m => m.Source)], spec, other.ComponentId, other.StampId);
+
+                    if (asked.Count == 0)
+                        continue;
+
+                    if (HostConfigurationSchema.CheckSpec(spec, platform) is { } problem)
+                    {
+                        refused = (other.Source, asked, problem);
+                        break;
+                    }
+
+                    patches.Add((other.File, spec));
+                }
+
+                if (refused is not { } failed)
+                {
+                    foreach (var (file, spec) in patches)
+                        files[file] = files[file] with { Spec = spec, Version = Hash(spec.ToJsonString()) };
+
+                    break;
+                }
+
+                foreach (var module in reading.Where(m => failed.Asked.Contains(m.Source)).ToList())
+                {
+                    entries[module.Entry] = entries[module.Entry] with { Skipped = ModuleContainersNotLeftOut(module.Source, failed.Source.Id, failed.Problem) };
+                    files[module.File] = null;
+                    stamps.RemoveAll(s => s.Id == module.Output);
+                    reading.Remove(module);
+                }
+            }
+
+            files.RemoveAll(f => f is null);
 
             if (stamps.Count == 0)
                 return new HostComposition(HostCompositionOutcome.NothingToSend, null, $"No log source of the product can be read by a {PlatformName(platform)} agent." +
@@ -231,6 +311,12 @@ namespace HSMServer.Core.ProductLogs.Host
 
             foreach (var id in input.SwitchedOffSourceIds ?? [])
                 known.Add(naming.Id($"src-{KeyOf(id, keys, naming.MaxPlainKey)}"));
+
+            var rendered = entries.Where(e => e.Included).Select(e => e.ComponentId).ToHashSet(StringComparer.Ordinal);
+
+            foreach (var id in input.KnownToOlderAgents ?? [])
+                if (!rendered.Contains(id))
+                    known.Add(id);
 
             JsonObject pipeline;
 
@@ -492,6 +578,124 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return (chain.OutputId, null);
         }
+
+        /// <summary>
+        /// Why a container category's parsing has a start pattern that the hosts do not apply yet (#2118, server 3.46.19):
+        /// the Linux agents up to 0.18.17 refuse an unknown field on a <c>docker_logs</c> source (<c>deny_unknown_fields</c>),
+        /// so the source is composed without it and each line of a container is a record of its own.
+        /// </summary>
+        public const string ContainerStartPatternNotApplied =
+            "The parsing's start pattern is not applied to containers yet: each line of a container is a record of its own until a Linux agent that takes it (after 0.18.17).";
+
+        // A source the server generated from a module's containers and its type's container category (#2118, server
+        // 3.46.19; known by how it was made, never by its id). Vector's docker_logs includes containers by name prefix
+        // only, so when the product lists exact names the stamp drops every line of a container whose name (Vector's
+        // container_name, its leading '/' taken off) is neither one of them nor starts with a prefix entry: "shop-api" does
+        // not read "shop-api-2". The category's parsing with VRL runs as a program of its own between the stamp and the
+        // containers' chain, as a module folder's (LogVrlGenerator.ModuleParsing). Its start pattern is not sent
+        // (ContainerStartPatternNotApplied). Returns the component the pipeline takes the lines from, or the reason the
+        // source is skipped.
+        private static (string Output, string Skipped) AddModuleContainers(HostLogInput input, ModuleContainerSource containers, JsonObject spec, string parsingPrefix,
+            string stampId)
+        {
+            if (containers.ExactNames.Count > 0)
+            {
+                var stamp = spec["transforms"]![stampId]!.AsObject();
+                var kept = new List<string> { $"includes([{string.Join(", ", containers.ExactNames.Select(LogVrlGenerator.Str))}], hsm_c)" };
+
+                kept.AddRange(containers.Prefixes.Select(prefix => $"starts_with(hsm_c, {LogVrlGenerator.Str(prefix)})"));
+
+                try
+                {
+                    stamp["source"] = (string)stamp["source"] +
+                        $"hsm_c = replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")\n" +
+                        $"if !({string.Join(" || ", kept)}) {{ abort }}\n";
+                }
+                catch (ArgumentException ex)
+                {
+                    return (null, $"The source cannot be generated: {ex.Message}");
+                }
+            }
+
+            if (containers.Parsing is not { Vrl: { } vrl } || string.IsNullOrWhiteSpace(vrl))
+                return (stampId, null);
+
+            VrlStage chain;
+
+            try
+            {
+                chain = LogVrlGenerator.ModuleParsing(input.Rules, stampId, parsingPrefix, input.ProductName, input.ProductType, containers.Module, containers.Kind, vrl);
+            }
+            catch (ArgumentException ex)
+            {
+                return (null, $"The parsing '{containers.Parsing.Name}' cannot be generated: {ex.Message}");
+            }
+
+            var transforms = spec["transforms"]!.AsObject();
+
+            foreach (var component in chain.Components)
+                transforms[component.Id] = RemapSpec(component.Definition);
+
+            return (chain.OutputId, null);
+        }
+
+        // How a container source of a product leaves out the containers its modules read (#2118, server 3.46.19, owner: a
+        // container belongs to one module, its lines are stored once). Vector's exclude_containers matches a name by prefix, as
+        // include_containers does: a module's prefix entry is added to the source's excludeContainers, which leaves out exactly
+        // the containers the module reads; a module's exact name cannot be (it would leave out longer names too), so the source's
+        // stamp drops the lines of a container of exactly that name (container_name, its leading '/' taken off). Only what the
+        // source can read is added: a prefix entry that one of the source's names begins or that begins one of them, an exact
+        // name that begins with one of them.
+        // Returns the module sources whose containers it added (none: the spec is as it was).
+        private static List<ModuleContainerSource> LeaveModuleContainersOut(LogSource source, IReadOnlyList<ModuleContainerSource> modules, JsonObject spec,
+            string componentId, string stampId)
+        {
+            if (modules.Count == 0 || source.IncludeNames is not { Count: > 0 } include)
+                return [];
+
+            var excluded = source.ExcludeNames ?? [];
+            bool Reads(string name) => include.Any(i => name.StartsWith(i, StringComparison.Ordinal)) && !excluded.Any(x => name.StartsWith(x, StringComparison.Ordinal));
+
+            bool Overlaps(string prefix) => include.Any(i => prefix.StartsWith(i, StringComparison.Ordinal) || i.StartsWith(prefix, StringComparison.Ordinal)) &&
+                                            !excluded.Any(x => prefix.StartsWith(x, StringComparison.Ordinal));
+
+            var prefixes = modules.SelectMany(m => m.Prefixes).Where(Overlaps).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            var exact = modules.SelectMany(m => m.ExactNames).Where(Reads).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+
+            if (prefixes.Count == 0 && exact.Count == 0)
+                return [];
+
+            if (prefixes.Count > 0)
+            {
+                var definition = spec["sources"]![componentId]!.AsObject();
+                definition["excludeContainers"] = new JsonArray([.. excluded.Concat(prefixes).Distinct(StringComparer.Ordinal).Select(v => (JsonNode)v)]);
+            }
+
+            if (exact.Count > 0)
+            {
+                var stamp = spec["transforms"]![stampId]!.AsObject();
+                stamp["source"] = (string)stamp["source"] +
+                    $"if includes([{string.Join(", ", exact.Select(LogVrlGenerator.Str))}], replace(string(.container_name) ?? \"\", {LogVrlGenerator.Regex("^/")}, \"\")) {{ abort }}\n";
+            }
+
+            return [.. modules.Where(m => m.Prefixes.Any(prefixes.Contains) || m.ExactNames.Any(exact.Contains))];
+        }
+
+        /// <summary>
+        /// The start of the reason a module container source is not sent for a reason of its own (#2118, server 3.46.19):
+        /// the module's state is a problem with it, never a quiet "not sent" (<see cref="ModuleLogStates.OfContainers"/>).
+        /// </summary>
+        public const string ModuleContainersNotSent = "Not sent: the containers of the module '";
+
+        // Past the inputs of the containers' transform.
+        internal static string ModuleContainersPastInputs(ModuleContainerSource module) =>
+            $"{ModuleContainersNotSent}{module.Module}' (category '{module.Kind}') would be container source {HostConfigurationSchema.MaxComponents + 1} or later of the host " +
+            $"configuration, which reads at most {HostConfigurationSchema.MaxComponents} (the product's own, its type's and its modules' together): remove container sources.";
+
+        // Leaving them out of another source of the product would make that source refused: that source keeps reading them.
+        internal static string ModuleContainersNotLeftOut(ModuleContainerSource module, string otherSourceId, string problem) =>
+            $"{ModuleContainersNotSent}{module.Module}' (category '{module.Kind}') are read by the product's source '{otherSourceId}', and leaving them out of it " +
+            $"would make it refused ({problem}): that source keeps reading them, so the module's container source is not sent and no line is stored twice.";
 
         // The source and the remap that stamps its lines, as one file's spec.
         private static (JsonObject Spec, string Skipped) WithStamp(HostLogInput input, LogSource source, string componentId, string stampId, JsonObject definition,

@@ -39,11 +39,21 @@ namespace HSMServer.Core.ProductLogs.Host
     /// source). <see cref="Declared"/>: the module declared it through its collector (#2118 part 5c); otherwise it is a kind
     /// of the type's tree.
     /// </summary>
+    /// <see cref="Note"/>: what the server says of the kind whatever its state, such as a container category's start pattern
+    /// that is not applied yet (#2118, server 3.46.19); null when nothing.
     public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts,
-        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null);
+        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null, string Note = null);
 
 
     public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds);
+
+
+    /// <summary>
+    /// The state of a module that reads containers (#2118, server 3.46.19): the containers the product lists for it, and its
+    /// container category in the product's type (at most one, so <see cref="Kinds"/> holds one kind or none).
+    /// </summary>
+    public sealed record ModuleContainersState(string Module, IReadOnlyList<LogModuleContainer> Containers, ModuleLogState State, string Detail,
+        IReadOnlyList<ModuleKindState> Kinds);
 
 
     /// <summary>
@@ -239,6 +249,194 @@ namespace HSMServer.Core.ProductLogs.Host
                 }
 
                 result.Add(new ModuleFolderState(row, worst, detail, states));
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Why a container category is read by no Windows host (#2118, server 3.46.19): the Windows composition skips every
+        /// container source.
+        /// </summary>
+        public const string NoContainersOnWindows = "Not sent to Windows hosts: there are no containers on Windows agents; a container category is read by Linux agents only.";
+
+        /// <summary>
+        /// Why a module's containers are not read on a host whose agent does not take them (#2118, server 3.46.19,
+        /// <see cref="HostConfiguration.TakesModuleContainers"/>): it got the configuration without them.
+        /// </summary>
+        public static readonly string NeedsAgent =
+            $"needs Linux agent {HostConfiguration.ModuleContainersSinceLinux} or later: this host's agent is older and gets the configuration without the module's containers.";
+
+        /// <summary>Why a module's containers are not sent while no host of the product runs an agent that takes them.</summary>
+        public static readonly string SentToNewerAgentsOnly =
+            $"Sent only to Linux agents {HostConfiguration.ModuleContainersSinceLinux} or later; no host of the product has applied it yet.";
+
+        /// <summary>
+        /// Why the state of a module's containers on a host of another product's agent is not known (#2118, server 3.46.19):
+        /// such an agent reports its whole configuration only, and whether it reads a container another product claims
+        /// (claims.rs) is said per source in its own product's tree, which the server does not read for this product. A
+        /// later agent step reports it per source of the products it ships.
+        /// </summary>
+        public const string SharedHostNotKnown = "shipped by the agent of another product, which does not report this source on its own: whether it reads the containers is not known.";
+
+        /// <summary>
+        /// The state of each module that reads containers (#2118, server 3.46.19): each module of the product's type with a
+        /// container category (in the type's order), then each module the product lists containers for that has none (in the
+        /// product's order). A module whose category and containers are both there is read through one <c>docker_logs</c>
+        /// source on the Linux hosts (<see cref="ProductLogsService.ModuleContainerSources"/>) and has the state of that
+        /// source, by the rules of a module folder's kind: the composition for Linux, then what each host reports
+        /// (<c>Product logs/Sources/&lt;component&gt;</c>), then the agents of other products that ship it. Not sent, with the
+        /// reason, when the type has no container category of the module (or the product has no type), when the product lists
+        /// no containers for it, or when every host of the product is a Windows host.
+        /// </summary>
+        public static IReadOnlyList<ModuleContainersState> OfContainers(ProductLogs model, LogProductType type, HostLogStates hosts,
+            IReadOnlyList<ProductLogHost> productHosts = null)
+        {
+            var result = new List<ModuleContainersState>();
+
+            if (model is null)
+                return result;
+
+            var modules = (type?.Modules.Where(m => ProductLogsService.ContainerCategoryOf(type, m.Name) is not null).Select(m => m.Name) ?? [])
+                .Concat(model.ModuleContainers.Select(c => c.Module))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var overCap = ProductLogsService.ModuleSourcesOverCap(model, type);
+            // The composition of the agents that take module containers (#2118, server 3.46.19); the others get the one without.
+            var older = hosts?.Compositions.GetValueOrDefault(HostPlatform.Linux);
+            var composition = older?.ModuleContainers ?? older;
+
+            foreach (var module in modules)
+            {
+                var containers = model.ModuleContainers.Where(c => c.Module == module).ToList();
+                var kind = ProductLogsService.ContainerCategoryOf(type, module);
+
+                if (kind is null)
+                {
+                    result.Add(new ModuleContainersState(module, containers, ModuleLogState.NotSent, model.ProductType is null
+                        ? "The product has no type: a module's containers are read through a container category of the product's type."
+                        : type is null
+                            ? $"The product type '{model.ProductType}' cannot be read: nothing of the module is sent."
+                            : "Not sent: the product type has no container category for this module.", []));
+                    continue;
+                }
+
+                var sourceId = LogSource.ModuleContainerSourceId(module, kind.Name);
+                var parsing = kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
+                var note = parsing is { StartPattern: { Length: > 0 } } ? HostConfigurationComposer.ContainerStartPatternNotApplied : null;
+
+                if (containers.Count == 0)
+                {
+                    const string none = "No containers are listed for this module on the product: its container category reads nothing.";
+
+                    result.Add(new ModuleContainersState(module, containers, ModuleLogState.NotSent, none,
+                        [new ModuleKindState(kind.Name, sourceId, null, null, [], false, ModuleLogState.NotSent, none, note)]));
+                    continue;
+                }
+
+                var worst = ModuleLogState.Read;
+                string detail = null;
+                var reports = new List<ModuleKindHostState>();
+                var entry = composition?.Sources.FirstOrDefault(s => s.ModuleContainer && s.SourceId == sourceId);
+
+                void Note(ModuleLogState state, string text)
+                {
+                    if (state < worst)
+                    {
+                        worst = state;
+                        detail = text;
+                    }
+                }
+
+                if (overCap.Contains(sourceId))
+                    Note(ModuleLogState.NotSent, $"{kind.Name}: not sent, the product has more than {ProductLogsValidator.MaxKinds} module sources (one per module folder and kind, and one per module's containers).");
+                else if (composition is null || composition.Outcome != HostCompositionOutcome.Composed)
+                    Note(ModuleLogState.NotSent, composition?.Reason ?? "No host configuration is composed.");
+                else if (entry is null)
+                    Note(ModuleLogState.NotSent, $"{kind.Name}: not in the host configuration.");
+                else if (entry.Skipped is not null)
+                    // A module's containers left out of a composed configuration are never a quiet "not sent" (rule 8).
+                    Note(ModuleLogState.Problem, $"{kind.Name}: {entry.Skipped}");
+
+                if (entry is { Included: true })
+                {
+                    // Each host that ships the source is judged on its own, then the module takes the worst: one host that
+                    // reads it says nothing of another that has not reported it.
+                    var judged = 0;
+
+                    foreach (var host in (hosts?.Hosts ?? []).Where(h => h.Platform is null or HostPlatform.Linux))
+                    {
+                        var onNewer = composition.Configuration?.IsVersion(host.Version) == true;
+                        var onOlder = composition != older && older?.Configuration?.IsVersion(host.Version) == true;
+                        var said = host.Sources.Where(s => s.ComponentId == entry.ComponentId).ToList();
+
+                        if (onOlder)
+                        {
+                            // A host that applied the configuration without the module's containers runs an agent that does not take them.
+                            judged++;
+                            reports.Add(new ModuleKindHostState(host.Label, "needs agent", NeedsAgent));
+                            Note(ModuleLogState.Problem, $"{host.Label}: {kind.Name}: {NeedsAgent}");
+                        }
+                        else if (said.Count > 0)
+                        {
+                            judged++;
+
+                            foreach (var source in said)
+                            {
+                                reports.Add(new ModuleKindHostState(host.Label, source.State, source.Detail));
+
+                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
+                                    Note(ModuleLogState.Problem, $"{host.Label}: {kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
+                            }
+                        }
+                        else if (onNewer)
+                        {
+                            judged++;
+                            Note(ModuleLogState.Waiting, $"{host.Label}: {kind.Name}: the host runs the configuration and has not reported this source yet.");
+                        }
+                    }
+
+                    // An agent of another product reports its whole configuration only (part 6d): what it does with this source
+                    // is not known, whatever it says of the whole.
+                    foreach (var host in (productHosts ?? []).Where(h => h.Shared && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
+                    {
+                        var label = host.Host is null ? "" : $"{host.Host}: ";
+                        judged++;
+
+                        if (host.State == ProductLogHostState.Applied)
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not known", SharedHostNotKnown));
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotKnown}");
+                        }
+                        else if (host.State == ProductLogHostState.Waiting)
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: the agent of another product has not applied this product's configuration yet.");
+                        else if (host.RefusedFolders.Count > 0)
+                            // The refusal is of a folder: each file is refused alone, so it says nothing of the containers' source.
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: a folder of this product is not allowed there; this source is not confirmed yet.");
+                        else
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not applied", host.Text));
+                            Note(ModuleLogState.Problem, $"{label}{kind.Name}: {host.Text}");
+                        }
+                    }
+
+                    if (judged == 0)
+                    {
+                        var platforms = (hosts?.Hosts.Select(h => h.Platform) ?? []).Concat((productHosts ?? []).Select(h => h.Platform)).ToList();
+
+                        // Hosts there are, every one of them known to be a Windows host: none reads a container.
+                        if (platforms.Count > 0 && platforms.All(p => p == HostPlatform.Windows))
+                            Note(ModuleLogState.NotSent, NoContainersOnWindows);
+                        else if (composition != older)
+                            Note(ModuleLogState.NotSent, $"{kind.Name}: {SentToNewerAgentsOnly}");
+                        else
+                            Note(ModuleLogState.Waiting, $"{kind.Name}: no host reports it yet.");
+                    }
+                }
+
+                result.Add(new ModuleContainersState(module, containers, worst, detail,
+                    [new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, false, worst, detail, note)]));
             }
 
             return result;
