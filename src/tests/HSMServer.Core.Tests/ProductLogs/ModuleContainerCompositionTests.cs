@@ -393,6 +393,12 @@ namespace HSMServer.Core.Tests.ProductLogs
                     [.. Enumerable.Range(0, HostConfigurationSchema.MaxListedContainers + 1).Select(i => (JsonNode)new JsonObject { ["name"] = $"app-{i:D3}" })])),
                 ("a start pattern with a control character", s => s["sources"]!["ctr"]!["startPattern"] = "^a\tb"),
                 ("exact names only the helper writes", s => s["sources"]!["ctr"]!["excludeContainerNames"] = new JsonArray("app-api")),
+                // As the helper's serde refuses them (review of 5f0d60b4f, point 8).
+                ("leaving out for its own source", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["source"] = "ctr"),
+                ("leaveOut null", s => s["sources"]!["ctr"]!["leaveOut"] = null),
+                ("a module container's prefix null", s => s["sources"]!["ctr"]!["module"]!["containers"]![0]!["prefix"] = null),
+                ("a left-out container's prefix null", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["containers"]![0]!["prefix"] = null),
+                ("module containers null", s => s["sources"]!["ctr"]!["module"]!["containers"] = null),
             };
 
             foreach (var (name, change) in cases)

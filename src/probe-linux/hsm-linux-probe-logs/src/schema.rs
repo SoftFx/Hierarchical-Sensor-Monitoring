@@ -2722,6 +2722,17 @@ mod tests {
             ("an exact name that is not a container's", |s| {
                 s["sources"]["ctr"]["excludeContainerNames"] = json!(["\"]) { x } #"]);
             }),
+            // The server's mirror refuses these too (review of 5f0d60b4f, point 8).
+            ("leaveOut null", |s| s["sources"]["ctr"]["leaveOut"] = Value::Null),
+            ("a module container's prefix null", |s| {
+                s["sources"]["ctr"]["module"]["containers"][0]["prefix"] = Value::Null
+            }),
+            ("a left-out container's prefix null", |s| {
+                s["sources"]["ctr"]["leaveOut"][0]["containers"][0]["prefix"] = Value::Null
+            }),
+            ("module containers null", |s| {
+                s["sources"]["ctr"]["module"]["containers"] = Value::Null
+            }),
         ];
         for (name, change) in cases {
             let mut spec = module_containers();

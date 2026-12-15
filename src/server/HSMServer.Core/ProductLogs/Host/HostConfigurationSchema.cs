@@ -229,7 +229,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             foreach (var (id, node) in sources)
-                if ((platform == HostPlatform.Windows ? CheckWindowsSource($"source '{id}'", node as JsonObject) : CheckSource($"source '{id}'", node as JsonObject)) is { } bad)
+                if ((platform == HostPlatform.Windows ? CheckWindowsSource($"source '{id}'", node as JsonObject) : CheckSource($"source '{id}'", node as JsonObject, id)) is { } bad)
                     return bad;
 
             foreach (var (id, node) in transforms)
@@ -284,7 +284,7 @@ namespace HSMServer.Core.ProductLogs.Host
         }
 
 
-        private static string CheckSource(string what, JsonObject source)
+        private static string CheckSource(string what, JsonObject source, string id)
         {
             if (source is null)
                 return $"{what}: not an object";
@@ -361,7 +361,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     if (StartPatternProblem(what, source) is { } badDockerStart)
                         return badDockerStart;
 
-                    return ModuleContainersProblem(what, source, containers);
+                    return ModuleContainersProblem(what, source, containers, id);
 
                 default:
                     return $"{what}: unknown source type";
@@ -390,7 +390,8 @@ namespace HSMServer.Core.ProductLogs.Host
         // (the product's id, and per name whether it is a prefix and when the product listed it; the same names as
         // includeContainers, each once) and leaveOut (per module source of the product, the names this source leaves out
         // while that source is applied on the host).
-        private static string ModuleContainersProblem(string what, JsonObject source, IReadOnlyList<string> include)
+        // A field sent as null is refused where the helper's serde refuses it (a list or a boolean; review of 5f0d60b4f, point 8).
+        private static string ModuleContainersProblem(string what, JsonObject source, IReadOnlyList<string> include, string id)
         {
             if (source["module"] is { } moduleNode)
             {
@@ -407,7 +408,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 foreach (var item in listed)
                 {
-                    if (item is not JsonObject entry || Unknown(entry, "name", "prefix", "enteredAt") is not null || NotBoolean(entry, "prefix"))
+                    if (item is not JsonObject entry || Unknown(entry, "name", "prefix", "enteredAt") is not null || NotBoolean(entry, "prefix") || SentNull(entry, "prefix"))
                         return $"{what}: module.containers: an entry is not {{name, prefix, enteredAt}}";
 
                     if (CheckContainerName(Text(entry, "name")) is { } badName)
@@ -425,7 +426,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             if (source["leaveOut"] is null)
-                return null;
+                return SentNull(source, "leaveOut") ? $"{what}: leaveOut is null" : null;
 
             if (source["leaveOut"] is not JsonArray leaveOut || leaveOut.Count > MaxListedContainers)
                 return $"{what}: leaveOut: at most {MaxListedContainers} names";
@@ -440,12 +441,12 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (CheckId($"{what}: leaveOut.source", Text(entry, "source")) is { } badId)
                     return badId;
 
-                if (entry["containers"] is not JsonArray containers || containers.Count == 0)
+                if (entry["containers"] is not JsonArray containers || containers.Count == 0 || Text(entry, "source") == id)
                     return $"{what}: leaveOut names another source and at least one container";
 
                 foreach (var container in containers)
                 {
-                    if (container is not JsonObject named || Unknown(named, "name", "prefix") is not null || NotBoolean(named, "prefix"))
+                    if (container is not JsonObject named || Unknown(named, "name", "prefix") is not null || NotBoolean(named, "prefix") || SentNull(named, "prefix"))
                         return $"{what}: leaveOut: a container is not {{name, prefix}}";
 
                     if (CheckContainerName(Text(named, "name")) is { } badName)
@@ -889,6 +890,8 @@ namespace HSMServer.Core.ProductLogs.Host
         // Present and not true or false.
         private static bool NotBoolean(JsonObject node, string name) =>
             node[name] is { } value && value.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False);
+
+        private static bool SentNull(JsonObject node, string name) => node.TryGetPropertyValue(name, out var value) && value is null;
 
         private static string Unknown(JsonObject node, params string[] known) => node.Select(p => p.Key).FirstOrDefault(k => !known.Contains(k));
 
