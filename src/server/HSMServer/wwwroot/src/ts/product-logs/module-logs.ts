@@ -29,9 +29,9 @@
 import { DeclaredKind, failed, get, LogSource, ModuleContainer, ModuleKindHost, ModuleKindState, ModuleLog, PageData, Parsing, post, ProductHosts, ProductLogs, ProductModuleContainers, ProductModuleLogs, ProductType, SwitchedOffKind, TypeKind, TypeModule } from './api';
 import { clearErrors, reportFailure, showSummary } from './errors';
 import { button, byId, clear, el, noteRow, setText, show, whileSaving } from './dom';
-import { appMarker, NotInTheFirstVersion, notYet, notYetButton, notYetMark } from './placeholders';
+import { appMarker, notYet, notYetButton, notYetMark } from './placeholders';
 import { loadShippingHosts } from './shipping-hosts';
-import { DefaultModuleTitle, readsNode, readsOf, setByText, setByTitle, SourceGroup, SourceRow, SourceState, sourceGroups, sourceState } from './product-sources';
+import { DefaultModuleTitle, readsNode, setByText, setByTitle, SourceGroup, SourceRow, SourceState, sourceGroups, sourceState } from './product-sources';
 import { newSource, sourceCard } from './source-card';
 import { containerChip, ContainerEntry, defaultMark, EffectiveRule, entryOf, hereMark, kindBlock, matchSelect, pathNode, readsList } from './where';
 
@@ -132,19 +132,11 @@ function sourceStateOnTree(state: SourceState, refused: readonly string[]): HTML
         text: (StateNames[state.state] ?? state.state).toLowerCase(), attrs });
 }
 
-// The quiet mark of a kind that is a convention source of the product in "State of", on the type's tree.
-function sourceMarker(productName: string): HTMLElement {
-    return el('span', { className: 'pl-app-marker', text: 'source',
-        attrs: { title: `Read by HSM convention for ${productName}, without a setting: read-only.` } });
-}
-
-// The quiet mark of a category the owner reads through a source (journal units, containers, a folder): "source" on a
-// type, "on this product" on a product without a type.
-function ownMarker(productOwner: boolean): HTMLElement {
-    return el('span', { className: 'pl-app-marker', text: productOwner ? 'on this product' : 'source',
-        attrs: { title: productOwner
-            ? 'A category of this product: it has no product type, so it owns what it reads. Make a type from it to share them.'
-            : 'A category of the type that reads journal units, containers or a folder on the hosts of every product of the type.' } });
+// The quiet mark of a category a product without a type reads through a source of its own (journal units, containers, a
+// folder). A type's sources outside its modules are not on the tree: they are under "Advanced settings" (#2118, mockup v3).
+function ownMarker(): HTMLElement {
+    return el('span', { className: 'pl-app-marker', text: 'on this product',
+        attrs: { title: 'A category of this product: it has no product type, so it owns what it reads. Make a type from it to share them.' } });
 }
 
 // A read-only value of a category's card, as the prototype's two-column form draws it: monospace for a name or a path.
@@ -351,26 +343,17 @@ function moduleHeader(name: string, ...rest: (Node | null)[]): HTMLElement {
         ...rest);
 }
 
-// The parts of the type's tree that come later: Windows events (deferred by the owner past the first version), drawn as a
-// module of the tree, and the modules only a product has.
-function typePlaceholders(): HTMLElement {
-    const windowsEvents = notYet('li', 'Will read the Windows event log of the hosts. The owner deferred it past the first version.', 'pl-not-yet-node',
-        el('div', { className: 'pl-tree-module' },
-            el('i', { className: 'fa-brands fa-windows', attrs: { 'aria-hidden': 'true' } }),
-            el('span', { text: 'Windows events' }), ' ', notYetMark(NotInTheFirstVersion)),
-        el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' },
-            el('li', { className: 'pl-tree-kind' }, el('span', { text: 'system' }), ' ', notYetMark('example'))));
+// The last line of the tree (mockup v3): system logs (the journal, /var/log, Windows events) belong to the computer, not
+// to a product type; they will be set there.
+function computerLogsLine(): HTMLElement {
+    const mark = notYetMark('set on the computer, later');
+    mark.classList.add('ms-auto');
 
-    const onlyOnAProduct = notYet('div', 'Will list the modules a product of the type reports or has entered on its page that this tree does not hold, '
-        + 'for the product chosen in "State of".', 'pl-tree-module fw-normal pl-not-yet-node',
-        el('i', { className: 'fa-regular fa-folder-open', attrs: { 'aria-hidden': 'true' } }),
-        el('span', { text: 'Modules only on a product' }), ' ', notYetMark());
-    // A type's placeholder: a product without a type has its own categories (hidden for one, openProductAnswer).
-    onlyOnAProduct.id = 'plKindOnlyOnProduct';
+    const line = notYet('div', 'System logs (the journal, /var/log, Windows events) will be set on the computer, not on a product type.',
+        'pl-tree-module fw-normal pl-not-yet-node', el('span', { text: 'Computer logs' }), mark);
+    line.id = 'plKindComputerLogs';
 
-    return el('div', { attrs: { id: 'plKindNotYet' } },
-        el('ul', { className: 'list-unstyled mb-0' }, windowsEvents),
-        onlyOnAProduct);
+    return line;
 }
 
 export function initModuleLogs(data: PageData): ModuleLogsTabs {
@@ -800,8 +783,9 @@ function initProductTab(data: PageData): () => Promise<void> {
     }
 
     // The conventional folder is a module folder too (the prototype's): one row under the product's default module, named
-    // after the product. What else the product reads (journal units, containers, folders) is a category of its type, or of
-    // the product when it has none, on "Logs of a type" (owner, 2026-12-13).
+    // after the product. The containers convention is a row too, but only when it reads something: the Linux agent reads
+    // no container it is not given by name, so without names it reads nothing and is shown nowhere (mockup v3). What else
+    // the product reads is a category of its type, or of the product when it has none, on "Logs of a type".
     function renderSources(): void {
         clear(sourceBody);
 
@@ -813,17 +797,23 @@ function initProductTab(data: PageData): () => Promise<void> {
             return;
         }
 
-        const root = groups?.flatMap(g => g.rows).find(r => r.id === 'convention:root');
+        const conventions = (groups ?? []).flatMap(g => g.rows)
+            .filter(r => r.id === 'convention:root' || (r.id === 'convention:containers' && readsContainers(r.source)));
 
-        if (!root)
-            return;
+        for (const row of conventions)
+            sourceBody.appendChild(el('tr', { attrs: { 'data-pl-source': row.id, 'data-pl-source-module': answer.productName } },
+                el('td', { className: 'pl-source-module', text: answer.productName, attrs: { title: DefaultModuleTitle } }),
+                el('td', { className: 'pl-source-cell' }, el('span', { className: 'pl-source-kind', text: row.kind }), ' ', readsNode(row.source), ' ',
+                    defaultMark(null, setByText(row)), el('span', { className: 'visually-hidden', text: setByTitle(row, answer!.productType) })),
+                sourceStateCell(row.state, refused),
+                el('td')));
+    }
 
-        sourceBody.appendChild(el('tr', { attrs: { 'data-pl-source': root.id, 'data-pl-source-module': answer.productName } },
-            el('td', { className: 'pl-source-module', text: answer.productName, attrs: { title: DefaultModuleTitle } }),
-            el('td', { className: 'pl-source-cell' }, el('span', { className: 'pl-source-kind', text: root.kind }), ' ', readsNode(root.source), ' ',
-                defaultMark(null, setByText(root)), el('span', { className: 'visually-hidden', text: setByTitle(root, answer.productType) })),
-            sourceStateCell(root.state, refused),
-            el('td')));
+    // The containers convention reads something only when it is on and names containers (HostConfigurationComposer).
+    function readsContainers(source: LogSource): boolean {
+        const names = source['includeNames'];
+
+        return source.enabled !== false && Array.isArray(names) && names.length > 0;
     }
 
     function renderType(type: string | null): void {
@@ -1002,7 +992,6 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const summary = byId('plKindSummary');
     const editor = byId('plKind');
     const declaredView = byId('plKindDeclared');
-    const sourceView = byId('plKindSource');
     const newModuleBox = byId('plKindNewModuleBox');
     const newModuleToggle = byId('plKindAddModuleToggle');
     const saveBar = byId('plKindSaveBar');
@@ -1035,10 +1024,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
     const makeTypeToggle = byId('plKindMakeTypeToggle');
     const makeTypeName = byId<HTMLInputElement>('plKindMakeTypeName');
     const moveNotice = byId('plKindMoveNotice');
+    const outsideModules = byId('plKindOutsideModules');
+    const addSource = byId('plKindAddSource');
     let type: ProductType | null = null;
     // A product without a type open on the tab (picked under "Products without a type"): it owns what it reads.
     let ownerProduct: ProductLogs | null = null;
-    // The owner's sources in the draft: the type's sources, or the product's own sources but its convention entries.
+    // The sources of a product without a type in the draft, but its convention entries. A type's sources outside its
+    // modules (old data) are not edited here: they are under "Advanced settings" (mockup v3).
     let ownSources: LogSource[] = [];
     let selectedOwn: number | null = null;
     let treeDirty = false;
@@ -1062,19 +1054,15 @@ function initTypeTab(data: PageData): () => Promise<void> {
     let declared: Map<string, Map<string, DeclaredOnType>> = new Map();
     // The declared kinds switched off on the type (#2118 part 5e), in the draft: Save writes them with the tree.
     let switchedOff: SwitchedOffKind[] = [];
-    // The effective sources of the product chosen in "State of", by module (owner, 2026-12-12), and the one open in the card.
-    let sources: SourceGroup[] = [];
-    let sourcesOf: { id: string; name: string } | null = null;
     // Why the host configuration of the product in "State of" is refused, per platform (refusedReasons).
     let refused: string[] = [];
-    let selectedSource: string | null = null;
     let filled = false;
     let appliedRead = 0;
     // The type the tab shows or is opening: a change of the select to it again (one a script makes) opens nothing.
     let shownType: string | null = null;
 
     // Drawn once: they do not depend on the type.
-    byId('plKindNotYetBox').appendChild(typePlaceholders());
+    byId('plKindNotYetBox').appendChild(computerLogsLine());
     byId('plKindCounters').appendChild(countersPlaceholder());
 
     // The tree changed (true), or nothing is unsaved any more (false).
@@ -1094,20 +1082,15 @@ function initTypeTab(data: PageData): () => Promise<void> {
         showSaveBar();
     }
 
-    // Save writes the type's tree and the owner's sources. The bar (Save, "Applied on") shows with a category open in an
-    // editable card, and otherwise (nothing chosen, a convention's read-only card) only while something unsaved needs it.
+    // Save writes the type's tree, or the sources of a product without a type. The bar (Save, "Applied on") shows with a
+    // category open in an editable card, and otherwise only while something unsaved needs it.
     function showSaveBar(): void {
-        const editable = !selectedSource && (currentKind() !== null || selectedDeclared !== null || selectedOwn !== null);
+        const editable = currentKind() !== null || selectedDeclared !== null || selectedOwn !== null;
         show(saveBar, editable || isDirty());
     }
 
     function isDirty(): boolean {
         return treeDirty || sourcesDirty;
-    }
-
-    // The tab shows a product without a type.
-    function productOwner(): boolean {
-        return ownerProduct !== null;
     }
 
     // The state of an owner's source for the product in "State of": a new one is not saved yet.
@@ -1136,7 +1119,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     function addOwnSource(module: string, kind: string = 'journal'): void {
         ownSources.push(newSource(kind, module));
         markSourcesDirty();
-        pick(null, null, null, ownSources.length - 1);
+        pick(null, null, ownSources.length - 1);
     }
 
     function currentKind(): TypeKind | null {
@@ -1165,37 +1148,22 @@ function initTypeTab(data: PageData): () => Promise<void> {
         return modules.some(m => m.name === moduleName && m.kinds.some(k => k.name === kindName && !readsContainer(k)));
     }
 
-    function pick(next: { module: number; kind: number } | null, nextDeclared: { module: string; kind: string } | null = null, nextSource: string | null = null,
-        nextOwn: number | null = null): void {
+    function pick(next: { module: number; kind: number } | null, nextDeclared: { module: string; kind: string } | null = null, nextOwn: number | null = null): void {
         selected = next;
         selectedDeclared = nextDeclared;
-        selectedSource = nextSource;
         selectedOwn = nextOwn;
         renderAll();
     }
 
-    // A category of the owner that reads a source: editable in its card, with one state for the product in "State of".
+    // A category of a product without a type that reads a source: editable in its card, with one state.
     function ownKindRow(index: number, marked: boolean): HTMLElement {
         const source = ownSources[index];
         const kind = source.logKind?.trim() || '(new category)';
 
         return el('li', { className: `pl-tree-kind${selectedOwn === index ? ' pl-selected' : ''}`, attrs: { 'data-pl-own-kind': source.logKind ?? '', ...(source.id ? { 'data-pl-source': source.id } : {}) } },
-            button(kind, 'pl-tree-pick', () => pick(null, null, null, index)),
-            marked ? ownMarker(productOwner()) : null,
+            button(kind, 'pl-tree-pick', () => pick(null, null, index)),
+            marked ? ownMarker() : null,
             sourceStateOnTree(ownState(source), refused));
-    }
-
-    // A kind that is a source of the product in "State of": read-only, with one state. It is quietly marked "source" where
-    // it sits among the type's own kinds; a module of sources only carries the mark once, on its header.
-    function sourceKindRow(row: SourceRow, marked: boolean): HTMLElement {
-        return el('li', { className: `pl-tree-kind${selectedSource === row.id ? ' pl-selected' : ''}`, attrs: { 'data-pl-source-kind': row.kind, 'data-pl-source': row.id } },
-            button(row.kind, 'pl-tree-pick', () => pick(null, null, row.id)),
-            marked ? sourceMarker(sourcesOf?.name ?? 'the product') : null,
-            sourceStateOnTree(row.state, refused));
-    }
-
-    function sourceRows(): SourceRow[] {
-        return sources.flatMap(g => g.rows);
     }
 
     // A category an application declares, on the tree: quietly marked "app", with one state: "overridden" where a category
@@ -1222,18 +1190,16 @@ function initTypeTab(data: PageData): () => Promise<void> {
     function renderTree(): void {
         clear(modulesList);
 
-        if (modules.length === 0 && declared.size === 0 && sources.length === 0 && ownSources.length === 0)
+        if (modules.length === 0 && declared.size === 0 && ownSources.length === 0)
             modulesList.appendChild(el('li', { className: 'pl-tree-note', text: 'No module yet.' }));
 
         modules.forEach((module, m) => {
             const state = states.get(module.name);
             const kinds = el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' });
             const declaredHere = [...declared.get(module.name)?.values() ?? []];
-            const sourcesHere = sources.find(g => !g.defaultModule && g.module === module.name)?.rows ?? [];
-
             const ownHere = ownGroups().get(module.name) ?? [];
 
-            if (module.kinds.length === 0 && declaredHere.length === 0 && sourcesHere.length === 0 && ownHere.length === 0)
+            if (module.kinds.length === 0 && declaredHere.length === 0 && ownHere.length === 0)
                 kinds.appendChild(el('li', { className: 'pl-tree-note', text: 'No categories, not read' }));
 
             module.kinds.forEach((kind, k) => {
@@ -1256,11 +1222,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             for (const kind of declaredHere)
                 kinds.appendChild(applicationKindRow(module.name, kind));
 
-            // The sources of the product in "State of" that name this module.
-            for (const row of sourcesHere)
-                kinds.appendChild(sourceKindRow(row, true));
-
-            // The owner's sources that name this module.
+            // The sources of a product without a type that name this module.
             for (const index of ownHere)
                 kinds.appendChild(ownKindRow(index, true));
 
@@ -1292,7 +1254,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' }, ...[...moduleKinds.values()].map(kind => applicationKindRow(moduleName, kind)))));
         }
 
-        // The modules of the owner's sources the tree has not drawn above, each with "+ category" for another source.
+        // The modules of a typeless product's sources the tree has not drawn above, each with "+ category" for another source.
         for (const [moduleName, indexes] of ownGroups()) {
             if (modules.some(m => m.name === moduleName))
                 continue;
@@ -1301,19 +1263,12 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 () => addOwnSource(moduleName, ownSources[indexes[0]]?.kind ?? 'journal'), 'Add a category that reads a source to this module');
 
             modulesList.appendChild(el('li', { attrs: { 'data-pl-own-module': moduleName } },
-                moduleHeader(moduleName || '(new module)', ownMarker(productOwner()), el('span', { className: 'pl-tree-actions' }, addSource)),
+                moduleHeader(moduleName || '(new module)', ownMarker(), el('span', { className: 'pl-tree-actions' }, addSource)),
                 el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' }, ...indexes.map(index => ownKindRow(index, false)))));
         }
 
-        // The conventions of the product (its default module), read-only.
-        for (const group of sources) {
-            if (!group.defaultModule && modules.some(m => m.name === group.module))
-                continue;
-
-            modulesList.appendChild(el('li', { attrs: { 'data-pl-source-module': group.module, ...(group.defaultModule ? { title: DefaultModuleTitle } : {}) } },
-                moduleHeader(group.module, sourceMarker(sourcesOf?.name ?? 'the product')),
-                el('ul', { className: 'list-unstyled mb-0 pl-tree-kinds' }, ...group.rows.map(row => sourceKindRow(row, false)))));
-        }
+        // The product's conventions (the conventional folder, the containers convention) are not on the tree (mockup v3): the
+        // conventional folder is a row of "Logs of a product".
 
         // The switched-off kinds not drawn above: no product shown declares them now (the module may declare them later), or
         // the tree has a kind of the name, which wins anyway. Each can be switched on again.
@@ -1423,32 +1378,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
                 : applicationKindActions(overridden, off, () => override(moduleName, kind), () => toggleSwitchedOff(moduleName, kind.name)));
     }
 
-    // The card of a source of the product in "State of": read-only, what it reads in the prototype's two-column form, who
-    // set it, its state, and the link to where it is changed.
-    function renderSource(row: SourceRow): void {
-        const group = sources.find(g => g.rows.includes(row));
-        const reads = readsOf(row.source);
-        const product = sourcesOf;
-
-        clear(sourceView);
-        sourceView.setAttribute('data-pl-source-card', row.id);
-        sourceView.append(
-            el('div', { className: 'd-flex align-items-baseline justify-content-between gap-2 mb-2' },
-                el('h6', { className: 'mb-0 pl-card-title' }, group?.module ?? '', el('span', { className: 'text-body-secondary fw-normal', text: ' / ' }), row.kind)),
-            el('div', { className: 'row g-2' },
-                readOnlyField('Category (kind)', row.kind),
-                readOnlyField(reads.label, readsNode(row.source, Infinity))),
-            el('div', { className: 'row g-2 mt-0' },
-                readOnlyField('Source', row.source.kind, false),
-                readOnlyField('Set by', `${setByText(row)}${row.from === 'type' ? ` (type ${type?.name ?? ''})` : ''}`, false)),
-            el('hr', { className: 'my-3' }),
-            el('div', { className: 'd-flex align-items-baseline gap-2 mb-1', attrs: { 'data-pl-source-state': row.state.state } },
-                el('span', { className: 'pl-label mb-0', text: product ? `State on ${product.name}` : 'State' }),
-                stateText(row.state.state, row.state.detail, refused)),
-            row.state.detail ? el('div', { className: 'pl-muted pl-small text-break mb-2', text: row.state.detail }) : null);
-    }
-
-    // The card of an owner's source: edited in the draft; Save writes it with the owner's other sources.
+    // The card of a typeless product's source: edited in the draft; Save writes it with the product's other sources.
     function renderOwn(index: number): void {
         const source = ownSources[index];
         const state = ownState(source);
@@ -1481,25 +1411,17 @@ function initTypeTab(data: PageData): () => Promise<void> {
     function renderEditor(): void {
         const kind = currentKind();
         const declaredKind = !kind && selectedDeclared ? declared.get(selectedDeclared.module)?.get(selectedDeclared.kind) ?? null : null;
-        const sourceRow = !kind && !declaredKind && selectedSource !== null ? sourceRows().find(r => r.id === selectedSource) ?? null : null;
-        const own = !kind && !declaredKind && !sourceRow && selectedOwn !== null && ownSources[selectedOwn] ? selectedOwn : null;
+        const own = !kind && !declaredKind && selectedOwn !== null && ownSources[selectedOwn] ? selectedOwn : null;
 
         if (!declaredKind)
             selectedDeclared = null;
 
-        if (!sourceRow)
-            selectedSource = null;
-
         selectedOwn = own;
         show(editor, !!kind);
         show(declaredView, !!declaredKind);
-        show(sourceView, !!sourceRow);
         show(ownView, own !== null);
-        show(emptyNote, !kind && !declaredKind && !sourceRow && own === null);
+        show(emptyNote, !kind && !declaredKind && own === null);
         showSaveBar();
-
-        if (sourceRow)
-            renderSource(sourceRow);
 
         if (own !== null)
             renderOwn(own);
@@ -1803,9 +1725,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         return (ownerProduct?.sources ?? []).filter(source => source.id === 'convention:root' || source.id === 'convention:containers');
     }
 
-    // The tree, with the parsings some kind chose (a parsing no kind chooses is dropped) and the switched-off kinds; then
-    // the owner's sources: a type's through SetProductTypeSources at the revision the tree's write left, a product's through
-    // SetProductSources (its convention entries first, unchanged).
+    // The tree, with the parsings some kind chose (a parsing no kind chooses is dropped) and the switched-off kinds; or the
+    // sources of a product without a type, through SetProductSources (its convention entries first, unchanged). A type's
+    // sources outside its modules are not written here: they are edited under "Advanced settings".
     byId('plKindSave').addEventListener('click', () => void whileSaving([tree, card], async () => {
         if (type && treeDirty) {
             const used = new Set(modules.flatMap(m => m.kinds.map(k => k.parsing)).filter(p => !!p));
@@ -1831,34 +1753,21 @@ function initTypeTab(data: PageData): () => Promise<void> {
             prefilled = new Set();
         }
 
-        if (sourcesDirty) {
+        if (sourcesDirty && ownerProduct) {
             const written = ownSources.map(source => ({ ...source, module: source.module?.trim() ?? '', logKind: source.logKind?.trim() ?? '' }));
+            const result = await post<ProductLogs>('SetProductSources', { productId: ownerProduct.productId }, {
+                sources: [...conventionEntries(), ...written],
+                disabledTypeSourceIds: ownerProduct.disabledTypeSourceIds ?? [],
+                expectedRevision: ownerProduct.revision,
+            });
 
-            if (type) {
-                const result = await post<ProductType>('SetProductTypeSources', { name: type.name }, { sources: written, expectedRevision: type.revision });
-
-                if (failed(result)) {
-                    reportFailure([tree, ownView], result, summary);
-                    return;
-                }
-
-                type = result.data;
-            }
-            else if (ownerProduct) {
-                const result = await post<ProductLogs>('SetProductSources', { productId: ownerProduct.productId }, {
-                    sources: [...conventionEntries(), ...written],
-                    disabledTypeSourceIds: ownerProduct.disabledTypeSourceIds ?? [],
-                    expectedRevision: ownerProduct.revision,
-                });
-
-                if (failed(result)) {
-                    reportFailure([tree, ownView], result, summary);
-                    return;
-                }
-
-                openProductAnswer(result.data);
+            if (failed(result)) {
+                reportFailure([tree, ownView], result, summary);
                 return;
             }
+
+            openProductAnswer(result.data);
+            return;
         }
 
         if (type)
@@ -1874,17 +1783,17 @@ function initTypeTab(data: PageData): () => Promise<void> {
         parsings = (next.parsings ?? []).map(p => ({ ...p }));
         switchedOff = (next.switchedOffKinds ?? []).map(k => ({ ...k }));
         ownerProduct = null;
-        ownSources = (next.sources ?? []).map(source => ({ ...source }));
+        ownSources = [];
         selected = null;
         selectedDeclared = null;
-        selectedSource = null;
         selectedOwn = null;
         show(summary, false);
         markDirty(false);
         setText(typeBadge, `Product type \u00b7 ${plural(next.productIds.length, 'product')}`);
         show(typeBadge, true);
         show(productBox, false);
-        show(byId('plKindOnlyOnProduct'), true);
+        show(addSource, false);
+        renderOutsideModules(next);
         showNewModule(false);
         stateOf.disabled = false;
 
@@ -1894,6 +1803,25 @@ function initTypeTab(data: PageData): () => Promise<void> {
         void loadStates();
         void loadApplied();
         renderAll();
+    }
+
+    // A type's sources outside its modules (old data: journal units, folders, containers the type read before modules held
+    // them) are not on the tree (mockup v3). They are named under the tree and edited under "Advanced settings" (the Sources
+    // section of the Product types tab).
+    function renderOutsideModules(next: ProductType | null): void {
+        const outside = next?.sources ?? [];
+        clear(outsideModules);
+        show(outsideModules, !!next && outside.length > 0);
+
+        if (!next || outside.length === 0)
+            return;
+
+        const named = outside.slice(0, MaxWhere).map(source => `${source.module || '-'} / ${source.logKind || source.kind}`).join(', ')
+            + (outside.length > MaxWhere ? ` and ${outside.length - MaxWhere} more` : '');
+        outsideModules.append(`The type also reads ${plural(outside.length, 'source')} outside its modules (${named}): see `,
+            el('a', { className: 'pl-small-link', text: 'Advanced settings', attrs: {
+                href: `/ProductLogs?tab=types&type=${encodeURIComponent(next.name)}&section=sources`, 'data-pl-outside-link': '' } }),
+            '.');
     }
 
     // "Applied on N of M products": the products of the type whose every host that ships their logs runs the configuration
@@ -1930,8 +1858,6 @@ function initTypeTab(data: PageData): () => Promise<void> {
         states = new Map();
         stateModules = null;
         declared = new Map();
-        sources = [];
-        sourcesOf = null;
         refused = [];
         stateProduct = null;
         stateHosts = null;
@@ -1956,12 +1882,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             const [hosts, product] = sourcesAnswer;
             stateHosts = failed(hosts) ? null : hosts.data;
             stateProduct = product.data;
-            // Only the conventions are drawn from the product's sources: the owner's are the draft's.
-            sources = sourceGroups(product.data, stateHosts)
-                .map(group => ({ ...group, rows: group.rows.filter(row => row.from === 'convention') }))
-                .filter(group => group.rows.length > 0);
             refused = refusedReasons(stateHosts);
-            sourcesOf = { id: product.data.productId, name: product.data.productName };
             showMoveNotice(product.data);
         }
 
@@ -2022,7 +1943,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         setText(byId('plKindMoveNoticeText'), `${product.productName} still has ${plural(own.length, 'source')} of its own `
             + `(${own.map(source => `${source.module ?? ''} / ${source.logKind ?? source.kind}`).join(', ')}). `
-            + `Its hosts still read them; move them into the type ${type.name} to edit them here.`);
+            + `Its hosts still read them; move them into the type ${type.name}, where they are edited under Advanced settings.`);
         moveNotice.setAttribute('data-pl-move-product', product.productId);
         show(moveNotice, true);
     }
@@ -2060,7 +1981,6 @@ function initTypeTab(data: PageData): () => Promise<void> {
         ownSources = (product.sources ?? []).filter(source => source.id !== 'convention:root' && source.id !== 'convention:containers').map(source => ({ ...source }));
         selected = null;
         selectedDeclared = null;
-        selectedSource = null;
         selectedOwn = null;
         show(summary, false);
         markDirty(false);
@@ -2069,7 +1989,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
         show(productBox, true);
         show(makeTypeBox, false);
         show(makeTypeToggle, true);
-        show(byId('plKindOnlyOnProduct'), false);
+        show(addSource, true);
+        renderOutsideModules(null);
         showNewModule(false);
         show(newModuleToggle, false);
         setText(applied, '');
@@ -2133,14 +2054,12 @@ function initTypeTab(data: PageData): () => Promise<void> {
             modules = [];
             parsings = [];
             switchedOff = [];
-            sources = [];
-            sourcesOf = null;
             selected = null;
             selectedDeclared = null;
-            selectedSource = null;
             selectedOwn = null;
             show(typeBadge, false);
             show(moveNotice, false);
+            renderOutsideModules(null);
             renderAll();
             return;
         }
@@ -2227,8 +2146,9 @@ function initTypeTab(data: PageData): () => Promise<void> {
         });
     });
 
-    byId('plKindAddSource').addEventListener('click', () => {
-        if (type || ownerProduct)
+    // "+ Add source" is a typeless product's: a type reads through its modules.
+    addSource.addEventListener('click', () => {
+        if (ownerProduct)
             addOwnSource('');
     });
 

@@ -183,13 +183,16 @@
                         </span>
                     </div>
                     <ul id="plKindModules" class="list-unstyled mb-0 pl-tree"></ul>
-                    @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
+                    @* The tree's last line (mockup v3): the computer's logs, set on the computer later; drawn disabled with its mark. *@
                     <div id="plKindNotYetBox"></div>
                     @* A quiet last row, as the product card's "+ Add module"; the name is typed in place. *@
                     <div class="d-flex flex-wrap">
                         <button id="plKindAddModuleToggle" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
-                        <button id="plKindAddSource" class="pl-card-link" type="button" title="A category that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
+                        @* A product without a type only: a type reads through its modules. *@
+                        <button id="plKindAddSource" class="pl-card-link d-none" type="button" title="A category of this product that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
                     </div>
+                    @* A type's sources outside its modules (old data): named here, edited under Advanced settings, not on the tree. *@
+                    <div id="plKindOutsideModules" class="pl-card-foot pl-muted pl-small d-none" data-pl-outside-modules></div>
                     <div id="plKindNewModuleBox" class="pl-card-foot d-none">
                         <div class="input-group input-group-sm">
                             <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
@@ -205,10 +208,7 @@
                     @* A category an application declares (#2118 part 5c): read-only, with Override (5d) and Switch off (5e). *@
                     <div id="plKindDeclared" class="d-none"></div>
 
-                    @* A convention source of the product in "State of" (#2118, owner 2026-12-12): read-only. *@
-                    <div id="plKindSource" class="d-none"></div>
-
-                    @* A source of the owner (the type's, or a product's without a type), edited (#2118, owner 2026-12-13). *@
+                    @* A source of a product without a type, edited (#2118, owner 2026-12-13). *@
                     <div id="plKindOwn" class="d-none"></div>
 
                     <div id="plKind" class="d-none">
