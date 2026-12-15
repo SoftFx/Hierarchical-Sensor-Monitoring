@@ -3776,3 +3776,109 @@ fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
         .stamp_of_convention()
         .starts_with("if includes([\"app-api\"]"));
 }
+
+/// Review of 5f0d60b4f, point 1: the module changes its exact name from `app-old` to `app-new`
+/// and Vector refuses the new version, keeping the one before. The claims follow the file in
+/// effect: the convention leaves out `app-old` (the kept module reads it) and reads `app-new`,
+/// which nobody else reads.
+#[test]
+fn the_claims_follow_the_module_version_vector_keeps() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let renamed = |vrl: &str, name: &str, version: &str| {
+        let mut files = module_containers(vrl, &[name]);
+        files[0].spec["sources"]["src-containers"]["leaveOut"][0]["containers"][0]["name"] =
+            json!(name);
+        files[0].version = version.into();
+        files[1].version = version.into();
+        files
+    };
+    host.step(
+        &mut in_effect,
+        &configuration("v1", renamed(".kind = \"api\"", "app-old", "r1")),
+    );
+    assert!(host
+        .stamp_of_convention()
+        .starts_with("if includes([\"app-old\"]"));
+
+    host.step(
+        &mut in_effect,
+        &configuration("v2", renamed(".x = \"INVALID\"", "app-new", "r2")),
+    );
+    assert!(
+        host.config("source-container-api.json")
+            .unwrap()
+            .contains("api"),
+        "the module's version before stays in effect"
+    );
+    assert!(
+        host.stamp_of_convention()
+            .starts_with("if includes([\"app-old\"]"),
+        "{}",
+        host.stamp_of_convention()
+    );
+    assert!(!host.stamp_of_convention().contains("app-new"));
+}
+
+/// The same after a restart of the helper, when the kept version's spec is not known: the module
+/// source counts as not applied, so the convention reads both names (`app-old` twice, with the
+/// module's file `not applied`), never neither.
+#[test]
+fn a_kept_module_version_not_known_leaves_its_containers_to_the_convention() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let renamed = |vrl: &str, name: &str, version: &str| {
+        let mut files = module_containers(vrl, &[name]);
+        files[0].spec["sources"]["src-containers"]["leaveOut"][0]["containers"][0]["name"] =
+            json!(name);
+        files[0].version = version.into();
+        files[1].version = version.into();
+        files
+    };
+    let mut first = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step(
+        &mut first,
+        &configuration("v1", renamed(".kind = \"api\"", "app-old", "r1")),
+    );
+    // A new helper: nothing in memory.
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step(
+        &mut in_effect,
+        &configuration("v2", renamed(".x = \"INVALID\"", "app-new", "r2")),
+    );
+    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+}
+
+/// Review of 5f0d60b4f, point 2: leaving names out never makes a source's file refused. Here the
+/// convention is read by a filter, not a remap, so the exact name it would leave out for its
+/// module has nowhere to be dropped: its file stays as handed over, the convention reads the name
+/// too and says so (`read twice`), and nothing of it is lost.
+#[test]
+fn a_source_whose_file_the_claims_would_make_refused_reads_twice_instead() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let mut files = module_containers(".kind = \"api\"", &["app-api"]);
+    files[0].spec["transforms"]["stamp-containers"] =
+        json!({"type": "filter", "inputs": ["src-containers"], "condition": "true"});
+    host.step(&mut in_effect, &configuration("v1", files));
+
+    let convention: Value =
+        serde_json::from_str(&host.config("source-containers.json").unwrap()).unwrap();
+    assert_eq!(
+        convention["transforms"]["stamp-containers"]["condition"],
+        "true"
+    );
+    assert!(host.config("source-container-api.json").is_some());
+    let twice = in_effect.claims_read_twice();
+    assert_eq!(twice.len(), 1, "{twice:?}");
+    assert_eq!(twice[0].source, "src-containers");
+    assert!(
+        twice[0]
+            .detail
+            .starts_with("containers other sources read are read here too: leaving them out would make this source's file refused ("),
+        "{}",
+        twice[0].detail
+    );
+}

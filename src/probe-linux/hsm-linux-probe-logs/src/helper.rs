@@ -18,8 +18,8 @@ use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
 use crate::report::{
-    mark_not_read, pass_problems, source_states, Counter, DeletionTotals, NotReadJudge,
-    PassReadErrors, ReadErrorTracker,
+    mark_not_read, mark_read_twice, pass_problems, source_states, Counter, DeletionTotals,
+    NotReadJudge, PassReadErrors, ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{Status, VectorStatus};
@@ -280,8 +280,10 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             .map(|(configuration, _, _, _)| additional_container_sources(configuration))
             .unwrap_or_default();
 
-        // 6. What Vector does not read: the containers held, the sources it reported read errors
-        // for (#2101), and the containers another product's source reads (#2118).
+        // 6. The sources that read containers another source reads too rather than lose them
+        // (#2118); then what Vector does not read: the containers held, the sources it reported
+        // read errors for (#2101), and the containers another product's source reads (#2118).
+        mark_read_twice(status, self.in_effect.claims_read_twice());
         let mut not_read = self.containers.not_read(now_ms);
         not_read.extend(self.in_effect.claims_not_read());
         not_read.extend(

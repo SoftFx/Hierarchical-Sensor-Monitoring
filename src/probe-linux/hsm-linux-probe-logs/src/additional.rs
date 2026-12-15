@@ -317,18 +317,20 @@ pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handov
 /// left out, with why (the server never makes one: an own name never carries a tag). A container
 /// two products' sources name is read once ([`crate::claims`]), every source taken as applied.
 pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfiguration, Vec<Refused>) {
-    let (merged, refused, _) = merge_with(own, products, &|_| BTreeSet::new());
-    (merged, refused)
+    let (decided, refused) = merge_with(own, products, &|_| BTreeSet::new());
+    (decided.configuration, refused)
 }
 
-/// [`merge`], with the sources that are not applied on this host: `not_applied` names them (their
-/// component ids) given the configuration before the claims ([`crate::claims::resolve_with`]).
-/// Also returns what the sources that leave containers out for another product report.
+/// [`merge`], with the claims decided on the configuration as it is in effect on this host:
+/// `in_effect` is given the merged configuration before the claims, may change it to what runs
+/// here (a module source's file Vector refused, as the version it keeps), and names the sources
+/// that are not applied on this host (their component ids, [`crate::claims::decide`]). The
+/// caller puts back what it changed. Also returns what the claims report.
 pub fn merge_with(
     own: &HostConfiguration,
     products: &[&Product],
-    not_applied: &dyn Fn(&HostConfiguration) -> BTreeSet<String>,
-) -> (HostConfiguration, Vec<Refused>, Vec<crate::status::NotRead>) {
+    in_effect: &dyn Fn(&mut HostConfiguration) -> BTreeSet<String>,
+) -> (crate::claims::Decided, Vec<Refused>) {
     let mut merged = own.clone();
     let mut refused = Vec::new();
     let mut names = BTreeMap::new();
@@ -370,10 +372,9 @@ pub fn merge_with(
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    let not_applied = not_applied(&merged);
-    let (merged, not_read) =
-        crate::claims::resolve_with(&merged, &names, &|id| !not_applied.contains(id));
-    (merged, refused, not_read)
+    let not_applied = in_effect(&mut merged);
+    let decided = crate::claims::decide(&merged, &names, &|id| !not_applied.contains(id));
+    (decided, refused)
 }
 
 /// Each additional product's name by its tag, for the reports of [`crate::claims`].

@@ -64,6 +64,21 @@
 //!   are read by both, as before;
 //! * a source not applied here takes nothing and is taken from by nobody (`applicable`).
 //!
+//! **Read twice rather than by nobody** (review of 5f0d60b4f). Where leaving a container out could
+//! lose it, the source keeps reading it and says so ([`Decided::read_twice`], the source's state
+//! `read twice`):
+//!
+//! * a source leaves out at most [`MAX_LISTED_CONTAINERS`] exact names (the helper's limit on
+//!   `excludeContainerNames`): past it, the source keeps reading the rest, so its file is never
+//!   refused for what other products read;
+//! * a module container source from a server before 3.46.21 (`src-container-…-<8 hex>` without
+//!   `module`) does not say which of its names are exact: it takes nothing (a name of it read as a
+//!   prefix would make another product leave out longer names it does not read), and where it
+//!   meets another product's source that does not take from it, both read.
+//!
+//! A source never takes a container it already left out for another source (it no longer reads
+//! it), and nothing is taken from a source that already left it out.
+//!
 //! Folders (two products naming one folder) are not decided here.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,6 +127,23 @@ struct NamedContainer {
 /// The key of a containers convention: `src-containers` (the server keys the convention's source
 /// `containers`, ahead of any other source).
 pub const CONVENTION_SOURCE: &str = "src-containers";
+/// The most names a source lists in `module`, in its `leaveOut` and in `excludeContainerNames`
+/// (`schema::check_docker_extras`).
+pub const MAX_LISTED_CONTAINERS: usize = 256;
+
+/// A module container source as servers 3.46.19 and 3.46.20 compose it, without `module`: the key
+/// `src-container-<module>-<category>-<8 hex>` (`KeyOf` of `container:<module>/<category>`).
+fn is_legacy_module_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("src-container-") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
 /// What the agent's own product is called in a report: the helper is not told its name.
 pub const OWN_PRODUCT: &str = "the agent's own product";
 
@@ -138,6 +170,15 @@ impl Name {
         } else {
             format!("containers '{}*' are", self.text)
         }
+    }
+}
+
+/// All of `name` is among what `of` names.
+fn within(name: &Name, of: &Name) -> bool {
+    if of.exact {
+        name.exact && name.text == of.text
+    } else {
+        name.text.starts_with(&of.text)
     }
 }
 
@@ -184,6 +225,11 @@ struct Docker {
     exclude: Vec<String>,
     /// Narrowed by images or labels: it reads some of its containers only.
     narrowed: bool,
+    /// A module container source of a server before 3.46.21: its names may be exact, it does not
+    /// say which ([`is_legacy_module_key`]).
+    legacy: bool,
+    /// How many exact names its spec leaves out already (`excludeContainerNames`).
+    exact_excluded: usize,
     leave_out: Vec<LeaveOut>,
 }
 
@@ -270,6 +316,7 @@ fn dockers(configuration: &HostConfiguration, applicable: &dyn Fn(&str) -> bool)
                 .get("leaveOut")
                 .and_then(|value| serde_json::from_value::<Vec<LeaveOut>>(value.clone()).ok())
                 .unwrap_or_default();
+            let legacy = module.is_none() && is_legacy_module_key(key);
             found.push(Docker {
                 id: id.clone(),
                 convention: key == CONVENTION_SOURCE && module.is_none(),
@@ -278,7 +325,10 @@ fn dockers(configuration: &HostConfiguration, applicable: &dyn Fn(&str) -> bool)
                 module,
                 exclude: strings(table, "excludeContainers"),
                 narrowed: !strings(table, "includeImages").is_empty()
-                    || !strings(table, "includeLabels").is_empty(),
+                    || !strings(table, "includeLabels").is_empty()
+                    || legacy,
+                legacy,
+                exact_excluded: strings(table, "excludeContainerNames").len(),
                 leave_out,
             });
         }
@@ -341,18 +391,32 @@ struct Added {
     exact: Vec<String>,
 }
 
+/// What [`Added::add`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    /// Left out (now, or already).
+    Out,
+    /// Not left out: the source leaves out [`MAX_LISTED_CONTAINERS`] exact names already.
+    Full,
+}
+
 impl Added {
-    /// Leave `name` out, unless `own` (the source's own excludes) or what is added already does.
-    fn add(&mut self, own: &[String], name: &Name) {
-        let covered = own
+    /// Leave `name` out, unless `source`'s own excludes or what is added already does; an exact
+    /// name only while the source leaves out fewer than [`MAX_LISTED_CONTAINERS`] of them.
+    fn add(&mut self, source: &Docker, name: &Name) -> Leave {
+        let covered = source
+            .exclude
             .iter()
             .chain(&self.prefixes)
             .any(|x| name.text.starts_with(x.as_str()))
             || (name.exact && self.exact.contains(&name.text));
         if covered {
-            return;
+            return Leave::Out;
         }
         if name.exact {
+            if source.exact_excluded + self.exact.len() >= MAX_LISTED_CONTAINERS {
+                return Leave::Full;
+            }
             self.exact.push(name.text.clone());
         } else {
             // A shorter prefix leaves out what a longer one added before did.
@@ -360,7 +424,32 @@ impl Added {
             self.exact.retain(|x| !x.starts_with(&name.text));
             self.prefixes.push(name.text.clone());
         }
+        Leave::Out
     }
+
+    /// The source left all of `name` out already.
+    fn has(&self, name: &Name) -> bool {
+        self.prefixes
+            .iter()
+            .map(|x| Name::prefix(x))
+            .chain(self.exact.iter().map(|x| Name {
+                text: x.clone(),
+                exact: true,
+            }))
+            .any(|x| within(name, &x))
+    }
+}
+
+/// What the decision made of a configuration.
+#[derive(Debug, Default, PartialEq)]
+pub struct Decided {
+    /// The configuration with each container read once where that loses nothing.
+    pub configuration: HostConfiguration,
+    /// The sources that leave containers out for another product's, with why.
+    pub not_read: Vec<NotRead>,
+    /// The sources that read containers another source reads too, because leaving them out could
+    /// lose them (shown as the source's state `read twice`).
+    pub read_twice: Vec<NotRead>,
 }
 
 /// [`resolve_with`] with every source applied.
@@ -372,28 +461,49 @@ pub fn resolve(
 }
 
 /// The configuration with each container read once, and what the sources that leave containers
-/// out for another product report. `names`: each additional product's name by tag, for the
-/// reports. `applicable`: whether a source (its component id) is applied on this host; one that
-/// is not (its file is refused by the host's policy, say) reads nothing, so it takes nothing, and
-/// what another source of its product leaves out for it is read by that other source.
+/// out for another product report ([`decide`] without the sources that read some twice).
 pub fn resolve_with(
     configuration: &HostConfiguration,
     names: &BTreeMap<String, String>,
     applicable: &dyn Fn(&str) -> bool,
 ) -> (HostConfiguration, Vec<NotRead>) {
+    let decided = decide(configuration, names, applicable);
+    (decided.configuration, decided.not_read)
+}
+
+/// The configuration with each container read once, what the sources that leave containers out
+/// for another product report, and the sources that read some twice rather than lose them.
+/// `names`: each additional product's name by tag, for the reports. `applicable`: whether a source
+/// (its component id) is applied on this host; one that is not (its file is refused by the host's
+/// policy, say) reads nothing, so it takes nothing, and what another source of its product leaves
+/// out for it is read by that other source.
+pub fn decide(
+    configuration: &HostConfiguration,
+    names: &BTreeMap<String, String>,
+    applicable: &dyn Fn(&str) -> bool,
+) -> Decided {
     let sources = dockers(configuration, applicable);
     let mut added: BTreeMap<usize, Added> = BTreeMap::new();
-    let mut not_read = Vec::new();
+    let mut reports = Reports::default();
     let products = sources
         .iter()
         .map(|s| s.tag.clone())
         .collect::<BTreeSet<_>>();
     if products.len() >= 2 {
-        between_products(&sources, names, &mut added, &mut not_read);
+        between_products(&sources, names, &mut added, &mut reports);
     }
-    within_products(&sources, &mut added);
+    within_products(&sources, &mut added, &mut reports);
+    let Reports {
+        not_read,
+        read_twice,
+        ..
+    } = reports;
     if added.is_empty() {
-        return (configuration.clone(), not_read);
+        return Decided {
+            configuration: configuration.clone(),
+            not_read,
+            read_twice,
+        };
     }
     let by_id: BTreeMap<&str, &Added> = added
         .iter()
@@ -429,7 +539,150 @@ pub fn resolve_with(
             }
         }
     }
-    (configuration, not_read)
+    Decided {
+        configuration,
+        not_read,
+        read_twice,
+    }
+}
+
+/// The reports of a decision, each said once per source and name.
+#[derive(Default)]
+struct Reports {
+    not_read: Vec<NotRead>,
+    read_twice: Vec<NotRead>,
+    said: BTreeSet<(bool, String, Name)>,
+}
+
+impl Reports {
+    fn not_read(&mut self, source: &Docker, reader: &str, why: Why, name: &Name) {
+        if !self.said.insert((false, source.id.clone(), name.clone())) {
+            return;
+        }
+        let because = match why {
+            Why::FirstListed => ", which listed it first",
+            Why::ModuleLists => ", whose module lists it",
+            Why::Order => "",
+        };
+        self.not_read.push(NotRead {
+            source: source.id.clone(),
+            container: None,
+            detail: format!(
+                "read by {reader}{because}: {} read there, not by this source",
+                name.shown()
+            ),
+        });
+    }
+
+    fn read_twice(&mut self, source: &Docker, name: &Name, detail: String) {
+        if !self.said.insert((true, source.id.clone(), name.clone())) {
+            return;
+        }
+        self.read_twice.push(NotRead {
+            source: source.id.clone(),
+            container: None,
+            detail,
+        });
+    }
+
+    /// `source` keeps reading `name`, which `reader` reads too: it leaves out the most exact names
+    /// it can.
+    fn full(&mut self, source: &Docker, name: &Name, reader: &str) {
+        self.read_twice(
+            source,
+            name,
+            format!(
+                "{} read here and by {reader} too: this source leaves out {MAX_LISTED_CONTAINERS} exact names already",
+                name.shown()
+            ),
+        );
+    }
+}
+
+/// The `leaveOut` entries of `configuration` that name one of `modules` (module sources whose spec
+/// is not the one the server composed the entries for: the version Vector keeps of a refused file)
+/// list what that module source reads, as the server lists them (`LeaveModuleContainersOut`): of
+/// its names, a prefix one of the source's names begins or that begins one of them, an exact name
+/// that begins with one of them, none that the source's own excludes cover. An entry left with
+/// none goes.
+pub fn follow_modules(configuration: &mut HostConfiguration, modules: &BTreeSet<String>) {
+    if modules.is_empty() {
+        return;
+    }
+    let mut listed: BTreeMap<String, Vec<NamedContainer>> = BTreeMap::new();
+    for file in &configuration.files {
+        let Some(sources) = file.spec.get("sources").and_then(Value::as_object) else {
+            continue;
+        };
+        for (id, source) in sources {
+            if !modules.contains(id) {
+                continue;
+            }
+            if let Some(module) = source
+                .get("module")
+                .and_then(|value| serde_json::from_value::<ModuleContainers>(value.clone()).ok())
+            {
+                listed.insert(
+                    id.clone(),
+                    module
+                        .containers
+                        .into_iter()
+                        .map(|c| NamedContainer {
+                            name: c.name,
+                            prefix: c.prefix,
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
+    for file in &mut configuration.files {
+        let Some(sources) = file.spec.get_mut("sources").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for source in sources.values_mut() {
+            let Some(table) = source.as_object_mut() else {
+                continue;
+            };
+            let Some(entries) = table.get("leaveOut").and_then(Value::as_array).cloned() else {
+                continue;
+            };
+            let include = strings(table, "includeContainers");
+            let exclude = strings(table, "excludeContainers");
+            let reads = |name: &NamedContainer| {
+                let meets = include.iter().any(|i| {
+                    name.name.starts_with(i.as_str()) || (name.prefix && i.starts_with(&name.name))
+                });
+                meets && !exclude.iter().any(|x| name.name.starts_with(x.as_str()))
+            };
+            let mut kept = Vec::new();
+            for entry in entries {
+                let Some(source_id) = entry.get("source").and_then(Value::as_str) else {
+                    kept.push(entry);
+                    continue;
+                };
+                let Some(names) = listed.get(source_id) else {
+                    if !modules.contains(source_id) {
+                        kept.push(entry);
+                    }
+                    continue;
+                };
+                let containers: Vec<Value> = names
+                    .iter()
+                    .filter(|name| reads(name))
+                    .map(|name| serde_json::json!({"name": name.name, "prefix": name.prefix}))
+                    .collect();
+                if !containers.is_empty() {
+                    kept.push(serde_json::json!({"source": source_id, "containers": containers}));
+                }
+            }
+            if kept.is_empty() {
+                table.remove("leaveOut");
+            } else {
+                table.insert("leaveOut".into(), Value::Array(kept));
+            }
+        }
+    }
 }
 
 /// Why a source leaves containers out to another product's.
@@ -448,10 +701,9 @@ fn between_products(
     sources: &[Docker],
     names: &BTreeMap<String, String>,
     added: &mut BTreeMap<usize, Added>,
-    not_read: &mut Vec<NotRead>,
+    reports: &mut Reports,
 ) {
     let units = units(sources);
-    let mut reported: BTreeSet<(usize, Name)> = BTreeSet::new();
     let reader = |source: usize| match &sources[source].tag {
         Some(tag) => format!(
             "product {}",
@@ -459,36 +711,53 @@ fn between_products(
         ),
         None => OWN_PRODUCT.to_string(),
     };
-    let mut report = |source: usize, reader: String, why: Why, name: &Name| {
-        if !reported.insert((source, name.clone())) {
-            return;
-        }
-        let because = match why {
-            Why::FirstListed => ", which listed it first",
-            Why::ModuleLists => ", whose module lists it",
-            Why::Order => "",
-        };
-        not_read.push(NotRead {
-            source: sources[source].id.clone(),
-            container: None,
-            detail: format!(
-                "read by {reader}{because}: {} read there, not by this source",
-                name.shown()
-            ),
-        });
+    // Whether `source` left all of `name` out already (to a unit before this one).
+    let left = |added: &BTreeMap<usize, Added>, source: usize, name: &Name| {
+        added.get(&source).is_some_and(|added| added.has(name))
     };
     // The units take in their order, the strongest first, each from those after it (the
     // conventions are last): when one takes, every unit before it has taken already.
     for (position, claimer) in units.iter().enumerate() {
         let mine = &sources[claimer.source];
-        if mine.convention || mine.narrowed {
-            continue;
-        }
-        let own_excludes = &mine.exclude;
         let others: Vec<&Unit> = units[position + 1..]
             .iter()
             .filter(|other| sources[other.source].tag != mine.tag)
             .collect();
+        if mine.legacy {
+            // It takes nothing, and those after it take nothing from it: what both name is read
+            // by both (review of 5f0d60b4f, point 4).
+            for other in &others {
+                let theirs = &sources[other.source];
+                for name in &claimer.names {
+                    for their in &other.names {
+                        let Some(both) = common(name, their) else {
+                            continue;
+                        };
+                        if covers(&mine.exclude, &both)
+                            || covers(&theirs.exclude, &both)
+                            || left(added, claimer.source, &both)
+                            || left(added, other.source, &both)
+                        {
+                            continue;
+                        }
+                        reports.read_twice(
+                            mine,
+                            &both,
+                            format!(
+                                "{} read here and by {} too: this module source comes from a server before 3.46.21, which does not say which of its names are exact (update the server)",
+                                both.shown(),
+                                reader(other.source)
+                            ),
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        if mine.convention || mine.narrowed {
+            continue;
+        }
+        let own_excludes = &mine.exclude;
         // First what it yields: the containers it reads part of only (an exclude of its own cuts
         // into them) go whole to the other source, when that one reads them whole. What it yields
         // it leaves out, so it takes nothing under it below.
@@ -506,10 +775,11 @@ fn between_products(
                     if theirs.narrowed
                         || cuts_into(&theirs.exclude, &both)
                         || covers(&theirs.exclude, &both)
+                        || left(added, other.source, &both)
                     {
                         continue;
                     }
-                    report(claimer.source, reader(other.source), Why::Order, &both);
+                    reports.not_read(mine, &reader(other.source), Why::Order, &both);
                     if !yielded.contains(&both) {
                         yielded.push(both);
                     }
@@ -517,10 +787,8 @@ fn between_products(
             }
         }
         for name in &yielded {
-            added
-                .entry(claimer.source)
-                .or_default()
-                .add(own_excludes, name);
+            // Prefixes only (an exact name is never cut into): never past the limit.
+            added.entry(claimer.source).or_default().add(mine, name);
         }
         let leaves_out: Vec<Name> = own_excludes
             .iter()
@@ -535,8 +803,12 @@ fn between_products(
                     let Some(both) = common(name, their) else {
                         continue;
                     };
+                    // What it left out to a unit before this one it no longer reads; what they left
+                    // out they no longer read (review of 5f0d60b4f, point 5).
                     if leaves_out.iter().any(|x| common(x, &both).is_some())
                         || covers(&theirs.exclude, &both)
+                        || left(added, claimer.source, &both)
+                        || left(added, other.source, &both)
                     {
                         continue;
                     }
@@ -551,13 +823,13 @@ fn between_products(
                 _ => Why::Order,
             };
             for both in taken {
-                if !theirs.convention {
-                    report(other.source, reader(claimer.source), why, &both);
+                match added.entry(other.source).or_default().add(theirs, &both) {
+                    Leave::Out if !theirs.convention => {
+                        reports.not_read(theirs, &reader(claimer.source), why, &both)
+                    }
+                    Leave::Out => {}
+                    Leave::Full => reports.full(theirs, &both, &reader(claimer.source)),
                 }
-                added
-                    .entry(other.source)
-                    .or_default()
-                    .add(&theirs.exclude, &both);
             }
         }
     }
@@ -565,7 +837,7 @@ fn between_products(
 
 /// Step two: what each source leaves out for a module source of its own product, while that
 /// module source is applied (it is among `sources`).
-fn within_products(sources: &[Docker], added: &mut BTreeMap<usize, Added>) {
+fn within_products(sources: &[Docker], added: &mut BTreeMap<usize, Added>, reports: &mut Reports) {
     for (index, source) in sources.iter().enumerate() {
         for leave in &source.leave_out {
             let applied = sources
@@ -579,7 +851,13 @@ fn within_products(sources: &[Docker], added: &mut BTreeMap<usize, Added>) {
                     text: container.name.clone(),
                     exact: !container.prefix,
                 };
-                added.entry(index).or_default().add(&source.exclude, &name);
+                if added.entry(index).or_default().add(source, &name) == Leave::Full {
+                    reports.full(
+                        source,
+                        &name,
+                        &format!("the module source '{}'", leave.source),
+                    );
+                }
             }
         }
     }
@@ -1268,5 +1546,119 @@ mod tests {
 
         assert_eq!(resolved, configuration);
         assert!(not_read.is_empty());
+    }
+
+    /// Review of 5f0d60b4f, point 5: a source never takes what it left out already. App lists
+    /// `app-api` first and reads `app-` by an explicit source too; Shop's module lists `app-api`
+    /// later, so it leaves it out, and does not then take it from App's explicit source.
+    #[test]
+    fn a_source_does_not_take_what_it_left_out_already() {
+        let configuration = configuration(vec![
+            file(
+                &format!("{APP}-source-m"),
+                json!({ tagged(APP, "src-m"): module(APP_ID, &[("app-api", false, T1)]) }),
+            ),
+            file(
+                &format!("{APP}-source-app"),
+                json!({ tagged(APP, "src-app"): docker(&["app-"], &[]) }),
+            ),
+            file(
+                &format!("{SHOP}-source-m"),
+                json!({ tagged(SHOP, "src-m"): module(SHOP_ID, &[("app-api", false, T2)]) }),
+            ),
+        ]);
+        let decided = decide(&configuration, &names(), &|_| true);
+
+        assert_eq!(
+            exact(&decided.configuration, &tagged(SHOP, "src-m")),
+            ["app-api"]
+        );
+        assert!(exact(&decided.configuration, &tagged(APP, "src-app")).is_empty());
+        assert_eq!(
+            lines(&decided.not_read),
+            [format!("{SHOP}-src-m: read by product App, which listed it first: container 'app-api' is read there, not by this source")]
+        );
+        assert!(decided.read_twice.is_empty());
+    }
+
+    /// Review of 5f0d60b4f, point 4: a module container source of a server before 3.46.21 (no
+    /// `module`) does not say which names are exact. It takes nothing: another product's
+    /// convention reading `shop-` keeps `shop-api` and all longer names, and the double read is
+    /// said on the old source.
+    #[test]
+    fn a_module_source_of_an_older_server_takes_nothing_and_says_it_is_read_twice() {
+        let legacy = tagged(APP, "src-container-api-out-0123abcd");
+        let configuration = configuration(vec![
+            file(
+                "source-containers",
+                json!({ "src-containers": docker(&["shop-"], &[]) }),
+            ),
+            file(
+                &format!("{APP}-source-container-api-out-0123abcd"),
+                json!({ legacy.clone(): docker(&["shop-api"], &[]) }),
+            ),
+        ]);
+        let decided = decide(&configuration, &names(), &|_| true);
+
+        assert_eq!(decided.configuration, configuration);
+        assert!(decided.not_read.is_empty());
+        assert_eq!(
+            lines(&decided.read_twice),
+            [format!("{legacy}: containers 'shop-api*' are read here and by {OWN_PRODUCT} too: this module source comes from a server before 3.46.21, which does not say which of its names are exact (update the server)")]
+        );
+        // An explicit source of the same name is a prefix as before.
+        assert!(!is_legacy_module_key("src-container-api"));
+        assert!(!is_legacy_module_key("src-container-api-out-0123ABCD"));
+        assert!(is_legacy_module_key("src-container-api-out-0123abcd"));
+    }
+
+    /// Review of 5f0d60b4f, point 2: a source leaves out at most 256 exact names, the helper's
+    /// limit; past it the source keeps reading the rest (its file is never refused for what other
+    /// products read) and says that it reads them twice.
+    #[test]
+    fn a_source_leaves_out_at_most_the_limit_of_exact_names_and_reads_the_rest_twice() {
+        let first: Vec<String> = (0..200).map(|i| format!("app-a{i:03}")).collect();
+        let second: Vec<String> = (0..100).map(|i| format!("app-b{i:03}")).collect();
+        let a: Vec<(&str, bool, &str)> = first.iter().map(|n| (n.as_str(), false, T1)).collect();
+        let b: Vec<(&str, bool, &str)> = second.iter().map(|n| (n.as_str(), false, T2)).collect();
+        let configuration = configuration(vec![
+            file(
+                "source-containers",
+                json!({ "src-containers": docker(&["app-"], &[]) }),
+            ),
+            file("source-app", json!({ "src-app": docker(&["app-"], &[]) })),
+            file(
+                &format!("{APP}-source-m"),
+                json!({ tagged(APP, "src-m"): module(APP_ID, &a) }),
+            ),
+            file(
+                &format!("{SHOP}-source-m"),
+                json!({ tagged(SHOP, "src-m"): module(SHOP_ID, &b) }),
+            ),
+        ]);
+        let decided = decide(&configuration, &names(), &|_| true);
+
+        let left_out = exact(&decided.configuration, "src-app");
+        assert_eq!(left_out.len(), MAX_LISTED_CONTAINERS);
+        assert_eq!(left_out[..200], first[..]);
+        // 44 names of Shop past the limit, for the admin source and the convention each.
+        assert_eq!(decided.read_twice.len(), 88);
+        assert_eq!(
+            decided
+                .read_twice
+                .iter()
+                .filter(|r| r.source == "src-app")
+                .count(),
+            44
+        );
+        assert_eq!(
+            decided.read_twice[0].line(),
+            format!("src-app: container 'app-b056' is read here and by product Shop too: this source leaves out {MAX_LISTED_CONTAINERS} exact names already")
+        );
+        // The convention, too, never passes the limit.
+        assert_eq!(
+            exact(&decided.configuration, "src-containers").len(),
+            MAX_LISTED_CONTAINERS
+        );
     }
 }

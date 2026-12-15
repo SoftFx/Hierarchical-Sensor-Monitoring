@@ -246,7 +246,7 @@ pub struct NamedContainer {
 
 /// The most names a module source lists, or a source leaves out for its modules (#2118): the
 /// server's `ProductLogsValidator.MaxModuleContainers` is 100 a product.
-pub const MAX_LISTED_CONTAINERS: usize = 256;
+pub const MAX_LISTED_CONTAINERS: usize = crate::claims::MAX_LISTED_CONTAINERS;
 
 /// A Windows Event Log source: its channels, and a plain XPath filter over them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2723,7 +2723,9 @@ mod tests {
                 s["sources"]["ctr"]["excludeContainerNames"] = json!(["\"]) { x } #"]);
             }),
             // The server's mirror refuses these too (review of 5f0d60b4f, point 8).
-            ("leaveOut null", |s| s["sources"]["ctr"]["leaveOut"] = Value::Null),
+            ("leaveOut null", |s| {
+                s["sources"]["ctr"]["leaveOut"] = Value::Null
+            }),
             ("a module container's prefix null", |s| {
                 s["sources"]["ctr"]["module"]["containers"][0]["prefix"] = Value::Null
             }),

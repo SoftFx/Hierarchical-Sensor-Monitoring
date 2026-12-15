@@ -18,7 +18,7 @@
 //! * Read positions: an own source's follow the own `knownSources`, a tagged one's its product
 //!   ([`Served`]); while the products' handover cannot be read, no tagged folder is touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -67,13 +67,27 @@ pub struct InEffect {
     /// reload, or logins that broke the set), with why and when: not tried again until they
     /// change or the retry period has passed, so they never hold the own product back.
     additional_held: BTreeMap<String, (HostConfiguration, String, Instant)>,
-    /// The sources of the configuration in effect that leave containers out because another
-    /// product's source reads them ([`crate::claims`]), decided with it.
-    claims: Vec<NotRead>,
-    /// The files of module container sources Vector refused (file -> version, #2118): while that
-    /// version is sent, the module source reads nothing here, so what the product's other sources
-    /// leave out for it is read by them ([`crate::claims::resolve_with`]).
-    refused_modules: BTreeMap<String, String>,
+    /// What the claims of the configuration in effect report ([`crate::claims`]), decided with it.
+    claims: Claims,
+    /// The files of module container sources Vector refused (#2118): file -> (the version sent,
+    /// the version Vector keeps of it, if any). While that version is sent, the claims follow
+    /// the file in effect: the kept version's spec when it is known ([`InEffect::modules_applied`]),
+    /// otherwise the module source counts as not applied, so the product's other sources read its
+    /// containers too (read twice, never by nobody; the file is `not applied` with Vector's
+    /// reason).
+    refused_modules: BTreeMap<String, (String, Option<String>)>,
+    /// The module container sources' files as last applied: file -> (version, spec as handed
+    /// over), so the claims can follow a version Vector keeps.
+    modules_applied: BTreeMap<String, (String, Value)>,
+}
+
+/// What the claims of a configuration report.
+#[derive(Clone, Debug, Default)]
+struct Claims {
+    /// The sources that leave containers out because another product's source reads them.
+    not_read: Vec<NotRead>,
+    /// The sources that read containers another source reads too, rather than lose them.
+    read_twice: Vec<NotRead>,
 }
 
 impl InEffect {
@@ -83,71 +97,159 @@ impl InEffect {
         if self.applied.is_none() {
             return Vec::new();
         }
-        self.claims.clone()
+        self.claims.not_read.clone()
     }
 
-    /// `own` with `products` beside it ([`additional::merge_with`]), every container read once:
-    /// a source is taken as applied unless its file is refused by the helper's own checks under
-    /// `policy`, or is a module source's file Vector refused in that version.
+    /// The sources of the configuration in effect that read containers another source reads too,
+    /// because leaving them out could lose them ([`crate::claims::Decided::read_twice`]).
+    pub fn claims_read_twice(&self) -> Vec<NotRead> {
+        if self.applied.is_none() {
+            return Vec::new();
+        }
+        self.claims.read_twice.clone()
+    }
+
+    /// Of the module files Vector refused in the version sent now (`raw`: every file as handed
+    /// over), the spec of the version it keeps where it is known, and the files whose module
+    /// source runs nothing known here.
+    fn modules_in_effect(
+        &self,
+        raw: &BTreeMap<String, (String, Value)>,
+    ) -> (BTreeMap<String, Value>, BTreeSet<String>) {
+        let mut kept = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        for (name, (sent, kept_version)) in &self.refused_modules {
+            if raw.get(name).map(|(version, _)| version) != Some(sent) {
+                continue;
+            }
+            match kept_version.as_ref().and_then(|k| {
+                self.modules_applied
+                    .get(name)
+                    .filter(|(version, _)| version == k)
+            }) {
+                Some((_, spec)) => {
+                    kept.insert(name.clone(), spec.clone());
+                }
+                None => {
+                    unknown.insert(name.clone());
+                }
+            }
+        }
+        (kept, unknown)
+    }
+
+    /// `own` with `products` beside it ([`additional::merge_with`]), every container read once
+    /// as the files are in effect here: a source is taken as applied unless its file is refused
+    /// by the helper's own checks under `policy`; a module source's file Vector refused counts as
+    /// the version Vector keeps of it (its spec as last applied), or as not applied when that is
+    /// not known (review of 5f0d60b4f, point 1). A file the claims would make refused stays as
+    /// handed over and its sources read twice instead (point 2).
     fn merged(
         &self,
         own: &HostConfiguration,
         products: &[&Product],
         policy: &Policy,
-    ) -> (HostConfiguration, Vec<additional::Refused>, Vec<NotRead>) {
-        let refused_modules = &self.refused_modules;
-        additional::merge_with(own, products, &|configuration| {
-            configuration
-                .files
-                .iter()
-                .filter(|file| {
-                    refused_modules.get(&file.name) == Some(&file.version)
-                        || crate::schema::render(&file.spec, policy).is_err()
-                })
-                .flat_map(|file| source_ids(&file.spec))
-                .collect()
-        })
-    }
-
-    /// After an apply: a module container source's file Vector refused (no earlier version of it
-    /// kept) reads nothing, so it is remembered as not applied in that version; one now applied
-    /// is forgotten. True when that
-    /// changed what is remembered.
-    fn note_refused_modules(
-        &mut self,
-        configuration: &HostConfiguration,
-        report: &ApplyReport,
-    ) -> bool {
-        let before = self.refused_modules.clone();
-        // A refused reload or a failed apply refuses every change at once: not the module's own.
-        let vector_ran = vector_refused(report).is_none();
-        for file in &configuration.files {
-            if !has_module_source(&file.spec) {
+    ) -> (HostConfiguration, Vec<additional::Refused>, Claims) {
+        let raw = raw_files(own, products);
+        let (kept, unknown) = self.modules_in_effect(&raw);
+        let (decided, refused) = additional::merge_with(own, products, &|view| {
+            let mut not_applied = BTreeSet::new();
+            let mut followed = BTreeSet::new();
+            for file in &mut view.files {
+                if let Some(spec) = kept.get(&file.name) {
+                    file.spec = spec.clone();
+                    followed.extend(source_ids(spec));
+                } else if unknown.contains(&file.name)
+                    || crate::schema::render(&file.spec, policy).is_err()
+                {
+                    not_applied.extend(source_ids(&file.spec));
+                }
+            }
+            crate::claims::follow_modules(view, &followed);
+            not_applied
+        });
+        let crate::claims::Decided {
+            mut configuration,
+            mut not_read,
+            mut read_twice,
+        } = decided;
+        let mut reverted = BTreeSet::new();
+        for file in &mut configuration.files {
+            let Some((_, handed)) = raw.get(&file.name) else {
+                continue;
+            };
+            if kept.contains_key(&file.name) {
+                // Vector refuses this version anyway: it is sent as handed over.
+                file.spec = handed.clone();
                 continue;
             }
-            match report.files.get(&file.name) {
-                // Refused with no version of it kept: nothing of the module source runs.
-                Some(FileOutcome::Refused {
-                    version,
-                    kept: None,
-                    ..
-                }) if vector_ran => {
+            if file.spec == *handed {
+                continue;
+            }
+            let Err(reason) = crate::schema::render(&file.spec, policy) else {
+                continue;
+            };
+            if crate::schema::render(handed, policy).is_err() {
+                continue;
+            }
+            for id in changed_sources(handed, &file.spec) {
+                read_twice.push(NotRead {
+                    source: id.clone(),
+                    container: None,
+                    detail: format!(
+                        "containers other sources read are read here too: leaving them out would make this source's file refused ({reason})"
+                    ),
+                });
+                reverted.insert(id);
+            }
+            file.spec = handed.clone();
+        }
+        not_read.retain(|entry| !reverted.contains(&entry.source));
+        (
+            configuration,
+            refused,
+            Claims {
+                not_read,
+                read_twice,
+            },
+        )
+    }
+
+    /// After an apply (`raw`: the files as handed over): a module container source's file
+    /// Vector refused is remembered with the version it keeps, if any; one applied is
+    /// remembered as in effect. True when that changed how the claims see the files.
+    fn note_refused_modules(
+        &mut self,
+        raw: &BTreeMap<String, (String, Value)>,
+        report: &ApplyReport,
+    ) -> bool {
+        let before = self.modules_in_effect(raw);
+        // A refused reload or a failed apply refuses every change at once: not the module's own.
+        let vector_ran = vector_refused(report).is_none();
+        for (name, (sent, spec)) in raw {
+            if !has_module_source(spec) {
+                continue;
+            }
+            match report.files.get(name) {
+                Some(FileOutcome::Refused { version, kept, .. })
+                    if vector_ran && version == sent =>
+                {
                     self.refused_modules
-                        .insert(file.name.clone(), version.clone());
+                        .insert(name.clone(), (version.clone(), kept.clone()));
                 }
-                Some(FileOutcome::Applied { .. }) => {
-                    self.refused_modules.remove(&file.name);
+                Some(FileOutcome::Applied { version }) if version == sent => {
+                    self.refused_modules.remove(name);
+                    self.modules_applied
+                        .insert(name.clone(), (version.clone(), spec.clone()));
                 }
                 _ => {}
             }
         }
-        self.refused_modules.retain(|name, version| {
-            configuration
-                .files
-                .iter()
-                .any(|file| file.name == *name && file.version == *version)
-        });
-        self.refused_modules != before
+        self.refused_modules
+            .retain(|name, (sent, _)| raw.get(name).is_some_and(|(version, _)| version == sent));
+        self.modules_applied
+            .retain(|name, _| raw.contains_key(name));
+        self.modules_in_effect(raw) != before
     }
 
     /// The step: apply when something changed (or a retry is due), sweep the read positions of
@@ -250,16 +352,17 @@ impl InEffect {
                         mono,
                         notes,
                     );
-                    // A module source Vector refused reads nothing: what the product's other
-                    // sources leave out for it goes back to them at once (#2118).
-                    if self.note_refused_modules(&configuration, &report) {
+                    // A module source's file Vector refused: the claims follow the version it
+                    // keeps, at once (#2118).
+                    let raw = raw_files(&own, &products_of(&wanted));
+                    if self.note_refused_modules(&raw, &report) {
                         let (again, _, _) = self.merged(&own, &products_of(&wanted), policy);
                         if again != configuration {
                             notes.extend(report.checkpoint_notes());
                             (configuration, report, claims) = self.apply_products(
                                 applier, &own, wanted, again, &served, policy, mono, notes,
                             );
-                            self.note_refused_modules(&configuration, &report);
+                            self.note_refused_modules(&raw, &report);
                         }
                     }
                     self.claims = claims;
@@ -380,7 +483,7 @@ impl InEffect {
         policy: &Policy,
         mono: Instant,
         notes: &mut Vec<String>,
-    ) -> (HostConfiguration, ApplyReport, Vec<NotRead>)
+    ) -> (HostConfiguration, ApplyReport, Claims)
     where
         V: Validator,
         S: VectorService,
@@ -544,6 +647,28 @@ struct Wanted {
 
 fn products_of(wanted: &[Wanted]) -> Vec<&Product> {
     wanted.iter().map(|w| &w.product).collect()
+}
+
+/// Every file of `own` and of `products` as handed over: name -> (version, spec).
+fn raw_files(own: &HostConfiguration, products: &[&Product]) -> BTreeMap<String, (String, Value)> {
+    let mut raw = BTreeMap::new();
+    for file in own
+        .files
+        .iter()
+        .chain(products.iter().flat_map(|p| p.configuration.files.iter()))
+    {
+        raw.entry(file.name.clone())
+            .or_insert_with(|| (file.version.clone(), file.spec.clone()));
+    }
+    raw
+}
+
+/// The sources of a file the claims changed.
+fn changed_sources(handed: &Value, claimed: &Value) -> Vec<String> {
+    source_ids(claimed)
+        .into_iter()
+        .filter(|id| handed["sources"].get(id) != claimed["sources"].get(id))
+        .collect()
 }
 
 /// The ids of the sources of one file's spec.

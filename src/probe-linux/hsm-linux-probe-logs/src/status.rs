@@ -32,6 +32,9 @@ pub enum SourceState {
     /// The last deletion pass deleted an undelivered file of this source after its retention
     /// (the delivery-bound retention, case 3); the detail says which and why.
     UndeliveredDeleted,
+    /// It reads containers another source reads too (#2118, 0.18.18): leaving them out could
+    /// lose them ([`crate::claims::Decided::read_twice`]); the detail says which and why.
+    ReadTwice,
     /// The server's configuration for it was refused; the last good one (if any) runs.
     NotApplied,
     /// The helper could not look at its files.
@@ -46,6 +49,7 @@ impl SourceState {
             SourceState::DeletionOff => "deletion off",
             SourceState::LineTooLong => "line too long",
             SourceState::UndeliveredDeleted => "undelivered deleted",
+            SourceState::ReadTwice => "read twice",
             SourceState::NotApplied => "not applied",
             SourceState::Error => "error",
         }

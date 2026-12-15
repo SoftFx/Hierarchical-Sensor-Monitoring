@@ -169,7 +169,9 @@ pub const SOURCE_DESCRIPTION: &str =
      `line too long` (a line over max_line_bytes, which Vector discards: the \
      file is not delivered and stays for its retention); `undelivered \
      deleted` (the last deletion pass deleted an undelivered file after its \
-     retention); `not applied` (the server's configuration was refused); \
+     retention); `read twice` (it reads containers another source reads \
+     too, because leaving them out could lose them); `not applied` (the \
+     server's configuration was refused); \
      `error` (the agent could not look at its files, or Vector does not \
      read it or one of its containers: see `Not read`). The comment names \
      the file, the container or the reason.";
@@ -240,7 +242,7 @@ pub fn table(names: &HostNames) -> Value {
         "source": {"folder": path(SOURCES), "type": "string", "aggregateData": true,
                    "description": SOURCE_DESCRIPTION,
                    "states": ["ok", "repeated first line", "deletion off", "line too long",
-                              "undelivered deleted", "not applied", "error"],
+                              "undelivered deleted", "read twice", "not applied", "error"],
                    "okState": "ok"}
     })
 }

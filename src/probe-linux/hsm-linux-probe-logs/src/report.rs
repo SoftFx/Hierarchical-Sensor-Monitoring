@@ -318,6 +318,36 @@ pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
     status.not_read = not_read;
 }
 
+/// Put the sources that read containers another source reads too into the status (#2118,
+/// [`crate::claims::Decided::read_twice`]): each named turns `read twice` with the text unless
+/// it is in a worse state already, and each is a problem.
+pub fn mark_read_twice(status: &mut Status, read_twice: Vec<NotRead>) {
+    let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for entry in &read_twice {
+        details
+            .entry(entry.source.as_str())
+            .or_default()
+            .push(entry.detail.as_str());
+    }
+    for (source, texts) in details {
+        let entry = status.sources.entry(source.to_string()).or_default();
+        if entry
+            .state
+            .is_none_or(|state| state <= SourceState::ReadTwice)
+        {
+            *entry = SourceStatus {
+                state: Some(SourceState::ReadTwice),
+                detail: Some(texts.join("; ")),
+            };
+        }
+    }
+    status.problems.extend(
+        read_twice
+            .iter()
+            .map(|entry| format!("read twice: {}", entry.line())),
+    );
+}
+
 pub fn source_states(
     applied: Option<&ApplyReport>,
     sources: &[FileSource],
@@ -449,6 +479,52 @@ pub fn problem_of(report: &ApplyReport) -> Option<String> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// #2118, review of 5f0d60b4f: a source that reads containers another source reads too says
+    /// so in its state, unless it is in a worse state already; each is a problem.
+    #[test]
+    fn a_source_read_twice_says_so_unless_its_state_is_worse() {
+        let mut status = Status::new(0, 0);
+        status.sources.insert(
+            "refused".into(),
+            SourceStatus {
+                state: Some(SourceState::NotApplied),
+                detail: Some("x.json 1: bad".into()),
+            },
+        );
+        let entry = |source: &str, detail: &str| NotRead {
+            source: source.into(),
+            container: None,
+            detail: detail.into(),
+        };
+        mark_read_twice(
+            &mut status,
+            vec![
+                entry("conv", "a"),
+                entry("conv", "b"),
+                entry("refused", "c"),
+            ],
+        );
+        assert_eq!(
+            status.sources["conv"],
+            SourceStatus {
+                state: Some(SourceState::ReadTwice),
+                detail: Some("a; b".into()),
+            }
+        );
+        assert_eq!(
+            status.sources["refused"].state,
+            Some(SourceState::NotApplied)
+        );
+        assert_eq!(
+            status.problems,
+            [
+                "read twice: conv: a",
+                "read twice: conv: b",
+                "read twice: refused: c"
+            ]
+        );
+    }
 
     fn behind(ino: u64, position: u64, end: u64) -> Undelivered {
         Undelivered {
