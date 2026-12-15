@@ -441,7 +441,7 @@ namespace HSMServer.Core.ProductLogs.Host
                             return new HostReportedSource(component, components.GetValueOrDefault(component), (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
                                 s.LastValue?.LastUpdateTime ?? DateTime.MinValue);
                         })
-                        .Where(s => s.At >= reportedAt - StaleSourceReport && (!current || runs.Contains(s.ComponentId)))
+                        .Where(s => s.At >= StaleBefore(reportedAt) && (!current || runs.Contains(s.ComponentId)))
                         .OrderBy(s => s.ComponentId, StringComparer.Ordinal)
                         .ToList();
 
@@ -506,8 +506,10 @@ namespace HSMServer.Core.ProductLogs.Host
                 // Posted on a change and after the hourly key check; the agent's own configuration every minute.
                 var own = sensors.FirstOrDefault(s => $"{ReportFolder}/{s.DisplayName}" == ReportConfiguration)?.LastValue?.LastUpdateTime ?? DateTime.MinValue;
 
-                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, own > said.LastUpdateTime ? own : said.LastUpdateTime,
-                    SharedSources(folder, report.Version, additional.Value, tag, own)));
+                // An agent that ships other products only posts no configuration of its own (review of 5f0d60b4f, point 3).
+                var at = own > said.LastUpdateTime ? own : said.LastUpdateTime;
+
+                rows.Add(Row(HostNameOf(folder), report, additional.Value, true, at, SharedSources(folder, report.Version, additional.Value, tag, at)));
             }
 
             return [.. rows.GroupBy(r => r.Host ?? Guid.NewGuid().ToString(), StringComparer.OrdinalIgnoreCase)
@@ -534,9 +536,13 @@ namespace HSMServer.Core.ProductLogs.Host
                 .Where(s => s.DisplayName.StartsWith(prefix, StringComparison.Ordinal) && components.ContainsKey(s.DisplayName))
                 .Select(s => new HostReportedSource(s.DisplayName, components[s.DisplayName], (s.LastValue as StringValue)?.Value, s.LastValue?.Comment,
                     s.LastValue?.LastUpdateTime ?? DateTime.MinValue))
-                .Where(s => s.At >= reportedAt - StaleSourceReport)
+                .Where(s => s.At >= StaleBefore(reportedAt))
                 .OrderBy(s => s.ComponentId, StringComparer.Ordinal)];
         }
+
+        // A source report older than this is one the agent no longer runs; no report time at all keeps every source.
+        private static DateTime StaleBefore(DateTime reportedAt) =>
+            reportedAt - DateTime.MinValue > StaleSourceReport ? reportedAt - StaleSourceReport : DateTime.MinValue;
 
         // The agents' report folders of a product. Walks the folders only: a product may have a hundred thousand sensors.
         private static IEnumerable<ProductModel> ReportFolders(ProductModel node)

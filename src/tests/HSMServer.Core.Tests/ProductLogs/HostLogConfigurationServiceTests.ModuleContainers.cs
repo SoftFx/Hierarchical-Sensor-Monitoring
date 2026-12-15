@@ -220,6 +220,30 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).Sources);
         }
 
+        // Review of 5f0d60b4f, point 3: an agent that ships other products only posts no configuration of its own; its row
+        // is judged by the time of its report on the other products, and the cutoff of stale sources does not underflow.
+        [Fact]
+        public async Task ASharedAgentWithoutAConfigurationOfItsOwn_IsJudgedByItsReportOnTheOtherProducts()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+
+            var newer = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional).ModuleContainers;
+            var api = newer.Sources.Single(s => s.SourceId == "container:api/out").ComponentId;
+            var worker = newer.Sources.Single(s => s.SourceId == "container:worker/audit").ComponentId;
+
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{worker}", "ok", time: DateTime.UtcNow.AddMinutes(-20));
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{api}", "ok");
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
+                $"serves also: {product.DisplayName}; {product.DisplayName}: applied {newer.Configuration.VersionFor(knownSources: true)}");
+
+            var row = Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), []));
+            Assert.Equal(["container:api/out"], row.Sources.Select(s => s.SourceId));
+        }
+
         // The agents send their plain version (~ci is only in a CI build's Debian package name); the gate compares
         // major.minor.patch and, defensively, drops a Debian suffix or a pre-release should one be sent (review of eaed43ccc,
         // point 7).
