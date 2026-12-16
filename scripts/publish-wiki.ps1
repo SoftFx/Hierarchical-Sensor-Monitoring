@@ -21,6 +21,8 @@ param(
 #   publish. Those pages are updated freely.
 # - A page that exists in the wiki but is not owned (for example Home.md written by hand) is a
 #   conflict. It is replaced only when named in -Overwrite; from then on it is owned.
+# - GitHub treats page names that differ only in case (Access-keys, Access-Keys) as one page, so such
+#   a page counts as the same one and is renamed when it is replaced.
 # - A page is deleted only with -Prune, and only when it is owned and no longer in docs/wiki.
 #
 # Pages are taken from a git ref, not from the working tree, so only committed (by default: merged)
@@ -87,10 +89,13 @@ try {
 
     # 3. The plan.
     $added = @(); $updated = @(); $unchanged = @(); $conflicts = @(); $taken = @()
+    # Keys of a PowerShell hashtable ignore case: the value is the name the wiki has now.
+    $current = @{}
+    foreach ($file in @(Get-ChildItem -Path $wiki -File)) { $current[$file.Name] = $file.Name }
     foreach ($page in $pages) {
-        $target = Join-Path $wiki $page.Name
-        if (-not (Test-Path $target)) { $added += $page.Name; continue }
-        if ((Read-Text $target) -ceq (Read-Text $page.FullName)) { $unchanged += $page.Name; continue }
+        if (-not $current.ContainsKey($page.Name)) { $added += $page.Name; continue }
+        $target = Join-Path $wiki $current[$page.Name]
+        if ($current[$page.Name] -ceq $page.Name -and (Read-Text $target) -ceq (Read-Text $page.FullName)) { $unchanged += $page.Name; continue }
         if ($owned -contains $page.Name) { $updated += $page.Name; continue }
         if ($Overwrite -contains $page.Name) { $taken += $page.Name; continue }
         $conflicts += $page.Name
@@ -116,8 +121,9 @@ try {
         Write-Host ""
         Write-Host "Conflicts: these pages exist in the wiki, were not published from $Source, and differ:" -ForegroundColor Yellow
         foreach ($name in $conflicts) {
-            $last = (& git -C $wiki log -1 --format="%an, %ad" --date=short -- $name).Trim()
-            Write-Host "  $name (last changed by $last)" -ForegroundColor Yellow
+            $last = (& git -C $wiki log -1 --format="%an, %ad" --date=short -- $current[$name]).Trim()
+            $now = if ($current[$name] -cne $name) { ", there as $($current[$name])" } else { '' }
+            Write-Host "  $name$now (last changed by $last)" -ForegroundColor Yellow
         }
         Write-Host "Replace them only on purpose: add -Overwrite $($conflicts -join ',')" -ForegroundColor Yellow
         if ($Apply) { throw "Not published: unresolved conflicts." }
@@ -135,6 +141,7 @@ try {
 
     # 4. Publish.
     foreach ($name in @($added + $updated + $taken)) {
+        if ($current.ContainsKey($name) -and $current[$name] -cne $name) { Invoke-Git -C $wiki mv -f -- $current[$name] $name }
         Write-Text (Join-Path $wiki $name) (Read-Text (Join-Path $srcDir $name))
     }
     if ($Prune) { foreach ($name in $gone) { Remove-Item (Join-Path $wiki $name) } }
