@@ -719,6 +719,7 @@ fn a_pattern_that_matches_every_hidden_name_still_deletes_the_file() {
     assert!(host.journal_entries().is_empty());
     let states = hsm_linux_probe_logs::report::source_states(
         None,
+        true,
         &host.sources(),
         &host.policies,
         &Survey::default(),
@@ -790,6 +791,7 @@ fn a_hidden_name_another_source_reads_is_never_used() {
     assert!(host.journal_entries().is_empty());
     let states = hsm_linux_probe_logs::report::source_states(
         None,
+        true,
         &host.sources(),
         &host.policies,
         &Survey::default(),

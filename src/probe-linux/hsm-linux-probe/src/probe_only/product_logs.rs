@@ -644,7 +644,6 @@ mod tests {
         let others: Vec<String> = (0..others)
             .map(|i| format!("p0a1b2c3d-src-{i:03}"))
             .collect();
-        status.additional_containers.extend(others.iter().cloned());
         for id in own.chain(others) {
             status.sources.insert(
                 id,

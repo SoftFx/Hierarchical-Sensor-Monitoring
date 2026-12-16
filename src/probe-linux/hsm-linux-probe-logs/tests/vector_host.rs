@@ -1107,7 +1107,7 @@ fn validate_goldens(name: &str, goldens: &[(&str, &str)]) {
 }
 
 /// As [`validate_goldens`], under a policy that allows the container name prefixes given, and
-/// with `decide` after the helper's claims (`additional::merge`), every file required to render.
+/// with `decide` after the helper's claims (`claims::decide`), every file required to render.
 fn validate_goldens_with(name: &str, goldens: &[(&str, &str)], containers: &[&str], decide: bool) {
     let mut configuration = HostConfiguration::default();
     for (variable, file) in goldens {
@@ -1133,10 +1133,9 @@ fn validate_goldens_with(name: &str, goldens: &[(&str, &str)], containers: &[&st
         .check()
         .expect("the goldens together are one configuration");
     if decide {
-        let (decided, refused) = hsm_linux_probe_logs::additional::merge(&configuration, &[]);
-        assert!(refused.is_empty(), "{refused:?}");
-        assert_ne!(decided, configuration, "the claims leave something out");
-        configuration = decided;
+        let sent = configuration.clone();
+        hsm_linux_probe_logs::claims::decide(&mut configuration.files, &Default::default());
+        assert_ne!(sent, configuration, "the claims leave something out");
     }
     let host = Host::new(name, Duration::from_secs(5));
     let policy = Policy {

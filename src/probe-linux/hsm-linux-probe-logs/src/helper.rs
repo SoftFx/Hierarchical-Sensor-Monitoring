@@ -18,8 +18,8 @@ use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
 use crate::report::{
-    mark_not_read, mark_read_twice, pass_problems, source_states, Counter, DeletionTotals,
-    NotReadJudge, PassReadErrors, ReadErrorTracker,
+    mark, pass_problems, source_states, Counter, DeletionTotals, NotReadJudge, PassReadErrors,
+    ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{Status, VectorStatus};
@@ -250,8 +250,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             self.errors.add(metrics.errors_total);
             self.discarded.add(metrics.discarded_events_total);
         }
+        let running = matches!(active, Ok(true));
         status.vector = VectorStatus {
-            running: matches!(active, Ok(true)) && metrics.is_ok(),
+            running: running && metrics.is_ok(),
             errors_total: self.errors.total,
             discarded_events_total: self.discarded.total,
         };
@@ -265,57 +266,32 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 .applied
                 .as_ref()
                 .map(|(_, _, report, _)| report),
+            running,
             &sources,
             &policies,
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
 
-        // The other products' container sources, whose state the probe posts beside the own
-        // sources (#2118).
-        status.additional_containers = self
-            .in_effect
-            .applied
-            .as_ref()
-            .map(|(configuration, _, _, _)| additional_container_sources(configuration))
-            .unwrap_or_default();
-
-        // 6. The sources that read containers another source reads too rather than lose them
-        // (#2118); then what Vector does not read: the containers held, the sources it reported
-        // read errors for (#2101), and the containers another product's source reads (#2118).
-        mark_read_twice(status, self.in_effect.claims_read_twice());
-        let mut not_read = self.containers.not_read(now_ms);
-        not_read.extend(self.in_effect.claims_not_read());
+        // 6. What Vector does not read: the containers held, the sources it reported read errors
+        // for (#2101), the containers another product's source reads; and what is read twice
+        // (#2118).
+        let mut not_read = self.in_effect.claims.not_read.clone();
+        not_read.extend(self.containers.not_read(now_ms));
         not_read.extend(
             self.not_read
                 .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
         );
-        mark_not_read(status, not_read);
+        // A source that is gone says nothing: a hold outlives it, and would keep its place among
+        // the sensors.
+        if let Some((_, _, report, _)) = &self.in_effect.applied {
+            not_read.retain(|entry| report.sources.contains_key(&entry.source));
+        }
+        mark(status, not_read, self.in_effect.claims.read_twice.clone());
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
         }
     }
-}
-
-/// The `docker_logs` sources of the additional products (their ids carry a product's tag).
-fn additional_container_sources(
-    configuration: &crate::host_config::HostConfiguration,
-) -> std::collections::BTreeSet<String> {
-    configuration
-        .files
-        .iter()
-        .filter_map(|file| {
-            file.spec
-                .get("sources")
-                .and_then(serde_json::Value::as_object)
-        })
-        .flatten()
-        .filter(|(id, source)| {
-            crate::additional::tag_of_name(id).is_some()
-                && source.get("type").and_then(serde_json::Value::as_str) == Some("docker_logs")
-        })
-        .map(|(id, _)| id.clone())
-        .collect()
 }
 
 fn not_found(path: &Path) -> bool {

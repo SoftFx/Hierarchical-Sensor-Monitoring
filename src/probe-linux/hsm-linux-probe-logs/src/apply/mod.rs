@@ -57,7 +57,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::additional::{self, Served};
-use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
+use crate::claims::{self, ProductTag};
+use crate::host_config::{ConfigFile, HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
 use crate::platform::PathFlavor;
 use crate::policy::Policy;
@@ -332,6 +333,10 @@ pub struct ApplyReport {
     /// later pass keeps of their read positions.
     #[serde(skip)]
     pub additional: Served,
+    /// The spec of each file in effect after the apply, whatever came of it, with what its
+    /// container sources leave out ([`claims::said`]).
+    #[serde(skip)]
+    pub in_effect: BTreeMap<String, Value>,
 }
 
 impl ApplyReport {
@@ -354,6 +359,31 @@ impl ApplyReport {
     /// again ([`Applier::sweep_checkpoints`]).
     pub fn retry_wanted(&self) -> bool {
         !self.complete()
+    }
+
+    /// Why the source file `name` is not in effect in the version sent with the rest of its
+    /// product's configuration (its pipeline); `None`: it is.
+    pub fn not_in_effect(&self, name: &str) -> Option<String> {
+        if let VectorOutcome::Failed { reason } = &self.vector {
+            return Some(format!("Vector does not run with it: {reason}"));
+        }
+        if !self.files.contains_key(name) {
+            return Some(format!("{name} was not applied"));
+        }
+        let tag = additional::tag_of_name(name);
+        self.files
+            .iter()
+            .filter(|(other, _)| {
+                *other == name
+                    || (additional::tag_of_name(other) == tag
+                        && !self.sources.values().any(|file| file == *other))
+            })
+            .find_map(|(other, outcome)| match outcome {
+                FileOutcome::Refused {
+                    version, reason, ..
+                } => Some(format!("{other} {version}: {reason}")),
+                _ => None,
+            })
     }
 
     /// The part of the report about one product (#2118 part 6c): its files, sources and pruning
@@ -404,11 +434,16 @@ impl ApplyReport {
     }
 }
 
-/// What `applied.json` keeps: the configuration version and each file's version.
+/// What `applied.json` keeps: the configuration version, and each file's version and spec.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedState {
     pub version: String,
     pub files: BTreeMap<String, String>,
+    /// The spec each file was rendered from, with what its container sources leave out; none of a
+    /// file an agent before 0.18.18 applied. A file kept while its new version is refused is
+    /// rendered from it again ([`claims::as_sent`]).
+    #[serde(default)]
+    pub specs: BTreeMap<String, Value>,
 }
 
 impl AppliedState {
@@ -522,6 +557,45 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     /// The file sources and sinks in effect now, from the files in the watched folder.
     pub fn topology_in_effect(&self) -> Result<Topology, String> {
         topology_in(&self.layout.config_dir())
+    }
+
+    /// The spec of each file in effect; of one only its text is known of, what that says.
+    fn specs_in_effect(&self) -> BTreeMap<String, Value> {
+        let mut specs = AppliedState::read(&self.layout.applied_file()).specs;
+        let texts = read_set(&self.layout.config_dir()).unwrap_or_default();
+        specs.retain(|name, _| texts.contains_key(name));
+        for (name, text) in texts {
+            specs.entry(name).or_insert_with(|| claims::of_text(&text));
+        }
+        specs
+    }
+
+    /// What is in effect as it was sent, by product, with its logins (for a product whose handover
+    /// is missing when the agent starts): only files whose spec is known.
+    pub fn products_in_effect(&self) -> BTreeMap<ProductTag, HostConfiguration> {
+        let applied = AppliedState::read(&self.layout.applied_file());
+        let mut products: BTreeMap<ProductTag, HostConfiguration> = BTreeMap::new();
+        let of = |name: &str| additional::tag_of_name(name).map(str::to_string);
+        for (name, spec) in &applied.specs {
+            let product = products.entry(of(name)).or_default();
+            product.version.clone_from(&applied.version);
+            product.files.push(ConfigFile {
+                name: name.clone(),
+                version: applied.files.get(name).cloned().unwrap_or_default(),
+                spec: claims::as_sent(spec),
+            });
+        }
+        for (key, value) in self.secrets_in_effect().unwrap_or_default().0 {
+            if let Some(product) = products.get_mut(&of(&key)) {
+                product.secrets.0.insert(key, value);
+            }
+        }
+        products
+    }
+
+    fn secrets_in_effect(&self) -> Option<Secrets> {
+        let bytes = fs::read(self.layout.secrets_file()).ok()?;
+        serde_json::from_slice(&bytes).ok().map(Secrets)
     }
 
     /// Validate the staging set (staging base + every file in it) with the folders `dirs` (the
@@ -675,6 +749,27 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                         .cloned(),
                 )
                 .collect();
+            // What goes, goes together when it can: files of several products gone at once may need
+            // logins that are all gone (#2118), so no one of them validates with the others left.
+            let gone: Vec<String> = pending
+                .iter()
+                .filter(|name| !matches!(rendered.get(*name), Some(Ok(_))))
+                .cloned()
+                .collect();
+            if gone.len() > 1 {
+                for name in &gone {
+                    self.stage(name, None)?;
+                }
+                let goes = self.validate_staging(&desired.secrets, dirs).is_ok();
+                for name in &gone {
+                    if goes {
+                        candidate.remove(name);
+                        pending.remove(name);
+                    } else {
+                        self.stage(name, candidate.get(name).map(String::as_str))?;
+                    }
+                }
+            }
             loop {
                 let mut progress = false;
                 // The own files first, then each other product's (#2118 part 6c-2): when two
@@ -823,12 +918,13 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             local: None,
             local_listing: None,
             additional: served.clone(),
+            in_effect: BTreeMap::new(),
         };
-        if let Err(reason) = desired.check() {
-            report.vector = VectorOutcome::Failed { reason };
-            return report;
-        }
-        match self.apply_checked(desired, policy, &mut report) {
+        let applied = desired
+            .check()
+            .and_then(|()| self.apply_checked(desired, policy, &mut report));
+        report.in_effect = self.specs_in_effect();
+        match applied {
             Ok(()) => {}
             Err(reason) => {
                 report.vector = VectorOutcome::Failed {
@@ -857,12 +953,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             layout.own_dir(&dir)?;
         }
         layout.prepare_data_dir(&layout.data_dir())?;
-        let applied = AppliedState::read(&layout.applied_file());
+        let mut applied = AppliedState::read(&layout.applied_file());
         let mut current = read_set(&layout.config_dir())?;
-        let current_secrets = fs::read(layout.secrets_file())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(Secrets);
+        let current_secrets = self.secrets_in_effect();
         let live_base = layout.base_file(&layout.secrets_file());
         let base_changed = fs::read_to_string(layout.config_dir().join(BASE_FILE))
             .ok()
@@ -898,6 +991,29 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 current.remove(name);
             }
         }
+        // The set in effect with nothing left out for another source: what every change is tried on
+        // top of, so a file that stays because its new version is refused leaves nothing out for a
+        // source that may be gone (#2118).
+        let mut plain = current.clone();
+        for (name, text) in &mut plain {
+            let Some(spec) = applied.specs.get_mut(name) else {
+                continue;
+            };
+            if claims::reads_containers(spec) {
+                if let Ok(rendered) = schema::render(&claims::as_sent(spec), policy) {
+                    *text = rendered;
+                }
+            }
+        }
+        if !disallowed.is_empty() {
+            // Vector is stopped and some readers are gone: what is left reads all it may.
+            self.write_set(&current, &plain, None)?;
+            current.clone_from(&plain);
+            applied.specs.retain(|name, _| plain.contains_key(name));
+            for spec in applied.specs.values_mut() {
+                *spec = claims::as_sent(spec);
+            }
+        }
 
         // Staging: the base pointing at the staged logins, the logins, the set in effect.
         let staged_secrets = layout.staging_dir().join("secrets.json");
@@ -910,19 +1026,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 layout.base_file(&staged_secrets).as_bytes(),
             )
             .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
-        self.stage_set(&current)?;
-
-        // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
-        let files_sent: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
-            .files
-            .iter()
-            .map(|file| (file.name.as_str(), file))
-            .collect();
-        let originals: BTreeMap<String, Result<String, String>> = desired
-            .files
-            .iter()
-            .map(|file| (file.name.clone(), schema::render(&file.spec, policy)))
-            .collect();
+        self.stage_set(&plain)?;
 
         // The `local` folder (see the module). A configuration with no file stops Vector, which then
         // reads the folder no more: it is neither judged nor reported, and never holds the stop.
@@ -931,74 +1035,106 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // configuration sent has (a fresh host, the first configuration after an empty one, a file
         // a narrowed policy removed), and a failure of HSM's own set (new logins) is not its.
         let with_local = vec![layout.local_dir()];
-        let reached = if desired.files.is_empty() {
-            self.reach(desired, &originals, &current, secrets_changed, &[], report)?
+        let held = Held {
+            applied: &applied,
+            current: &current,
+            disallowed: &disallowed,
+            stopped_for_policy,
+            secrets_changed,
+        };
+        let local_files = if desired.files.is_empty() {
+            None
         } else {
-            let held = Held {
-                applied: &applied,
-                current: &current,
-                disallowed: &disallowed,
-                stopped_for_policy,
-                secrets_changed,
-            };
-            let files = match self.local_files(report) {
-                Ok(files) => files,
+            match self.local_files(report) {
+                Ok(files) => Some(files),
                 Err(error) => return self.hold(desired, &held, false, &error, report),
-            };
-            if files == 0 || self.validate_staging(&desired.secrets, &with_local).is_ok() {
-                // Valid with the set in effect: every change is tried with it, so a change that
-                // clashes with it (a duplicate id) is refused alone.
-                report.local = Some(LocalStatus::valid(files));
-                self.reach(
-                    desired,
-                    &originals,
-                    &current,
-                    secrets_changed,
-                    &with_local,
-                    report,
-                )?
-            } else {
-                let without =
-                    self.reach(desired, &originals, &current, secrets_changed, &[], report)?;
-                if without.secrets_ok {
-                    self.stage_set(&without.candidate)?;
-                    if let Err(with) = self.validate_staging(&desired.secrets, &with_local) {
-                        let error = local::first_error(&with);
-                        report.local = Some(LocalStatus::invalid(files, error.clone()));
-                        return self.hold(desired, &held, true, &error, report);
-                    }
-                    report.local = Some(LocalStatus::valid(files));
-                } else {
-                    // HSM's own set fails with the new logins: the folder cannot be judged now.
-                    report.local = None;
-                }
-                without
             }
         };
+        // What each container source leaves out, decided as if everything sent were taken; when a
+        // product proves not to be (a file of it refused, or not removed), decided again without it
+        // and tried from the start, before anything is in place (#2118, [`claims`]). The products
+        // left out only grow, so this ends.
+        let mut not_clean: BTreeSet<ProductTag> = BTreeSet::new();
+        let (reached, sent) = loop {
+            let mut sent = desired.files.clone();
+            claims::decide(&mut sent, &not_clean);
+            // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
+            let originals: BTreeMap<String, Result<String, String>> = sent
+                .iter()
+                .map(|file| (file.name.clone(), schema::render(&file.spec, policy)))
+                .collect();
+            let reached = match local_files {
+                None => self.reach(desired, &originals, &plain, secrets_changed, &[], report)?,
+                // Valid with the set in effect: every change is tried with it, so a change that
+                // clashes with it (a duplicate id) is refused alone.
+                Some(files)
+                    if files == 0
+                        || self.validate_staging(&desired.secrets, &with_local).is_ok() =>
+                {
+                    report.local = Some(LocalStatus::valid(files));
+                    self.reach(
+                        desired,
+                        &originals,
+                        &plain,
+                        secrets_changed,
+                        &with_local,
+                        report,
+                    )?
+                }
+                Some(files) => {
+                    let without =
+                        self.reach(desired, &originals, &plain, secrets_changed, &[], report)?;
+                    if without.secrets_ok {
+                        self.stage_set(&without.candidate)?;
+                        if let Err(with) = self.validate_staging(&desired.secrets, &with_local) {
+                            let error = local::first_error(&with);
+                            report.local = Some(LocalStatus::invalid(files, error.clone()));
+                            return self.hold(desired, &held, true, &error, report);
+                        }
+                        report.local = Some(LocalStatus::valid(files));
+                    } else {
+                        // HSM's own set fails with the new logins: the folder cannot be judged now.
+                        report.local = None;
+                    }
+                    without
+                }
+            };
+            let refused = reached.not_clean();
+            if !reached.secrets_ok || refused.is_subset(&not_clean) {
+                break (reached, sent);
+            }
+            not_clean.extend(refused);
+            self.stage_set(&plain)?;
+        };
         let Reached {
-            candidate,
+            mut candidate,
             rendered,
             reasons,
             secrets_ok,
         } = reached;
+        if !secrets_ok {
+            // Nothing changes: what runs, with what it leaves out, stays.
+            candidate.clone_from(&current);
+        }
         let secrets_written = secrets_changed && secrets_ok;
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
-        for (name, file) in &files_sent {
+        for file in &sent {
+            let name = &file.name;
             let text = rendered
-                .get(*name)
+                .get(name)
                 .and_then(|text| text.as_ref().ok())
                 .map(String::as_str);
-            let outcome = match reasons.get(*name) {
+            let outcome = match reasons.get(name) {
                 Some(reason)
-                    if text.is_none() || candidate.get(*name).map(String::as_str) != text =>
+                    if text.is_none() || candidate.get(name).map(String::as_str) != text =>
                 {
                     FileOutcome::Refused {
                         version: file.version.clone(),
                         reason: redact(reason, &desired.secrets),
                         kept: candidate
-                            .get(*name)
+                            .get(name)
                             .map(|_| version_of(name).unwrap_or_default()),
                     }
                 }
@@ -1006,7 +1142,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     version: file.version.clone(),
                 },
             };
-            report.files.insert((*name).to_string(), outcome);
+            report.files.insert(name.clone(), outcome);
         }
         // What was taken out matters only of a file applied without it.
         report
@@ -1020,7 +1156,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         }
         for name in current
             .keys()
-            .filter(|name| !originals.contains_key(name.as_str()))
+            .filter(|name| !rendered.contains_key(name.as_str()))
         {
             let outcome = if candidate.contains_key(name) {
                 FileOutcome::RemovalRefused {
@@ -1055,14 +1191,24 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         )?;
         let mut state = AppliedState {
             version: desired.version.clone(),
-            files: BTreeMap::new(),
+            ..AppliedState::default()
         };
         for name in candidate.keys() {
-            let version = match report.files.get(name) {
-                Some(FileOutcome::Applied { version }) => version.clone(),
-                _ => version_of(name).unwrap_or_default(),
+            let applied_now = matches!(report.files.get(name), Some(FileOutcome::Applied { .. }));
+            let (version, spec) = match sent.iter().find(|file| file.name == *name) {
+                Some(file) if applied_now => (file.version.clone(), Some(file.spec.clone())),
+                _ => (
+                    version_of(name).unwrap_or_default(),
+                    applied.specs.get(name).map(claims::as_sent),
+                ),
             };
             state.files.insert(name.clone(), version);
+            if let Some(spec) = spec {
+                state.specs.insert(name.clone(), spec);
+            }
+        }
+        if !secrets_ok {
+            state.specs.clone_from(&applied.specs);
         }
         let save_state = |state: &AppliedState| {
             layout
@@ -1135,6 +1281,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                             .keys()
                             .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
                             .collect();
+                        state.specs.clone_from(&applied.specs);
                         state.version.clone_from(&applied.version);
                         save_state(&state)?;
                         if down {
@@ -1227,6 +1374,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     .keys()
                     .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
                     .collect(),
+                specs: held.applied.specs.clone(),
             };
             self.layout
                 .write_private(
@@ -1481,6 +1629,27 @@ struct Reached {
     secrets_ok: bool,
 }
 
+impl Reached {
+    /// The products not everything sent of which is in effect: a file refused (kept or not), or one
+    /// no longer sent that stays.
+    fn not_clean(&self) -> BTreeSet<ProductTag> {
+        let gone = self
+            .candidate
+            .keys()
+            .filter(|name| !self.rendered.contains_key(*name));
+        self.rendered
+            .iter()
+            .filter(|(name, text)| {
+                self.reasons.contains_key(*name)
+                    && (text.is_err() || self.candidate.get(*name) != text.as_ref().ok())
+            })
+            .map(|(name, _)| name)
+            .chain(gone)
+            .map(|name| additional::tag_of_name(name).map(str::to_string))
+            .collect()
+    }
+}
+
 /// The outcome of each changed file after a rollback to `current`: a change applied is refused and
 /// a removal refused, each naming the version of `applied` (the state before this apply) that is
 /// in effect again.
@@ -1648,7 +1817,7 @@ pub fn remove_checkpoints(
 }
 
 /// Source id -> file name, for every source a sent file's spec names (refused or not).
-fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
+pub(crate) fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for file in &desired.files {
         if let Some(serde_json::Value::Object(sources)) = file.spec.get("sources") {
@@ -1770,6 +1939,7 @@ mod tests {
             local: None,
             local_listing: None,
             additional: Served::default(),
+            in_effect: BTreeMap::new(),
         };
         assert!(report.complete(), "a cleanup problem is no failed apply");
         assert!(

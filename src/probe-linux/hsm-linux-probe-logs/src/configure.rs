@@ -18,19 +18,18 @@
 //! * Read positions: an own source's follow the own `knownSources`, a tagged one's its product
 //!   ([`Served`]); while the products' handover cannot be read, no tagged folder is touched.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
 use crate::additional::{self, Handover, Product, Served};
-use crate::apply::{Applier, ApplyReport, FileOutcome, StateFs, Validator, VectorOutcome};
+use crate::apply::{self, Applier, ApplyReport, FileOutcome, StateFs, Validator, VectorOutcome};
+use crate::claims::{self, Said};
 use crate::host_config::HostConfiguration;
 use crate::metrics::MetricsSource;
 use crate::policy::Policy;
 use crate::report::problem_of;
 use crate::service::VectorService;
-use crate::status::{AdditionalStatus, ConfigurationStatus, NotRead, Status};
+use crate::status::{AdditionalStatus, ConfigurationStatus, Status};
 
 /// What one pass hands the step.
 pub struct Inputs<'a> {
@@ -67,214 +66,11 @@ pub struct InEffect {
     /// reload, or logins that broke the set), with why and when: not tried again until they
     /// change or the retry period has passed, so they never hold the own product back.
     additional_held: BTreeMap<String, (HostConfiguration, String, Instant)>,
-    /// What the claims of the configuration in effect report ([`crate::claims`]), decided with it.
-    claims: Claims,
-    /// The files of container sources Vector refused (#2118): file -> (the version sent, the
-    /// version Vector keeps of it, if any). While that version is sent, the claims follow the
-    /// file in effect: the kept version's spec when it is known
-    /// ([`InEffect::containers_applied`]), otherwise the source counts as not applied, so other
-    /// sources read its containers too (read twice, never by nobody; the file is `not applied`
-    /// with Vector's reason).
-    refused_containers: BTreeMap<String, (String, Option<String>)>,
-    /// The container sources' files as last applied: file -> (version, spec as Vector got it,
-    /// with what the claims left out), so the claims can follow a version Vector keeps.
-    containers_applied: BTreeMap<String, (String, Value)>,
-}
-
-/// What the claims of a configuration report.
-#[derive(Clone, Debug, Default)]
-struct Claims {
-    /// The sources that leave containers out because another product's source reads them.
-    not_read: Vec<NotRead>,
-    /// The sources that read containers another source reads too, rather than lose them.
-    read_twice: Vec<NotRead>,
+    /// What the container sources in effect say of one another, after the last apply.
+    pub claims: Said,
 }
 
 impl InEffect {
-    /// The sources of the configuration in effect that leave containers out because another
-    /// product's source reads them ([`crate::claims`]), for the status.
-    pub fn claims_not_read(&self) -> Vec<NotRead> {
-        if self.applied.is_none() {
-            return Vec::new();
-        }
-        self.claims.not_read.clone()
-    }
-
-    /// The sources of the configuration in effect that read containers another source reads too,
-    /// because leaving them out could lose them ([`crate::claims::Decided::read_twice`]).
-    pub fn claims_read_twice(&self) -> Vec<NotRead> {
-        if self.applied.is_none() {
-            return Vec::new();
-        }
-        self.claims.read_twice.clone()
-    }
-
-    /// Of the container sources' files Vector refused in the version sent now (`raw`: every file
-    /// as handed over), the spec of the version it keeps where it is known, and the files whose
-    /// source runs nothing known here.
-    fn containers_in_effect(
-        &self,
-        raw: &BTreeMap<String, (String, Value)>,
-    ) -> (BTreeMap<String, Value>, BTreeSet<String>) {
-        let mut kept = BTreeMap::new();
-        let mut unknown = BTreeSet::new();
-        for (name, (sent, kept_version)) in &self.refused_containers {
-            if raw.get(name).map(|(version, _)| version) != Some(sent) {
-                continue;
-            }
-            match kept_version.as_ref().and_then(|k| {
-                self.containers_applied
-                    .get(name)
-                    .filter(|(version, _)| version == k)
-            }) {
-                Some((_, spec)) => {
-                    kept.insert(name.clone(), spec.clone());
-                }
-                None => {
-                    unknown.insert(name.clone());
-                }
-            }
-        }
-        (kept, unknown)
-    }
-
-    /// `own` with `products` beside it ([`additional::merge_with`]), every container read once
-    /// as the files are in effect here: a source is taken as applied unless its file is refused
-    /// by the helper's own checks under `policy`; a container source's file Vector refused counts
-    /// as the version Vector keeps of it (its spec as last applied, which the claims cannot
-    /// change), or as not applied when that is not known (review of 5f0d60b4f, point 1). A file
-    /// the claims would make refused stays as handed over and its sources read twice instead
-    /// (point 2).
-    fn merged(
-        &self,
-        own: &HostConfiguration,
-        products: &[&Product],
-        policy: &Policy,
-    ) -> (HostConfiguration, Vec<additional::Refused>, Claims) {
-        let raw = raw_files(own, products);
-        let (kept, unknown) = self.containers_in_effect(&raw);
-        let (decided, refused) = additional::merge_with(own, products, &|view| {
-            let mut here = additional::Here::default();
-            for file in &mut view.files {
-                if let Some(spec) = kept.get(&file.name) {
-                    file.spec = spec.clone();
-                    here.fixed.extend(source_ids(spec));
-                } else if unknown.contains(&file.name)
-                    || crate::schema::render(&file.spec, policy).is_err()
-                {
-                    here.not_applied.extend(source_ids(&file.spec));
-                }
-            }
-            crate::claims::follow_modules(view, &here.fixed);
-            here
-        });
-        let crate::claims::Decided {
-            mut configuration,
-            mut not_read,
-            mut read_twice,
-        } = decided;
-        for name in &unknown {
-            let (Some((_, spec)), Some((_, Some(version)))) =
-                (raw.get(name), self.refused_containers.get(name))
-            else {
-                continue;
-            };
-            // After a start of the agent: what the version Vector keeps reads is not known here.
-            for source in source_ids(spec) {
-                read_twice.push(NotRead {
-                    source,
-                    container: None,
-                    detail: format!(
-                        "Vector refuses this source's new configuration and keeps {version} of it, \
-                         applied before the agent started: the containers that one reads may be \
-                         read by other sources too"
-                    ),
-                });
-            }
-        }
-        let mut reverted = BTreeSet::new();
-        for file in &mut configuration.files {
-            let Some((_, handed)) = raw.get(&file.name) else {
-                continue;
-            };
-            if kept.contains_key(&file.name) {
-                // Vector refuses this version anyway: it is sent as handed over.
-                file.spec = handed.clone();
-                continue;
-            }
-            if file.spec == *handed {
-                continue;
-            }
-            let Err(reason) = crate::schema::render(&file.spec, policy) else {
-                continue;
-            };
-            if crate::schema::render(handed, policy).is_err() {
-                continue;
-            }
-            for id in changed_sources(handed, &file.spec) {
-                read_twice.push(NotRead {
-                    source: id.clone(),
-                    container: None,
-                    detail: format!(
-                        "containers other sources read are read here too: leaving them out would make this source's file refused ({reason})"
-                    ),
-                });
-                reverted.insert(id);
-            }
-            file.spec = handed.clone();
-        }
-        not_read.retain(|entry| !reverted.contains(&entry.source));
-        (
-            configuration,
-            refused,
-            Claims {
-                not_read,
-                read_twice,
-            },
-        )
-    }
-
-    /// After an apply of `applied` (`raw`: its files as handed over): a container source's file
-    /// Vector refused is remembered with the version it keeps, if any; one applied is
-    /// remembered as in effect. True when that changed how the claims see the files.
-    fn note_refused_containers(
-        &mut self,
-        raw: &BTreeMap<String, (String, Value)>,
-        applied: &HostConfiguration,
-        report: &ApplyReport,
-    ) -> bool {
-        let before = self.containers_in_effect(raw);
-        // A refused reload or a failed apply refuses every change at once: not the file's own.
-        let vector_ran = vector_refused(report).is_none();
-        for (name, (sent, spec)) in raw {
-            if !has_container_source(spec) {
-                continue;
-            }
-            match report.files.get(name) {
-                Some(FileOutcome::Refused { version, kept, .. })
-                    if vector_ran && version == sent =>
-                {
-                    self.refused_containers
-                        .insert(name.clone(), (version.clone(), kept.clone()));
-                }
-                Some(FileOutcome::Applied { version }) if version == sent => {
-                    self.refused_containers.remove(name);
-                    let spec = applied.files.iter().find(|file| file.name == *name);
-                    if let Some(spec) = spec.map(|file| file.spec.clone()) {
-                        self.containers_applied
-                            .insert(name.clone(), (version.clone(), spec));
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.refused_containers
-            .retain(|name, (sent, _)| raw.get(name).is_some_and(|(version, _)| version == sent));
-        self.containers_applied
-            .retain(|name, _| raw.contains_key(name));
-        self.containers_in_effect(raw) != before
-    }
-
     /// The step: apply when something changed (or a retry is due), sweep the read positions of
     /// sources that are gone, and write the own product's and each additional product's state
     /// into `status`. `for_host`: what of a configuration is this host's (the sources marked for
@@ -301,7 +97,7 @@ impl InEffect {
             retry_period,
             mono,
         } = inputs;
-        let (handover, served) = self.read_additional(additional, status);
+        let (handover, served) = self.read_additional(additional, applier, status);
         let mut applied_now = false;
         let shipped_additional = !self.additional_good.is_empty()
             || !self.additional_held.is_empty()
@@ -321,6 +117,10 @@ impl InEffect {
                 if own.is_some() || !handover.products.is_empty() || shipped_additional =>
             {
                 // Missing: the own configuration as the last apply had it (none before any).
+                if own.is_none() && self.own_last.is_none() {
+                    // The agent just started: what it applied before is on disk.
+                    self.own_last = applier.products_in_effect().remove(&None);
+                }
                 let own_missing = own.is_none() && self.own_last.is_none();
                 let own = match own {
                     Some(own) => for_host(&own),
@@ -351,7 +151,7 @@ impl InEffect {
                         }),
                     })
                     .collect();
-                let (configuration, refused, _) = self.merged(&own, &products_of(&wanted), policy);
+                let (configuration, refused) = additional::merge(&own, &products_of(&wanted));
                 merge_refused = refused;
                 let due = match &self.applied {
                     None => true,
@@ -365,30 +165,21 @@ impl InEffect {
                     }
                 };
                 if due {
-                    let (mut configuration, mut report, mut claims) = self.apply_products(
+                    let (configuration, mut report) = self.apply_products(
                         applier,
                         &own,
-                        wanted.clone(),
+                        wanted,
                         configuration,
                         &served,
                         policy,
                         mono,
                         notes,
                     );
-                    // A container source's file Vector refused: the claims follow the version it
-                    // keeps, at once (#2118).
-                    let raw = raw_files(&own, &products_of(&wanted));
-                    if self.note_refused_containers(&raw, &configuration, &report) {
-                        let (again, _, _) = self.merged(&own, &products_of(&wanted), policy);
-                        if again != configuration {
-                            notes.extend(report.checkpoint_notes());
-                            (configuration, report, claims) = self.apply_products(
-                                applier, &own, wanted, again, &served, policy, mono, notes,
-                            );
-                            self.note_refused_containers(&raw, &configuration, &report);
-                        }
-                    }
-                    self.claims = claims;
+                    self.mark_held(&mut report);
+                    self.claims = claims::said(
+                        report.in_effect.values(),
+                        &additional::product_names(&handover),
+                    );
                     // Each read-position folder removed goes to the log (#2102).
                     notes.extend(report.checkpoint_notes());
                     self.applied = Some((configuration, policy.clone(), report, mono));
@@ -440,13 +231,20 @@ impl InEffect {
 
     /// The additional products' handover and what the sweep knows of them. No file: no
     /// additional product (their read positions go). A file that cannot be read is a problem of
-    /// the pass: the last one read stays in effect, and with none (the agent just started) the
-    /// tagged read positions are left alone.
-    fn read_additional(
+    /// the pass: the last one read stays in effect; with none (the agent just started) what is in
+    /// effect on disk does, and the tagged read positions are left alone.
+    fn read_additional<V, S, M, L>(
         &mut self,
         read: Result<Option<Handover>, String>,
+        applier: &Applier<V, S, M, L>,
         status: &mut Status,
-    ) -> (Handover, Served) {
+    ) -> (Handover, Served)
+    where
+        V: Validator,
+        S: VectorService,
+        M: MetricsSource,
+        L: StateFs + Clone,
+    {
         match read {
             Ok(handover) => {
                 let handover = handover.unwrap_or_default();
@@ -460,7 +258,26 @@ impl InEffect {
                 status.problems.push(problem);
                 match &self.additional {
                     Some(handover) => (handover.clone(), Served::of(handover)),
-                    None => (Handover::default(), Served::default()),
+                    None => {
+                        let products = applier
+                            .products_in_effect()
+                            .into_iter()
+                            .filter_map(|(tag, configuration)| {
+                                let tag = tag?;
+                                let product = tag.clone();
+                                Some(Product {
+                                    tag,
+                                    product,
+                                    configuration,
+                                })
+                            })
+                            .collect();
+                        let handover = Handover {
+                            products,
+                            ..Handover::default()
+                        };
+                        (handover, Served::default())
+                    }
                 }
             }
         }
@@ -488,6 +305,27 @@ impl InEffect {
         );
     }
 
+    /// The files of a held product's configuration are not in effect as sent: the report says so,
+    /// its sources included.
+    fn mark_held(&self, report: &mut ApplyReport) {
+        for (configuration, why, _) in self.additional_held.values() {
+            for file in &configuration.files {
+                let kept = match report.files.get(&file.name) {
+                    Some(FileOutcome::Applied { version }) if *version == file.version => continue,
+                    Some(FileOutcome::Applied { version }) => Some(version.clone()),
+                    _ => None,
+                };
+                let refused = FileOutcome::Refused {
+                    version: file.version.clone(),
+                    reason: why.clone(),
+                    kept,
+                };
+                report.files.insert(file.name.clone(), refused);
+            }
+            report.sources.extend(apply::sources_of(configuration));
+        }
+    }
+
     /// Apply `configuration` (`own` with `wanted` beside it). When Vector does not run with it (a
     /// refused reload or start, or logins that break the set) and an additional configuration
     /// is new or changed since the last apply Vector ran with, the set with their last good
@@ -506,21 +344,20 @@ impl InEffect {
         policy: &Policy,
         mono: Instant,
         notes: &mut Vec<String>,
-    ) -> (HostConfiguration, ApplyReport, Claims)
+    ) -> (HostConfiguration, ApplyReport)
     where
         V: Validator,
         S: VectorService,
         M: MetricsSource,
         L: StateFs + Clone,
     {
-        let (_, _, claims) = self.merged(own, &products_of(&wanted), policy);
         let report = applier.apply_with(&configuration, served, policy);
         let changed: Vec<Product> = wanted
             .iter()
             .filter(|w| self.additional_good.get(&w.product.tag) != Some(&w.product.configuration))
             .map(|w| w.product.clone())
             .collect();
-        let (configuration, report, applied, claims) = match vector_refused(&report) {
+        let (configuration, report, applied) = match vector_refused(&report) {
             Some(reason) if !changed.is_empty() => {
                 // The set with the changed products' last good configurations instead (none:
                 // without them).
@@ -534,15 +371,17 @@ impl InEffect {
                         }
                     })
                     .collect();
-                let (mut in_effect, _, mut in_effect_claims) =
-                    self.merged(own, &products_of(&current), policy);
-                let mut last = applier.apply_with(&in_effect, served, policy);
+                let (mut in_effect, _) = additional::merge(own, &products_of(&current));
+                // Until every product is back (#2102: one left out for now is no product that is
+                // gone), no additional product's read positions go: the next pass sweeps them.
+                let unswept = Served::default();
+                let mut last = applier.apply_with(&in_effect, &unswept, policy);
                 if vector_refused(&last).is_some() {
                     // The set fails without them too: the fault is not theirs.
-                    (configuration, report, wanted, claims)
+                    (configuration, report, wanted)
                 } else if let [only] = changed.as_slice() {
                     self.hold(only, &reason, mono);
-                    (in_effect, last, current, in_effect_claims)
+                    (in_effect, last, current)
                 } else {
                     // Several changed (every product after the agent starts): each is added back
                     // alone, and only those Vector does not run with are held, so one broken
@@ -558,14 +397,12 @@ impl InEffect {
                             product: product.clone(),
                             last_good: false,
                         });
-                        let (with, _, with_claims) =
-                            self.merged(own, &products_of(&candidate), policy);
-                        let attempt = applier.apply_with(&with, served, policy);
+                        let (with, _) = additional::merge(own, &products_of(&candidate));
+                        let attempt = applier.apply_with(&with, &unswept, policy);
                         match vector_refused(&attempt) {
                             None => {
                                 current = candidate;
                                 in_effect = with;
-                                in_effect_claims = with_claims;
                                 // The read positions the apply it follows removed are logged.
                                 notes.extend(last.checkpoint_notes());
                                 last = attempt;
@@ -573,10 +410,10 @@ impl InEffect {
                             Some(why) => self.hold(product, &why, mono),
                         }
                     }
-                    (in_effect, last, current, in_effect_claims)
+                    (in_effect, last, current)
                 }
             }
-            _ => (configuration, report, wanted, claims),
+            _ => (configuration, report, wanted),
         };
         if vector_refused(&report).is_none() {
             for wanted in &applied {
@@ -600,7 +437,7 @@ impl InEffect {
             self.additional_good.retain(|tag, _| tags.contains_key(tag));
             self.additional_held.retain(|tag, _| tags.contains_key(tag));
         }
-        (configuration, report, claims)
+        (configuration, report)
     }
 
     /// The state of each additional product handed over, by tag (an entry without a valid tag
@@ -670,47 +507,6 @@ struct Wanted {
 
 fn products_of(wanted: &[Wanted]) -> Vec<&Product> {
     wanted.iter().map(|w| &w.product).collect()
-}
-
-/// Every file of `own` and of `products` as handed over: name -> (version, spec).
-fn raw_files(own: &HostConfiguration, products: &[&Product]) -> BTreeMap<String, (String, Value)> {
-    let mut raw = BTreeMap::new();
-    for file in own
-        .files
-        .iter()
-        .chain(products.iter().flat_map(|p| p.configuration.files.iter()))
-    {
-        raw.entry(file.name.clone())
-            .or_insert_with(|| (file.version.clone(), file.spec.clone()));
-    }
-    raw
-}
-
-/// The sources of a file the claims changed.
-fn changed_sources(handed: &Value, claimed: &Value) -> Vec<String> {
-    source_ids(claimed)
-        .into_iter()
-        .filter(|id| handed["sources"].get(id) != claimed["sources"].get(id))
-        .collect()
-}
-
-/// The ids of the sources of one file's spec.
-fn source_ids(spec: &Value) -> Vec<String> {
-    spec.get("sources")
-        .and_then(Value::as_object)
-        .map(|sources| sources.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-/// Whether one file's spec has a container source.
-fn has_container_source(spec: &Value) -> bool {
-    spec.get("sources")
-        .and_then(Value::as_object)
-        .is_some_and(|sources| {
-            sources
-                .values()
-                .any(|source| source.get("type").and_then(Value::as_str) == Some("docker_logs"))
-        })
 }
 
 /// Why Vector does not run with what an apply aimed at: a reload refused or a start that failed

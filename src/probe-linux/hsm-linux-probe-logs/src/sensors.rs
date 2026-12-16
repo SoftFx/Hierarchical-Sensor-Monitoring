@@ -15,7 +15,7 @@
 //! | `Product logs/Not read` | Int · count; status Ok, the sources and containers named in the comment | value > 0 → warning notification, hourly |
 //! | `Product logs/Configuration` | String | — |
 //! | `Product logs/Other products` | String: the products the host's keys of other products name, then each key's problem (#2118 part 6a, `crate::product_keys`); Error when a key has one | — |
-//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `read twice` (Linux, since 0.18.18), `not applied`, `error`; the detail in the comment; also each container source of an additional product (`<tag>-src-*`, since 0.18.18: `error` with "read by product …" when another product reads its containers); at most [`MAX_SOURCES`], the own product's first ([`within_budget`]) | — |
+//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `read twice` (Linux, since 0.18.18), `not applied`, `error`; the detail in the comment; also each source of an additional product (`<tag>-src-*`; Linux, since 0.18.18: `error` with "read by product …" when another product reads its containers); at most [`MAX_SOURCES`], the own product's first ([`within_budget`]) | — |
 //!
 //! "Undelivered" counts complete lines Vector has not read yet: its read position of a file moves
 //! only when the log store answered 2xx (ADR-0026 point 7), so a store that refuses or is
@@ -48,9 +48,10 @@ pub struct HostNames {
     pub applier_log: &'static str,
     /// The pointer `Configuration` gives when the report names no problem.
     pub see_log: &'static str,
-    /// The host reads Docker containers: `read twice` (#2118) is a state of its sources. The
-    /// Windows agent has none (its schema refuses `docker_logs`), so its sensor table, the golden
-    /// file its C++ is checked against, does not name the state.
+    /// The host reads Docker containers: `read twice` (#2118) is a state of its sources, and the
+    /// other products' sources are posted too. The Windows agent has none (its schema refuses
+    /// `docker_logs`), so its sensor table, the golden file its C++ is checked against, does not
+    /// name the state.
     pub containers: bool,
 }
 
@@ -586,20 +587,17 @@ impl Readings {
                 .and(status.local.as_ref())
                 .map(LocalStatus::line),
             configuration,
-            // An additional product's sources (#2118 part 6c, `<tag>-src-*`) are not the own
-            // product's: its state is on `Other products`. Its container sources are posted
-            // after the own ones (#2118, 0.18.18), so the server can tell it whether this host
-            // reads its containers or another product does.
-            sources: status
-                .sources
-                .iter()
-                .filter(|(id, _)| crate::additional::tag_of_name(id).is_none())
-                .chain(
-                    status
-                        .sources
-                        .iter()
-                        .filter(|(id, _)| status.additional_containers.contains(*id)),
-                )
+            // The own product's first. An additional product's (#2118 part 6c, `<tag>-src-*`)
+            // follow on Linux (0.18.18), so the server can tell that product what this host does
+            // with each of its sources; a Windows agent posts `Other products` alone for it.
+            sources: [false, true]
+                .into_iter()
+                .take(1 + usize::from(names.containers))
+                .flat_map(|additional| {
+                    status.sources.iter().filter(move |(id, _)| {
+                        crate::additional::tag_of_name(id).is_some() == additional
+                    })
+                })
                 .filter_map(|(id, source)| {
                     source.state.map(|state| {
                         (
@@ -853,7 +851,6 @@ mod tests {
         for i in 0..60 {
             let own = format!("src-{i:03}");
             let other = format!("p0a1b2c3d-src-{i:03}");
-            status.additional_containers.insert(other.clone());
             for id in [own, other] {
                 status.sources.insert(
                     id,
@@ -879,11 +876,10 @@ mod tests {
         assert_eq!(left_out_line(&[]), None);
     }
 
-    /// #2118, 0.18.18: an additional product's container sources are posted after the own ones,
-    /// so the server can tell that product whether this host reads its containers; its other
-    /// sources are not.
+    /// #2118, 0.18.18: an additional product's sources are posted after the own ones, so the server
+    /// can tell that product what this host does with each; a Windows agent posts none of them.
     #[test]
-    fn an_additional_products_container_sources_follow_the_own_sources() {
+    fn an_additional_products_sources_follow_the_own_sources() {
         let mut status = status(10, true);
         for (id, state, detail) in [
             ("p0a1b2c3d-src-container-api", SourceState::Error, Some("read by product Shop, which listed it first: container 'shop-api' is read there, not by this source")),
@@ -898,13 +894,6 @@ mod tests {
                 },
             );
         }
-        status.additional_containers = [
-            "p0a1b2c3d-src-container-api",
-            "p0a1b2c3d-src-container-jobs",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
         let ids: Vec<String> = Readings::of(&status, None, None)
             .sources
             .into_iter()
@@ -914,10 +903,13 @@ mod tests {
             ids,
             [
                 "app: line too long",
+                "p0a1b2c3d-src-app: ok",
                 "p0a1b2c3d-src-container-api: error",
                 "p0a1b2c3d-src-container-jobs: ok",
             ]
         );
+        let windows = Readings::on(&WINDOWS, &status, None, None).sources;
+        assert_eq!(windows.len(), 1, "{windows:?}");
     }
 
     /// `Undelivered files deleted` counts like `Errors`, and is Error with the last file in its

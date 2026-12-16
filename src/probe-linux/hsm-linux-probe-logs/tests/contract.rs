@@ -110,7 +110,7 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
 /// source per module, with the container names, the category's start pattern and what the product
 /// lists (`module`), its stamp and the category's parsing chain, and an administrator's source
 /// `shop` that leaves out what the modules read (`leaveOut`), is taken as every other file. After
-/// the claims (`additional::merge`, one product) the source `shop` leaves the modules' prefixes
+/// the claims (`claims::decide`, one product) the source `shop` leaves the modules' prefixes
 /// out through `excludeContainers` and their exact names through its stamp.
 #[test]
 fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
@@ -140,21 +140,23 @@ fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
     }
     the_helper_takes_with(&configuration, &["gateway-", "shop-"]);
 
-    let (decided, refused) = hsm_linux_probe_logs::additional::merge(&configuration, &[]);
-    assert!(refused.is_empty(), "{refused:?}");
+    let mut decided = configuration.clone();
+    hsm_linux_probe_logs::claims::decide(&mut decided.files, &Default::default());
     let shop = decided
         .files
         .iter()
         .find_map(|file| file.spec["sources"].get("src-shop"))
         .expect("the administrator's source");
-    assert_eq!(
-        shop["excludeContainers"],
-        serde_json::json!(["shop-job-", "shop-worker-"])
-    );
-    assert_eq!(
-        shop["excludeContainerNames"],
-        serde_json::json!(["shop-api", "shop-cron"])
-    );
+    let left_out = |prefix: bool| -> Vec<&str> {
+        let entries = shop["leftOut"].as_array().unwrap().iter();
+        entries
+            .map(|left| &left["container"])
+            .filter(|name| name["prefix"] == prefix)
+            .map(|name| name["name"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(left_out(true), ["shop-job-", "shop-worker-"]);
+    assert_eq!(left_out(false), ["shop-api", "shop-cron"]);
     the_helper_takes_with(&decided, &["gateway-", "shop-"]);
     let policy = Policy::parse(
         r#"{"sinkHosts": ["logs.example.com"], "containers": ["gateway-", "shop-"]}"#,

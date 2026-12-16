@@ -314,37 +314,10 @@ pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handov
 /// The own configuration with `products` beside it, for the applier: their files and secrets
 /// added, the version and the known sources the own ones (the additional products' known sources
 /// are in [`Served`]). A product with a file name or a secret key the own configuration has too is
-/// left out, with why (the server never makes one: an own name never carries a tag). A container
-/// two products' sources name is read once ([`crate::claims`]), every source taken as applied.
+/// left out, with why (the server never makes one: an own name never carries a tag).
 pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfiguration, Vec<Refused>) {
-    let (decided, refused) = merge_with(own, products, &|_| Here::default());
-    (decided.configuration, refused)
-}
-
-/// How the files of a configuration are in effect on this host, for the claims
-/// ([`crate::claims::decide`]): component ids of sources.
-#[derive(Clone, Debug, Default)]
-pub struct Here {
-    /// The sources that read nothing here.
-    pub not_applied: BTreeSet<String>,
-    /// The sources whose file Vector refuses: the version it keeps runs, and the claims cannot
-    /// change it.
-    pub fixed: BTreeSet<String>,
-}
-
-/// [`merge`], with the claims decided on the configuration as it is in effect on this host:
-/// `in_effect` is given the merged configuration before the claims, may change it to what runs
-/// here (a container source's file Vector refused, as the version it keeps), and says which
-/// sources are not applied and which cannot change. The caller puts back what it changed. Also
-/// returns what the claims report.
-pub fn merge_with(
-    own: &HostConfiguration,
-    products: &[&Product],
-    in_effect: &dyn Fn(&mut HostConfiguration) -> Here,
-) -> (crate::claims::Decided, Vec<Refused>) {
     let mut merged = own.clone();
     let mut refused = Vec::new();
-    let mut names = BTreeMap::new();
     for product in products {
         let clash = product
             .configuration
@@ -370,7 +343,6 @@ pub fn merge_with(
             });
             continue;
         }
-        names.insert(product.tag.clone(), product.product.clone());
         merged
             .files
             .extend(product.configuration.files.iter().cloned());
@@ -383,14 +355,7 @@ pub fn merge_with(
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    let here = in_effect(&mut merged);
-    let decided = crate::claims::decide(
-        &merged,
-        &names,
-        &|id| !here.not_applied.contains(id),
-        &|id| here.fixed.contains(id),
-    );
-    (decided, refused)
+    (merged, refused)
 }
 
 /// Each additional product's name by its tag, for the reports of [`crate::claims`].
@@ -805,37 +770,6 @@ mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].tag, "p0000000b");
         assert!(refused[0].reason.contains("the agent's own product's too"));
-    }
-
-    #[test]
-    fn a_container_the_own_convention_and_another_products_source_name_is_read_once() {
-        let own = HostConfiguration {
-            version: "v".into(),
-            files: vec![ConfigFile {
-                name: "source-containers.json".into(),
-                version: "r1".into(),
-                spec: json!({"sources": {"src-containers": {"type": "docker_logs", "includeContainers": ["web-", "app-"]}}}),
-            }],
-            secrets: Secrets::default(),
-            known_sources: None,
-        };
-        let mut app = tagged("p0000000a", "va", "app");
-        app.files[0].spec["sources"]["p0000000a-src-app"] =
-            json!({"type": "docker_logs", "includeContainers": ["app-worker-"]});
-        let app = Product {
-            tag: "p0000000a".into(),
-            product: "Billing".into(),
-            configuration: app,
-        };
-        let (merged, refused) = merge(&own, &[&app]);
-        assert!(refused.is_empty());
-        assert_eq!(
-            merged.files[0].spec["sources"]["src-containers"]["excludeContainers"],
-            json!(["app-worker-"])
-        );
-        assert_eq!(merged.files[1], app.configuration.files[0]);
-        // The own configuration alone is merged as it is.
-        assert_eq!(merge(&own, &[]).0, own);
     }
 
     #[test]

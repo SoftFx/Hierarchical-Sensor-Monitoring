@@ -286,103 +286,90 @@ pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Ve
         .collect()
 }
 
-/// The most characters several texts of one source take together in its detail: the collector cuts
-/// a comment at 1024 without saying so, and the source's own reason may stand beside them.
-const MAX_TEXTS_CHARS: usize = 700;
+/// The most bytes the texts of one kind take in a source's detail: the collector cuts a comment at
+/// 1024 without saying so, and `read twice` stands first, the source's own reason last.
+const MAX_TEXTS_BYTES: usize = 400;
 
 /// Several texts of one source as one, as many as fit, then how many more there are (the status
 /// names each of them in `problems`).
 fn joined(texts: &[&str]) -> String {
     let mut text = String::new();
     for (index, one) in texts.iter().enumerate() {
-        if index > 0 && text.chars().count() + one.chars().count() > MAX_TEXTS_CHARS {
+        if index > 0 && text.len() + one.len() > MAX_TEXTS_BYTES {
             return format!("{text}; and {} more", texts.len() - index);
         }
         if index > 0 {
             text.push_str("; ");
         }
         text.push_str(one);
+        if text.len() > MAX_TEXTS_BYTES {
+            let end = (0..=MAX_TEXTS_BYTES)
+                .rev()
+                .find(|at| text.is_char_boundary(*at));
+            text.truncate(end.unwrap_or(0));
+            text.push('…');
+        }
     }
     text
 }
 
-/// Put what Vector does not read into the status (#2101): each source named turns `error` with
-/// the text (several texts of one source joined; after the source's own reason when it was in
-/// error already, before it when it was `read twice` or `not applied`), and each is a problem.
-pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
-    let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for entry in &not_read {
-        details
-            .entry(entry.source.as_str())
-            .or_default()
-            .push(entry.detail.as_str());
-    }
-    for (source, texts) in details {
-        let texts = joined(&texts);
-        let entry = status.sources.entry(source.to_string()).or_default();
-        // A source already in error keeps its own reason, followed by this one.
-        let detail = match (entry.state, entry.detail.take()) {
-            (Some(SourceState::Error), Some(own)) => format!("{own}; {texts}"),
-            (Some(state @ (SourceState::ReadTwice | SourceState::NotApplied)), Some(own)) => {
-                format!("{texts}; {}: {own}", state.as_str())
-            }
-            _ => texts,
-        };
-        *entry = SourceStatus {
-            state: Some(SourceState::Error),
-            detail: Some(detail),
-        };
-    }
-    status.problems.extend(
-        not_read
+/// Put what the sources do not read, and what they read twice, into the status: a source that does
+/// not read something (#2101) turns `error`, one that reads containers another source reads too
+/// (#2118, [`crate::claims::said`]) at least `read twice`. The detail says `read twice` first, then
+/// what is not read, then the reason of the state the source had, if any. Each is a problem.
+pub fn mark(status: &mut Status, not_read: Vec<NotRead>, read_twice: Vec<NotRead>) {
+    let details = |entries: &[NotRead], source: &str| {
+        let texts: Vec<&str> = entries
             .iter()
-            .map(|entry| format!("not read: {}", entry.line())),
-    );
+            .filter(|entry| entry.source == source)
+            .map(|entry| entry.detail.as_str())
+            .collect();
+        (!texts.is_empty()).then(|| joined(&texts))
+    };
+    for named in not_read.iter().chain(&read_twice) {
+        status.sources.entry(named.source.clone()).or_default();
+    }
+    for (source, entry) in &mut status.sources {
+        let twice = details(&read_twice, source);
+        let missing = details(&not_read, source);
+        let own = entry.state.unwrap_or(SourceState::Ok);
+        let state = match (&missing, &twice) {
+            (Some(_), _) => SourceState::Error,
+            (None, Some(_)) => own.max(SourceState::ReadTwice),
+            (None, None) => continue,
+        };
+        let label = |label: SourceState, text: String| {
+            if label == state {
+                text
+            } else {
+                format!("{}: {text}", label.as_str())
+            }
+        };
+        let texts = [
+            twice.map(|text| label(SourceState::ReadTwice, text)),
+            missing,
+            entry.detail.take().map(|text| label(own, text)),
+        ];
+        *entry = SourceStatus {
+            state: Some(state),
+            detail: Some(texts.into_iter().flatten().collect::<Vec<_>>().join("; ")),
+        };
+    }
+    for (what, entries) in [("not read", &not_read), ("read twice", &read_twice)] {
+        let lines = entries
+            .iter()
+            .map(|entry| format!("{what}: {}", entry.line()));
+        status.problems.extend(lines);
+    }
     status.not_read = not_read;
 }
 
-/// Put the sources that read containers another source reads too into the status (#2118,
-/// [`crate::claims::Decided::read_twice`]): each named turns `read twice` with the text; one in a
-/// worse state already keeps it, with the text after its own reason. Each is a problem.
-pub fn mark_read_twice(status: &mut Status, read_twice: Vec<NotRead>) {
-    let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for entry in &read_twice {
-        details
-            .entry(entry.source.as_str())
-            .or_default()
-            .push(entry.detail.as_str());
-    }
-    for (source, texts) in details {
-        let entry = status.sources.entry(source.to_string()).or_default();
-        if entry
-            .state
-            .is_none_or(|state| state <= SourceState::ReadTwice)
-        {
-            *entry = SourceStatus {
-                state: Some(SourceState::ReadTwice),
-                detail: Some(joined(&texts)),
-            };
-        } else {
-            let own = entry.detail.take().map(|own| format!("{own}; "));
-            entry.detail = Some(format!(
-                "{}{}: {}",
-                own.unwrap_or_default(),
-                SourceState::ReadTwice.as_str(),
-                joined(&texts)
-            ));
-        }
-    }
-    status.problems.extend(
-        read_twice
-            .iter()
-            .map(|entry| format!("read twice: {}", entry.line())),
-    );
-}
-
-/// The state of each source, the worst of what is known of it: its file refused, how its files
+/// The state of each source, the worst of what is known of it: whether its file and its product's
+/// pipeline are in effect in the version sent and Vector runs (`running`) with them, how its files
 /// are told apart and deleted.
 pub fn source_states(
     applied: Option<&ApplyReport>,
+    running: bool,
     sources: &[FileSource],
     policies: &[SourcePolicy],
     survey: &Survey,
@@ -400,15 +387,10 @@ pub fn source_states(
     };
     if let Some(report) = applied {
         for (id, file) in &report.sources {
-            match report.files.get(file) {
-                Some(FileOutcome::Refused {
-                    version, reason, ..
-                }) => raise(
-                    id,
-                    SourceState::NotApplied,
-                    Some(format!("{file} {version}: {reason}")),
-                ),
-                _ => raise(id, SourceState::Ok, None),
+            let not_running = || (!running).then(|| "Vector does not run".to_string());
+            match report.not_in_effect(file).or_else(not_running) {
+                Some(why) => raise(id, SourceState::NotApplied, Some(why)),
+                None => raise(id, SourceState::Ok, None),
             }
         }
     }
@@ -513,87 +495,174 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// #2118, review of 5f0d60b4f: a source that reads containers another source reads too says
-    /// so in its state, or after its reason when it is in a worse state already; each is a
-    /// problem.
-    #[test]
-    fn a_source_read_twice_says_so_also_in_a_worse_state() {
-        let mut status = Status::new(0, 0);
-        status.sources.insert(
-            "refused".into(),
-            SourceStatus {
-                state: Some(SourceState::NotApplied),
-                detail: Some("x.json 1: bad".into()),
-            },
-        );
-        let entry = |source: &str, detail: &str| NotRead {
+    fn entry(source: &str, detail: &str) -> NotRead {
+        NotRead {
             source: source.into(),
             container: None,
             detail: detail.into(),
-        };
-        mark_read_twice(
+        }
+    }
+
+    fn with_sources(sources: &[(&str, SourceState, Option<&str>)]) -> Status {
+        let mut status = Status::new(0, 0);
+        for (id, state, detail) in sources {
+            let source = SourceStatus {
+                state: Some(*state),
+                detail: detail.map(str::to_string),
+            };
+            status.sources.insert((*id).into(), source);
+        }
+        status
+    }
+
+    /// #2118: `read twice` comes first in a source's detail, whatever else is wrong with it; what
+    /// is not read makes the state `error`; each is a problem.
+    #[test]
+    fn what_is_read_twice_comes_first() {
+        let mut status = with_sources(&[
+            ("conv", SourceState::Ok, None),
+            ("refused", SourceState::NotApplied, Some("x.json 1: bad")),
+            ("both", SourceState::Ok, None),
+        ]);
+        mark(
             &mut status,
+            vec![entry("both", "d")],
             vec![
                 entry("conv", "a"),
                 entry("conv", "b"),
                 entry("refused", "c"),
+                entry("both", "e"),
             ],
         );
-        assert_eq!(
-            status.sources["conv"],
-            SourceStatus {
-                state: Some(SourceState::ReadTwice),
-                detail: Some("a; b".into()),
-            }
-        );
-        assert_eq!(
-            status.sources["refused"],
-            SourceStatus {
-                state: Some(SourceState::NotApplied),
-                detail: Some("x.json 1: bad; read twice: c".into()),
-            }
-        );
-        assert_eq!(
-            status.problems,
-            [
-                "read twice: conv: a",
-                "read twice: conv: b",
-                "read twice: refused: c"
-            ]
-        );
-        // What Vector does not read is worse and does not hide it.
-        mark_not_read(&mut status, vec![entry("conv", "d"), entry("refused", "e")]);
-        let detail = |id: &str| status.sources[id].detail.clone().unwrap();
-        assert_eq!(status.sources["conv"].state, Some(SourceState::Error));
-        assert_eq!(detail("conv"), "d; read twice: a; b");
-        assert_eq!(
-            detail("refused"),
-            "e; not applied: x.json 1: bad; read twice: c"
-        );
-    }
-
-    /// A comment is cut at 1024 characters on the way to the server: a source's detail names as
-    /// many as fit and says how many more there are.
-    #[test]
-    fn many_containers_read_twice_are_counted_past_what_fits_in_a_comment() {
-        let mut status = Status::new(0, 0);
-        let entries: Vec<NotRead> = (0..44)
-            .map(|i| NotRead {
-                source: "conv".into(),
-                container: None,
-                detail: format!("container 'shop-{i:03}' is read here and by product Shop too"),
+        let shown: Vec<String> = status
+            .sources
+            .iter()
+            .map(|(id, s)| {
+                format!(
+                    "{id}: {:?} {}",
+                    s.state.unwrap(),
+                    s.detail.as_ref().unwrap()
+                )
             })
             .collect();
-        mark_read_twice(&mut status, entries);
+        assert_eq!(
+            shown,
+            [
+                "both: Error read twice: e; d",
+                "conv: ReadTwice a; b",
+                "refused: NotApplied read twice: c; x.json 1: bad",
+            ]
+        );
+        assert_eq!(status.problems.len(), 5);
+        assert_eq!(status.problems[1], "read twice: conv: a");
+    }
+
+    /// A comment is cut at 1024 bytes on the way to the server: a long error never pushes
+    /// `read twice` out of it, and many texts are counted past what fits.
+    #[test]
+    fn a_long_error_never_hides_what_is_read_twice() {
+        let mut status = with_sources(&[("conv", SourceState::NotApplied, Some("y"))]);
+        let twice = (0..44)
+            .map(|i| {
+                entry(
+                    "conv",
+                    &format!("container 'shop-{i:03}' is read here and by product Shop too"),
+                )
+            })
+            .collect();
+        mark(
+            &mut status,
+            vec![entry("conv", &"\u{44f}".repeat(2000))],
+            twice,
+        );
         let detail = status.sources["conv"].detail.clone().unwrap();
-        assert!(detail.len() < 1024, "{}", detail.len());
-        let named = detail.matches("container 'shop-").count();
-        assert!(named > 5, "{detail}");
         assert!(
-            detail.ends_with(&format!("; and {} more", 44 - named)),
+            detail.starts_with("read twice: container 'shop-000' is"),
             "{detail}"
         );
-        assert_eq!(status.problems.len(), 44, "each is a problem of its own");
+        assert!(detail.ends_with("…; not applied: y"), "{detail}");
+        assert!(detail.len() < 1024, "{}", detail.len());
+        let named = detail.matches("container 'shop-").count();
+        assert!(
+            detail.contains(&format!("; and {} more; ", 44 - named)),
+            "{detail}"
+        );
+        assert_eq!(status.problems.len(), 45, "each is a problem of its own");
+    }
+
+    /// Rule 7 of the rework: `ok` only when the source's file and its product's pipeline are in
+    /// effect in the version sent and Vector runs with them; an outcome that is missing is not ok.
+    #[test]
+    fn a_source_is_ok_only_with_its_file_and_pipeline_in_effect_and_vector_running() {
+        let applied = |v: &str| FileOutcome::Applied { version: v.into() };
+        let refused = FileOutcome::Refused {
+            version: "2".into(),
+            reason: "bad".into(),
+            kept: Some("1".into()),
+        };
+        let report = |files: Vec<(&str, FileOutcome)>, vector: VectorOutcome| ApplyReport {
+            version: "v".into(),
+            files: files.into_iter().map(|(n, o)| (n.to_string(), o)).collect(),
+            secrets: None,
+            vector,
+            sources: BTreeMap::from([
+                ("src-a".to_string(), "a.json".to_string()),
+                (
+                    "p0000000a-src-b".to_string(),
+                    "p0000000a-b.json".to_string(),
+                ),
+            ]),
+            pruned: BTreeMap::new(),
+            checkpoints_removed: vec![],
+            checkpoint_problems: vec![],
+            local: None,
+            local_listing: None,
+            additional: Default::default(),
+            in_effect: BTreeMap::new(),
+        };
+        let shown = |report: &ApplyReport, running: bool| -> Vec<String> {
+            source_states(Some(report), running, &[], &[], &Survey::default(), None)
+                .into_values()
+                .map(|s| {
+                    format!(
+                        "{} {}",
+                        s.state.unwrap().as_str(),
+                        s.detail.unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        let all = |pipeline: FileOutcome| {
+            vec![
+                ("a.json", applied("1")),
+                ("pipeline.json", applied("1")),
+                ("p0000000a-b.json", applied("1")),
+                ("p0000000a-pipeline.json", pipeline),
+            ]
+        };
+        let good = report(all(applied("1")), VectorOutcome::Reloaded);
+        assert_eq!(shown(&good, true), ["ok ", "ok "]);
+        let stopped = "not applied Vector does not run";
+        assert_eq!(shown(&good, false), [stopped, stopped]);
+        // One product's pipeline refused: its sources only.
+        let other = report(all(refused.clone()), VectorOutcome::Reloaded);
+        assert_eq!(
+            shown(&other, true),
+            ["not applied p0000000a-pipeline.json 2: bad", "ok "]
+        );
+        // Nothing was applied at all.
+        let failed = VectorOutcome::Failed {
+            reason: "disk".into(),
+        };
+        let why = "not applied Vector does not run with it: disk";
+        assert_eq!(shown(&report(vec![], failed), true), [why, why]);
+        assert_eq!(
+            shown(&report(vec![], VectorOutcome::Unchanged), true),
+            [
+                "not applied p0000000a-b.json was not applied",
+                "not applied a.json was not applied"
+            ]
+        );
     }
 
     fn behind(ino: u64, position: u64, end: u64) -> Undelivered {
@@ -727,7 +796,7 @@ mod tests {
             (2, 1)
         );
         assert_eq!(status.last_undelivered_deleted, Some(expired.describe()));
-        let states = source_states(None, &[], &[], &Survey::default(), Some(&report));
+        let states = source_states(None, true, &[], &[], &Survey::default(), Some(&report));
         assert_eq!(
             states["app"],
             SourceStatus {
@@ -916,7 +985,7 @@ mod tests {
                 detail: None,
             },
         );
-        mark_not_read(&mut status, not_read.clone());
+        mark(&mut status, not_read.clone(), vec![]);
         assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
         assert_eq!(
             status.sources["src-app"].detail.as_deref(),
@@ -946,12 +1015,12 @@ mod tests {
                 detail: Some("cannot open /var/log/hsm/app: permission denied".into()),
             },
         );
-        mark_not_read(&mut status, vec![not_read[0].clone()]);
+        mark(&mut status, vec![not_read[0].clone()], vec![]);
         assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
         assert_eq!(
             status.sources["src-app"].detail,
             Some(format!(
-                "cannot open /var/log/hsm/app: permission denied; {}",
+                "{}; cannot open /var/log/hsm/app: permission denied",
                 not_read[0].detail
             ))
         );
