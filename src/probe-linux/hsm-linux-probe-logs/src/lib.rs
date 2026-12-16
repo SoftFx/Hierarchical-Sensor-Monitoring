@@ -43,8 +43,8 @@
 //! * [`status`] — what the helper reports to the probe, which posts it as sensors;
 //! * [`sensors`] — those sensors: their table (paths, types, units, alert) and what one status
 //!   means for them, the same for every agent that runs the bundled Vector;
-//! * [`claims`] — a container two products' sources name on one host is read once: a convention
-//!   yields to an explicit source, and of two explicit sources the first product reads;
+//! * `claims` — a container several sources name on one host is read once, while the products
+//!   concerned have everything sent for them in effect; else it is read twice, and said;
 //! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
 //!   line in a loop, so the helper stops reading that one container until it is recreated or its
 //!   log changes (#2101);
@@ -57,7 +57,6 @@
 
 pub mod additional;
 pub mod checkpoints;
-pub mod claims;
 pub mod fingerprint;
 pub mod host_config;
 pub mod platform;
@@ -68,6 +67,8 @@ pub mod shipper;
 pub mod status;
 pub mod topology;
 
+#[cfg(feature = "helper")]
+pub mod claims;
 #[cfg(feature = "helper")]
 pub mod prune;
 #[cfg(all(any(target_os = "linux", windows), feature = "helper"))]

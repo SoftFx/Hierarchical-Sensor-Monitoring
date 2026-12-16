@@ -181,7 +181,91 @@ pub struct DockerLogsSourceSpec {
     pub include_images: Vec<String>,
     #[serde(default)]
     pub include_labels: Vec<String>,
+    /// The containers another source reads instead of this one (#2118, 0.18.18). The helper writes
+    /// it itself ([`crate::claims`]) and takes out what a server sent. Vector's own filters match
+    /// by prefix only, so an exact name is dropped by the remap that reads the source, its stamp
+    /// ([`exact_names_guard`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    /// The regex a record starts with (#2118, 0.18.18): rendered as Vector's `multiline`, as on a
+    /// `file` source ([`check_start_pattern`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_pattern: Option<String>,
+    /// The source of a product's module (#2118, 0.18.18): what the product lists for it, for the
+    /// claims of two products ([`crate::claims`]). Never rendered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleContainers>,
+    /// What this source leaves out for a module source of the same product (#2118, 0.18.18: a
+    /// container belongs to one module), each only while that module source is applied
+    /// ([`crate::claims`]). Never rendered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leave_out: Vec<LeaveOut>,
 }
+
+/// What a product lists for the module a `docker_logs` source reads (#2118, 0.18.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleContainers {
+    /// The product's id, lower-case (`8-4-4-4-12` hex digits): of two products that listed a
+    /// container at the same time, the lower id reads it.
+    pub product: String,
+    /// The names, each with when it was listed; the same names as `includeContainers`.
+    pub containers: Vec<ListedContainer>,
+}
+
+/// One name a product lists for a module (#2118, 0.18.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListedContainer {
+    pub name: String,
+    /// Every container whose name starts with `name`; `false`: that container only.
+    #[serde(default)]
+    pub prefix: bool,
+    /// When the product started to read this name, UTC, `YYYY-MM-DDTHH:MM:SS.fffffffZ` (always
+    /// seven digits, so the texts sort as the times do).
+    pub entered_at: String,
+}
+
+/// The containers a source leaves out for a module source of its product (#2118, 0.18.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaveOut {
+    /// The module source's component id, in the same configuration.
+    pub source: String,
+    pub containers: Vec<NamedContainer>,
+}
+
+/// A container another source reads, and the component id of that source (#2118, 0.18.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeftOut {
+    pub container: NamedContainer,
+    pub to: String,
+}
+
+impl DockerLogsSourceSpec {
+    /// The names left out, the prefixes or the exact ones.
+    fn left_out_names(&self, prefix: bool) -> Vec<String> {
+        self.left_out
+            .iter()
+            .filter(|left| left.container.prefix == prefix)
+            .map(|left| left.container.name.clone())
+            .collect()
+    }
+}
+
+/// A container name, exact or a prefix (#2118, 0.18.18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NamedContainer {
+    pub name: String,
+    #[serde(default)]
+    pub prefix: bool,
+}
+
+/// The most names a module source lists, or a source leaves out for its modules (#2118): the
+/// server's `ProductLogsValidator.MaxModuleContainers` is 100 a product.
+pub const MAX_LISTED_CONTAINERS: usize = 256;
 
 /// A Windows Event Log source: its channels, and a plain XPath filter over them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +753,160 @@ pub fn check_start_pattern(what: &str, pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The VRL line that drops the lines of the containers named exactly `names` (#2118, 0.18.18):
+/// Vector sets `container_name` without Docker's leading `/`, and the remap drops an event it
+/// aborts on (`drop_on_abort`, Vector's default, which [`check_docker_extras`] holds).
+pub fn exact_names_guard(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+    format!(
+        "if includes([{}], replace(string(.container_name) ?? \"\", r'^/', \"\")) {{ abort }}\n",
+        quoted.join(", ")
+    )
+}
+
+/// A container name as the policy takes a filter: 1 to 128 of `A-Z a-z 0-9 _ . -`, starting with
+/// a letter or digit. Nothing else may go into the VRL of [`exact_names_guard`].
+fn check_container_name(what: &str, name: &str) -> Result<(), String> {
+    let valid = (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("{what}: '{name}' is not a container name"))
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.fffffffZ`, the one form the server writes a time in, so that two texts
+/// compare as the times do.
+fn entered_at_pattern() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &CELL,
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z$",
+    )
+}
+
+/// A product's id as the server writes it: lower-case `8-4-4-4-12` hex digits.
+fn product_id_pattern() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &CELL,
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+}
+
+/// What a `docker_logs` source carries for the module containers (#2118, 0.18.18): its start
+/// pattern, the module it reads (each name once, the names of `includeContainers`, each with the
+/// time it was listed), what it leaves out for its product's modules, and the exact names it
+/// leaves out, which one remap of its file must read it to drop (its stamp, which drops what it
+/// aborts on).
+fn check_docker_extras(
+    what: &str,
+    id: &str,
+    docker: &DockerLogsSourceSpec,
+    spec: &FileSpec,
+) -> Result<(), String> {
+    if let Some(pattern) = &docker.start_pattern {
+        check_start_pattern(&format!("{what}: startPattern"), pattern)?;
+    }
+    if let Some(module) = &docker.module {
+        if !product_id_pattern().is_match(&module.product) {
+            return Err(format!(
+                "{what}: module.product is not a product id (lower-case 8-4-4-4-12 hex digits)"
+            ));
+        }
+        if module.containers.is_empty() || module.containers.len() > MAX_LISTED_CONTAINERS {
+            return Err(format!(
+                "{what}: module.containers: 1 to {MAX_LISTED_CONTAINERS} names"
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for listed in &module.containers {
+            check_container_name(&format!("{what}: module.containers"), &listed.name)?;
+            if !entered_at_pattern().is_match(&listed.entered_at) {
+                return Err(format!(
+                    "{what}: module.containers: enteredAt of '{}' is not YYYY-MM-DDTHH:MM:SS.fffffffZ",
+                    listed.name
+                ));
+            }
+            if !names.insert(listed.name.as_str()) {
+                return Err(format!(
+                    "{what}: module.containers: '{}' is given twice",
+                    listed.name
+                ));
+            }
+        }
+        let included: BTreeSet<&str> = docker
+            .include_containers
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if names != included {
+            return Err(format!(
+                "{what}: module.containers do not name what includeContainers names"
+            ));
+        }
+    }
+    let left_out: usize = docker.leave_out.iter().map(|l| l.containers.len()).sum();
+    if left_out > MAX_LISTED_CONTAINERS || docker.leave_out.len() > MAX_LISTED_CONTAINERS {
+        return Err(format!(
+            "{what}: leaveOut: at most {MAX_LISTED_CONTAINERS} names"
+        ));
+    }
+    for leave in &docker.leave_out {
+        check_id(&format!("{what}: leaveOut.source"), &leave.source)?;
+        if leave.source == id || leave.containers.is_empty() {
+            return Err(format!(
+                "{what}: leaveOut names another source and at least one container"
+            ));
+        }
+        for container in &leave.containers {
+            check_container_name(&format!("{what}: leaveOut"), &container.name)?;
+        }
+    }
+    for left in &docker.left_out {
+        check_container_name(&format!("{what}: leftOut"), &left.container.name)?;
+    }
+    if docker.left_out.iter().any(|left| !left.container.prefix) {
+        let read_by_a_sink = spec.sinks.values().any(|sink| {
+            let SinkSpec::Http(http) = sink;
+            http.inputs.iter().any(|input| input == id)
+        });
+        let readers: Vec<&TransformSpec> = spec
+            .transforms
+            .values()
+            .filter(|transform| {
+                let inputs = match transform {
+                    TransformSpec::Remap(remap) => &remap.inputs,
+                    TransformSpec::Route(route) => &route.inputs,
+                    TransformSpec::Filter(filter) => &filter.inputs,
+                };
+                inputs.iter().any(|input| input == id)
+            })
+            .collect();
+        let dropping = matches!(
+            readers.as_slice(),
+            [TransformSpec::Remap(RemapSpec {
+                drop_on_abort: None | Some(true),
+                reroute_dropped: None | Some(false),
+                ..
+            })]
+        );
+        if !dropping || read_by_a_sink {
+            return Err(format!(
+                "{what}: leftOut needs one remap of the file to read the source and drop what it aborts on"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The folder a pattern reads under: the part before its first wildcard, up to its last `/`.
 pub fn pattern_folder(pattern: &str) -> &str {
     platform::pattern_folder(pattern, PathFlavor::Posix)
@@ -856,6 +1094,7 @@ impl FileSpec {
                     {
                         plain(&format!("{what}: filter"), filter, 256)?;
                     }
+                    check_docker_extras(&what, id, docker, self)?;
                 }
             }
         }
@@ -972,15 +1211,26 @@ impl FileSpec {
                 }),
                 SourceSpec::DockerLogs(docker) => {
                     let mut table = json!({"type": "docker_logs"});
+                    let mut excluded = docker.exclude_containers.clone();
+                    excluded.extend(docker.left_out_names(true));
                     for (key, list) in [
                         ("include_containers", &docker.include_containers),
-                        ("exclude_containers", &docker.exclude_containers),
+                        ("exclude_containers", &excluded),
                         ("include_images", &docker.include_images),
                         ("include_labels", &docker.include_labels),
                     ] {
                         if !list.is_empty() {
                             table[key] = json!(list);
                         }
+                    }
+                    if let Some(pattern) = &docker.start_pattern {
+                        // As on a `file` source: each container's lines are joined per stream.
+                        table["multiline"] = json!({
+                            "start_pattern": pattern,
+                            "condition_pattern": pattern,
+                            "mode": "halt_before",
+                            "timeout_ms": MULTILINE_TIMEOUT_MS,
+                        });
                     }
                     table
                 }
@@ -1003,10 +1253,23 @@ impl FileSpec {
         for (id, transform) in &self.transforms {
             let table = match transform {
                 TransformSpec::Remap(remap) => {
+                    // The exact names a container source it reads leaves out (checked: one remap
+                    // reads such a source), dropped before anything else runs.
+                    let guards: String = remap
+                        .inputs
+                        .iter()
+                        .filter_map(|input| match self.sources.get(input) {
+                            Some(SourceSpec::DockerLogs(docker)) => {
+                                let names = docker.left_out_names(false);
+                                (!names.is_empty()).then(|| exact_names_guard(&names))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     let mut table = json!({
                         "type": "remap",
                         "inputs": remap.inputs,
-                        "source": remap.source,
+                        "source": format!("{guards}{}", remap.source),
                     });
                     for (key, value) in [
                         ("drop_on_abort", remap.drop_on_abort),
@@ -2374,6 +2637,171 @@ mod tests {
         // On a source that is not a file: an unknown field.
         let mut spec = standard();
         spec["sources"]["web"]["startPattern"] = json!("^a");
+        assert!(render(&spec, &policy()).is_err());
+    }
+
+    /// A module's container source as the server composes it for a 0.18.18 agent (#2118): the
+    /// source, its stamp, a sink.
+    fn module_containers() -> Value {
+        json!({
+            "sources": {
+                "ctr": {
+                    "type": "docker_logs",
+                    "includeContainers": ["app-api", "app-worker-"],
+                    "module": {
+                        "product": "0a1b2c3d-0000-4000-8000-000000000001",
+                        "containers": [
+                            {"name": "app-api", "enteredAt": "2026-12-01T10:00:00.0000000Z"},
+                            {"name": "app-worker-", "prefix": true, "enteredAt": "2026-12-02T10:00:00.0000000Z"}
+                        ]
+                    },
+                    "leaveOut": [{"source": "other", "containers": [{"name": "app-api-admin"}]}]
+                }
+            },
+            "transforms": {
+                "stamp": {"type": "remap", "inputs": ["ctr"], "source": ".module = \"api\"\n"}
+            },
+            "sinks": {
+                "out": {
+                    "type": "http",
+                    "inputs": ["stamp"],
+                    "uri": "https://logs.example.com/insert/jsonline",
+                    "auth": {"strategy": "bearer", "token": "SECRET[store.containers_token]"}
+                }
+            }
+        })
+    }
+
+    /// What the claims need (#2118, 0.18.18) is checked and never reaches Vector.
+    #[test]
+    fn a_module_container_source_renders_without_what_the_claims_read() {
+        let text = render(&module_containers(), &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["sources"]["ctr"],
+            json!({"type": "docker_logs", "include_containers": ["app-api", "app-worker-"]})
+        );
+        assert_eq!(
+            value["transforms"]["stamp"]["source"],
+            ".module = \"api\"\n"
+        );
+        check_rendered(&text, &policy()).unwrap();
+    }
+
+    #[test]
+    fn what_a_module_container_source_carries_is_refused_when_it_is_not_well_formed() {
+        type Change = fn(&mut Value);
+        let cases: Vec<(&str, Change)> = vec![
+            ("an upper-case product id", |s| {
+                s["sources"]["ctr"]["module"]["product"] =
+                    json!("0A1B2C3D-0000-4000-8000-000000000001")
+            }),
+            ("a time in another form", |s| {
+                s["sources"]["ctr"]["module"]["containers"][0]["enteredAt"] =
+                    json!("2026-12-01T10:00:00Z")
+            }),
+            ("a name twice", |s| {
+                s["sources"]["ctr"]["module"]["containers"][1]["name"] = json!("app-api")
+            }),
+            ("names that are not includeContainers", |s| {
+                s["sources"]["ctr"]["includeContainers"] = json!(["app-"])
+            }),
+            ("no names", |s| {
+                s["sources"]["ctr"]["module"]["containers"] = json!([])
+            }),
+            ("an unknown field", |s| {
+                s["sources"]["ctr"]["module"]["containers"][0]["image"] = json!("x")
+            }),
+            ("a name that is not a container's", |s| {
+                s["sources"]["ctr"]["leaveOut"][0]["containers"][0]["name"] = json!("a\"b")
+            }),
+            ("leaving out for itself", |s| {
+                s["sources"]["ctr"]["leaveOut"][0]["source"] = json!("ctr")
+            }),
+            ("leaving out nothing", |s| {
+                s["sources"]["ctr"]["leaveOut"][0]["containers"] = json!([])
+            }),
+            ("exact names on a source a sink reads", |s| {
+                s["sources"]["ctr"]["leftOut"] =
+                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
+                s["sinks"]["out"]["inputs"] = json!(["stamp", "ctr"]);
+            }),
+            ("exact names on a source no remap reads", |s| {
+                s["sources"]["ctr"]["leftOut"] =
+                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
+                s["transforms"]["stamp"] =
+                    json!({"type": "filter", "inputs": ["ctr"], "condition": "true"});
+            }),
+            ("exact names on a remap that keeps what it aborts on", |s| {
+                s["sources"]["ctr"]["leftOut"] =
+                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
+                s["transforms"]["stamp"]["dropOnAbort"] = json!(false);
+            }),
+            ("an exact name that is not a container's", |s| {
+                s["sources"]["ctr"]["leftOut"] =
+                    json!([{"container": {"name": "\"]) { x } #"}, "to": "other"}]);
+            }),
+            // The server's mirror refuses these too (review of 5f0d60b4f, point 8).
+            ("leaveOut null", |s| {
+                s["sources"]["ctr"]["leaveOut"] = Value::Null
+            }),
+            ("a module container's prefix null", |s| {
+                s["sources"]["ctr"]["module"]["containers"][0]["prefix"] = Value::Null
+            }),
+            ("a left-out container's prefix null", |s| {
+                s["sources"]["ctr"]["leaveOut"][0]["containers"][0]["prefix"] = Value::Null
+            }),
+            ("module containers null", |s| {
+                s["sources"]["ctr"]["module"]["containers"] = Value::Null
+            }),
+        ];
+        for (name, change) in cases {
+            let mut spec = module_containers();
+            change(&mut spec);
+            assert!(render(&spec, &policy()).is_err(), "{name}: accepted");
+        }
+    }
+
+    /// An exact name a source leaves out (the claims, #2118 0.18.18) is dropped by the remap that
+    /// reads it before anything else runs: Vector's own filter is a prefix, and takes the prefixes.
+    #[test]
+    fn exact_names_a_source_leaves_out_are_dropped_by_its_stamp() {
+        let mut spec = module_containers();
+        spec["sources"]["ctr"]["leftOut"] = json!([
+            {"container": {"name": "app-api"}, "to": "other"},
+            {"container": {"name": "app-web-", "prefix": true}, "to": "other"},
+            {"container": {"name": "app-worker-9"}, "to": "other"}
+        ]);
+        let text = render(&spec, &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["transforms"]["stamp"]["source"],
+            "if includes([\"app-api\", \"app-worker-9\"], replace(string(.container_name) ?? \"\", r'^/', \"\")) { abort }\n.module = \"api\"\n"
+        );
+        assert_eq!(
+            value["sources"]["ctr"]["exclude_containers"],
+            json!(["app-web-"])
+        );
+        check_rendered(&text, &policy()).unwrap();
+    }
+
+    /// A container source takes a start pattern as a file source does (#2118, 0.18.18).
+    #[test]
+    fn a_start_pattern_renders_as_multiline_on_a_container_source() {
+        let pattern = r"^\d{4}-\d{2}-\d{2} ";
+        let mut spec = module_containers();
+        spec["sources"]["ctr"]["startPattern"] = json!(pattern);
+        let text = render(&spec, &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["sources"]["ctr"]["multiline"],
+            json!({
+                "start_pattern": pattern, "condition_pattern": pattern,
+                "mode": "halt_before", "timeout_ms": MULTILINE_TIMEOUT_MS
+            })
+        );
+        check_rendered(&text, &policy()).unwrap();
+        spec["sources"]["ctr"]["startPattern"] = json!(r"^(\d{4}-");
         assert!(render(&spec, &policy()).is_err());
     }
 }

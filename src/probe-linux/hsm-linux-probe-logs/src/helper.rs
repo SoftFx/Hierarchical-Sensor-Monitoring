@@ -18,11 +18,11 @@ use crate::metrics::MetricsSource;
 use crate::policy::{Policy, HELPER_DROP_IN, VECTOR_DROP_IN};
 pub use crate::report::LagTracker;
 use crate::report::{
-    mark_not_read, pass_problems, source_states, Counter, DeletionTotals, NotReadJudge,
-    PassReadErrors, ReadErrorTracker,
+    mark, pass_problems, source_states, Counter, DeletionTotals, NotReadJudge, PassReadErrors,
+    ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
-use crate::status::{Status, VectorStatus};
+use crate::status::{NotRead, Status, VectorStatus};
 use crate::topology::FileSource;
 
 /// What the helper is told at start.
@@ -250,8 +250,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             self.errors.add(metrics.errors_total);
             self.discarded.add(metrics.discarded_events_total);
         }
+        let running = matches!(active, Ok(true));
         status.vector = VectorStatus {
-            running: matches!(active, Ok(true)) && metrics.is_ok(),
+            running: running && metrics.is_ok(),
             errors_total: self.errors.total,
             discarded_events_total: self.discarded.total,
         };
@@ -265,6 +266,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
                 .applied
                 .as_ref()
                 .map(|(_, _, report, _)| report),
+            running,
             &sources,
             &policies,
             &survey,
@@ -272,14 +274,20 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         );
 
         // 6. What Vector does not read: the containers held, the sources it reported read errors
-        // for (#2101), and the containers another product's source reads (#2118).
-        let mut not_read = self.containers.not_read(now_ms);
-        not_read.extend(self.in_effect.claims_not_read());
+        // for (#2101); and what the container sources say of one another (#2118).
+        // A hold outlives its source: one that is gone says nothing, or it would keep its place
+        // among the sensors.
+        let sent = |entry: &NotRead| match &self.in_effect.applied {
+            Some((_, _, report, _)) => report.sources.contains_key(&entry.source),
+            None => true,
+        };
+        let mut not_read: Vec<NotRead> = self.containers.not_read(now_ms);
+        not_read.retain(sent);
         not_read.extend(
             self.not_read
                 .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
         );
-        mark_not_read(status, not_read);
+        mark(status, self.in_effect.claims.clone(), not_read);
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
         }

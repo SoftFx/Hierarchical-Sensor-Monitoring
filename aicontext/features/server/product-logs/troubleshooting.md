@@ -17,7 +17,7 @@
 | A folder source's `deleteUploaded` | Sent to the host as `deleteOutsideRoot` (`HostConfigurationComposer`); its meaning in the Linux agent's `deletion` module |
 | The local policy file: every key, defaults, file ownership, what the drop-ins bind | Linux: `linux-probe/feature.md` ("The local policy"); Windows: `aicontext/features/agent/feature.md` ("`%ProgramData%\HSM\logs-policy.json`") |
 | Accounts and ACLs: `hsm-vector`, `hsm-vector-validate`, Vector's view of the host; `NT SERVICE\HsmVector` and the zone DACLs | `linux-probe/feature.md` (`hsm-vector.service`, third review); `agent/feature.md` ("Vector's account and the folders' security") |
-| Limits: 4 MiB per line, at most 100 `Sources/<id>` sensors per host, a host configuration fetch of at most 4 MiB, 256 KiB of rule transforms, 1 024 known sources, regex budget | `feature.md`; `linux-probe/feature.md` ("Fetch and handover", "Memory budget") |
+| Limits: 4 MiB per line, at most 100 `Sources/<id>` sensors per host (Linux 0.18.18: the own product's first; the ones left out are named in the comment of `Configuration`), a host configuration fetch of at most 4 MiB, 256 KiB of rule transforms, 1 024 known sources, regex budget | `feature.md`; `linux-probe/feature.md` ("Fetch and handover", "Memory budget") |
 | Delivery-bound retention and the hidden-name rule, with its remedy | ADR-0026 point 12; `linux-probe/feature.md` (`deletion`); glossary |
 | `status.json` keys | `linux-probe/feature.md` (`status`) |
 | Host sensors `Product logs/*` (types, alerts, TTL) | `linux-probe/feature.md` ("Probe side"); `agent/feature.md` ("Sensors"); golden `tests/contracts/product-logs/sensors.json` |
@@ -76,7 +76,8 @@ The sensor `Product logs/Sources/<source>` (both agents; `SourceState` in `statu
 | `deletion off` | The agent cannot tell its delivered files (or cannot delete at all). Its files go only after their retention, or never. The comment says why (for the hidden-name case, which source and the remedy above). |
 | `line too long` | A file has a line over the limit, which Vector discarded. The file goes after its retention. |
 | `undelivered deleted` | The last deletion pass deleted an undelivered file. Until the next pass. |
-| `not applied` | The server's configuration for it was refused; the last good one runs. |
+| `read twice` | Linux, since 0.18.18: the source reads containers another source (of this or of another product on the host) reads too, so their lines are stored twice. The comment names the container and the other source or product. Usual remedy: look for a source in another state than `ok` in either product (a product shares containers only while all of its configuration is in effect), else name the container in one of them only. |
+| `not applied` | The server's configuration for it was refused; the last good one runs. A double read is named first (`read twice: …`, then the reason on the next line), also for `error`. |
 | `error` | The agent could not look at its files. |
 
 ## What the hosts write to their logs

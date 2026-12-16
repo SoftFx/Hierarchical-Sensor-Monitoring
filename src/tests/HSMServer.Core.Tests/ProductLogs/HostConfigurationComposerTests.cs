@@ -915,7 +915,7 @@ namespace HSMServer.Core.Tests.ProductLogs
         // === Helpers ===
 
         // The helper's own standard spec (schema.rs tests).
-        private static JsonObject HelperStandardSpec() => JsonNode.Parse("""
+        internal static JsonObject HelperStandardSpec() => JsonNode.Parse("""
             {
               "sources": {
                 "app": { "type": "file", "include": ["/var/log/hsm/app/*.log"], "maxLineBytes": 4194304, "retentionSecs": 2592000 },

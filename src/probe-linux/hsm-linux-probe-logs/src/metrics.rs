@@ -21,7 +21,8 @@
 //!   ([`METRIC_FILTER_ID`]) — the discarded events sensor. That filter drops every internal metric
 //!   outside [`SENT_SERIES`] (`intentional="true"`), about 165 a scrape: no log line is lost
 //!   there. Other intentional drops still count: a route without `reroute_unmatched` drops the
-//!   lines no class takes, and those are lost lines;
+//!   lines no class takes, and those are lost lines; a container source drops on purpose the lines
+//!   of a container whose name only starts with one it reads (`claims`), and those count too;
 //! * `vector_uptime_seconds` — a Vector that restarted;
 //! * every `vector_component_errors_total` of a **source** (`component_kind="source"`), by source,
 //!   kind and container ([`ReadErrors`], #2101): Vector failed to read part of that source's input.

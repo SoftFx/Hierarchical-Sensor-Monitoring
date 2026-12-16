@@ -105,10 +105,13 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
     the_helper_takes(&configuration);
 }
 
-/// #2118 (server 3.46.19): a product whose modules read containers through its type's container
-/// categories, `host-configuration.module-containers.json`: one `docker_logs` source per module,
-/// with the container names only (no start pattern, which this agent does not take on a
-/// container source), its stamp and the category's parsing chain, is taken as every other file.
+/// #2118 (server 3.46.19, agent 0.18.18): a product whose modules read containers through its
+/// type's container categories, `host-configuration.module-containers.json`: one `docker_logs`
+/// source per module, with the container names, the category's start pattern and what the product
+/// lists (`module`), its stamp and the category's parsing chain, and an administrator's source
+/// `shop` that leaves out what the modules read (`leaveOut`), is taken as every other file. After
+/// the claims (`claims::decide`, one product) the source `shop` leaves the modules' prefixes
+/// out through `excludeContainers` and their exact names through its stamp.
 #[test]
 fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
     let (path, text) = golden_file(
@@ -136,6 +139,51 @@ fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
         }
     }
     the_helper_takes_with(&configuration, &["gateway-", "shop-"]);
+
+    let mut decided = configuration.clone();
+    hsm_linux_probe_logs::claims::decide(&mut decided.files, &Default::default());
+    let shop = decided
+        .files
+        .iter()
+        .find_map(|file| file.spec["sources"].get("src-shop"))
+        .expect("the administrator's source");
+    let left_out = |prefix: bool| -> Vec<&str> {
+        let entries = shop["leftOut"].as_array().unwrap().iter();
+        entries
+            .map(|left| &left["container"])
+            .filter(|name| name["prefix"] == prefix)
+            .map(|name| name["name"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(left_out(true), ["shop-job-", "shop-worker-"]);
+    assert_eq!(left_out(false), ["shop-api", "shop-cron"]);
+    the_helper_takes_with(&decided, &["gateway-", "shop-"]);
+    let policy = Policy::parse(
+        r#"{"sinkHosts": ["logs.example.com"], "containers": ["gateway-", "shop-"]}"#,
+    )
+    .unwrap();
+    let render = |source: &str| -> Value {
+        let file = decided
+            .files
+            .iter()
+            .find(|file| file.spec["sources"].get(source).is_some())
+            .unwrap();
+        serde_json::from_str(&schema::render(&file.spec, &policy).unwrap()).unwrap()
+    };
+    let shop = render("src-shop");
+    let stamp = shop["transforms"]["stamp-shop"]["source"].as_str().unwrap();
+    assert!(
+        stamp.starts_with(&schema::exact_names_guard(&[
+            "shop-api".to_string(),
+            "shop-cron".to_string()
+        ])),
+        "{stamp}"
+    );
+    let api = render("src-container-api-out-8ea92975");
+    assert!(api["sources"]["src-container-api-out-8ea92975"]["multiline"].is_object());
+    assert!(api["sources"]["src-container-api-out-8ea92975"]
+        .get("module")
+        .is_none());
 }
 
 /// The tag of the standard product's additional answer: `p` and the first 8 hex digits of its id.

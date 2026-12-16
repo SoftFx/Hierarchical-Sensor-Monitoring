@@ -6,18 +6,19 @@
 //! 0. every file's spec is checked against the schema and the host's policy and rendered into
 //!    Vector's JSON by the helper (`crate::schema`); a spec that breaks a rule is refused before
 //!    anything runs, and a file in effect that a narrowed policy no longer allows stops Vector and
-//!    is removed;
+//!    is removed, with the inputs that named it, so what is left is a set Vector takes;
 //! 1. the helper writes its own base file (`00-base.json`: the data directory, the API off,
 //!    internal metrics through a `socket` sink to the helper's unix socket, and the `file`
 //!    secret backend) and the log store's logins into a staging folder that only root writes;
-//! 2. every changed or new file is tried there on top of the set in effect, and every removed file
-//!    is tried away, each with `vector validate --no-environment --resolve-secrets` (without
-//!    `--resolve-secrets` a reference to a missing secret passes and then stops Vector), run as
-//!    its own user (`hsm-vector-validate`, never Vector's: the running Vector must not reach the
-//!    validate process through `/proc/<pid>/root`), with a timeout. A file that fails is refused
-//!    and the last good one stays; files that need one another are tried again until nothing
-//!    changes. What validate printed is
-//!    never passed on: only its error lines, with quoted text removed and the logins redacted;
+//! 2. all the changes are tried there at once on top of the set in effect, and when that is refused
+//!    every changed or new file alone and every removed file away, each with `vector validate
+//!    --no-environment --resolve-secrets` (without `--resolve-secrets` a reference to a missing
+//!    secret passes and then stops Vector), run as its own user (`hsm-vector-validate`, never
+//!    Vector's: the running Vector must not reach the validate process through
+//!    `/proc/<pid>/root`), with a timeout. A file that fails is refused and the last good one
+//!    stays, with the login it names when that is sent no more; files that need one another are
+//!    tried again until nothing changes. What validate printed is never passed on: only its error
+//!    lines, with quoted text removed and the logins redacted;
 //! 3. the logins, the base file and the accepted files are written into place atomically;
 //! 4. Vector's reload is confirmed from its metrics: `vector_reloaded_total` went up. A reload
 //!    Vector refused rolls the files back. A reload not confirmed within the timeout — a sink
@@ -57,11 +58,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::additional::{self, Served};
-use crate::host_config::{HostConfiguration, Secrets, BASE_FILE};
+use crate::claims::{self, ProductTag};
+use crate::host_config::{ConfigFile, HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
 use crate::platform::PathFlavor;
 use crate::policy::Policy;
-use crate::prune;
+use crate::prune::{self, Pruned};
 use crate::schema;
 use crate::service::VectorService;
 use crate::status::LocalStatus;
@@ -332,6 +334,10 @@ pub struct ApplyReport {
     /// later pass keeps of their read positions.
     #[serde(skip)]
     pub additional: Served,
+    /// The spec of each file in effect after the apply, whatever came of it, with what its
+    /// container sources leave out ([`claims::said`]).
+    #[serde(skip)]
+    pub in_effect: BTreeMap<String, Value>,
 }
 
 impl ApplyReport {
@@ -354,6 +360,31 @@ impl ApplyReport {
     /// again ([`Applier::sweep_checkpoints`]).
     pub fn retry_wanted(&self) -> bool {
         !self.complete()
+    }
+
+    /// Why the source file `name` is not in effect in the version sent with the rest of its
+    /// product's configuration (its pipeline); `None`: it is.
+    pub fn not_in_effect(&self, name: &str) -> Option<String> {
+        if let VectorOutcome::Failed { reason } = &self.vector {
+            return Some(format!("Vector does not run with it: {reason}"));
+        }
+        if !self.files.contains_key(name) {
+            return Some(format!("{name} was not applied"));
+        }
+        let tag = additional::tag_of_name(name);
+        self.files
+            .iter()
+            .filter(|(other, _)| {
+                *other == name
+                    || (additional::tag_of_name(other) == tag
+                        && !self.sources.values().any(|file| file == *other))
+            })
+            .find_map(|(other, outcome)| match outcome {
+                FileOutcome::Refused {
+                    version, reason, ..
+                } => Some(format!("{other} {version}: {reason}")),
+                _ => None,
+            })
     }
 
     /// The part of the report about one product (#2118 part 6c): its files, sources and pruning
@@ -404,11 +435,16 @@ impl ApplyReport {
     }
 }
 
-/// What `applied.json` keeps: the configuration version and each file's version.
+/// What `applied.json` keeps: the configuration version, and each file's version and spec.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedState {
     pub version: String,
     pub files: BTreeMap<String, String>,
+    /// The spec each file was rendered from, with what its container sources leave out; none of a
+    /// file an agent before 0.18.18 applied. A file kept while its new version is refused is
+    /// rendered from it again ([`claims::as_sent`]).
+    #[serde(default)]
+    pub specs: BTreeMap<String, Value>,
 }
 
 impl AppliedState {
@@ -524,6 +560,64 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         topology_in(&self.layout.config_dir())
     }
 
+    /// The spec of each file in effect; of one only its text is known of, what that says.
+    fn specs_in_effect(&self, policy: &Policy) -> BTreeMap<String, Value> {
+        let mut specs = AppliedState::read(&self.layout.applied_file()).specs;
+        read_set(&self.layout.config_dir())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, text)| {
+                let spec = specs.remove(&name);
+                let spec = spec.filter(|spec| is_spec_of(spec, &text, policy));
+                (name, spec.unwrap_or_else(|| claims::of_text(&text)))
+            })
+            .collect()
+    }
+
+    /// What is in effect, by product, with its logins (for a product whose handover is missing when
+    /// the agent starts). What was sent last is not known, nor (after an agent before 0.18.18) how
+    /// a file was sent, so every file has the spec `null`: an apply leaves it as it is.
+    pub fn products_in_effect(&self) -> BTreeMap<ProductTag, HostConfiguration> {
+        let applied = AppliedState::read(&self.layout.applied_file());
+        let mut products: BTreeMap<ProductTag, HostConfiguration> = BTreeMap::new();
+        let of = |name: &str| additional::tag_of_name(name).map(str::to_string);
+        for name in read_set(&self.layout.config_dir())
+            .unwrap_or_default()
+            .into_keys()
+        {
+            let tag = of(&name);
+            let product = products.entry(tag.clone()).or_default();
+            if tag.is_none() {
+                // Of another product it is not known.
+                product.version.clone_from(&applied.version);
+            }
+            product.files.push(ConfigFile {
+                version: applied.files.get(&name).cloned().unwrap_or_default(),
+                name,
+                spec: Value::Null,
+            });
+        }
+        for (key, value) in self.secrets_in_effect().unwrap_or_default().0 {
+            if let Some(product) = products.get_mut(&of(&key)) {
+                product.secrets.0.insert(key, value);
+            }
+        }
+        products
+    }
+
+    fn save_applied(&self, state: &AppliedState) -> Result<(), String> {
+        let path = self.layout.applied_file();
+        let text = serde_json::to_string_pretty(state).unwrap_or_default();
+        self.layout
+            .write_private(&path, text.as_bytes())
+            .map_err(|error| io_error("write", &path, error))
+    }
+
+    fn secrets_in_effect(&self) -> Option<Secrets> {
+        let bytes = fs::read(self.layout.secrets_file()).ok()?;
+        serde_json::from_slice(&bytes).ok().map(Secrets)
+    }
+
     /// Validate the staging set (staging base + every file in it) with the folders `dirs` (the
     /// `local` folder, or none).
     fn validate_staging(&mut self, secrets: &Secrets, dirs: &[PathBuf]) -> Result<(), String> {
@@ -590,14 +684,15 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
     }
 
     /// The rounds of an apply (see the module): prune the set aimed at, try every change on top of
-    /// the set in effect (staged) with the folders `dirs` until nothing more can be taken, then
-    /// the logins. Records the pruning and the logins' refusal in `report`.
+    /// the set in effect (staged), all at once and then one by one, with the folders `dirs` until
+    /// nothing more can be taken, then what was reached with its logins. Records the pruning in
+    /// `report`; an error when the set in effect itself does not validate.
     fn reach(
         &mut self,
         desired: &HostConfiguration,
         originals: &BTreeMap<String, Result<String, String>>,
         current: &BTreeMap<String, String>,
-        secrets_changed: bool,
+        old_secrets: Option<&Secrets>,
         dirs: &[PathBuf],
         report: &mut ApplyReport,
     ) -> Result<Reached, String> {
@@ -621,8 +716,16 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // that read from it are pruned and tried again (one refused source does not stop the
         // shared pipeline).
         let mut candidate = current.clone();
+        // With the logins sent and those that go, so no file in effect is in another's way because
+        // its own are gone (two products removed at once). What a file that stays names is kept.
+        let mut logins = desired.secrets.clone();
+        for (key, value) in old_secrets.iter().flat_map(|old| &old.0) {
+            logins.0.entry(key.clone()).or_insert(value.clone());
+        }
+        if logins != desired.secrets {
+            self.stage_secrets(&logins)?;
+        }
         let mut refused_by_vector: BTreeSet<String> = BTreeSet::new();
-        let mut pending: BTreeSet<String> = BTreeSet::new();
         let mut emptied: BTreeMap<String, String> = BTreeMap::new();
         for _round in 0..=originals.len() {
             let mut aim = BTreeMap::new();
@@ -660,7 +763,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 };
                 rendered.insert(name.clone(), text);
             }
-            pending = rendered
+            let mut pending: BTreeSet<String> = rendered
                 .iter()
                 .filter(|(name, _)| !refused_by_vector.contains(*name))
                 .filter_map(|(name, text)| {
@@ -675,6 +778,29 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                         .cloned(),
                 )
                 .collect();
+            // All of it at once first: changes that need one another (a source that goes and the
+            // pipelines that read it) pass together. Only when that is refused, one by one.
+            let new_text = |name: &String| rendered.get(name).and_then(|text| text.as_deref().ok());
+            if pending.len() > 1 {
+                for name in &pending {
+                    self.stage(name, new_text(name))?;
+                }
+                let all = self.validate_staging(&logins, dirs).is_ok();
+                for name in &pending {
+                    if !all {
+                        self.stage(name, candidate.get(name).map(String::as_str))?;
+                        continue;
+                    }
+                    reasons.remove(name);
+                    match new_text(name) {
+                        Some(text) => candidate.insert(name.clone(), text.to_string()),
+                        None => candidate.remove(name),
+                    };
+                }
+                if all {
+                    pending.clear();
+                }
+            }
             loop {
                 let mut progress = false;
                 // The own files first, then each other product's (#2118 part 6c-2): when two
@@ -684,12 +810,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 let mut order: Vec<String> = pending.iter().cloned().collect();
                 order.sort_by_key(|name| additional::tag_of_name(name).is_some());
                 for name in order {
-                    let new = rendered
-                        .get(&name)
-                        .and_then(|text| text.as_ref().ok())
-                        .map(String::as_str);
+                    let new = new_text(&name);
                     self.stage(&name, new)?;
-                    match self.validate_staging(&desired.secrets, dirs) {
+                    match self.validate_staging(&logins, dirs) {
                         Ok(()) => {
                             match new {
                                 Some(text) => candidate.insert(name.clone(), text.to_string()),
@@ -740,28 +863,18 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 break;
             }
         }
-        // The logins alone may break the set in effect (a key it uses is gone).
-        let mut secrets_ok = true;
-        if let Err(reason) = self.validate_staging(&desired.secrets, dirs) {
-            if candidate == *current && !secrets_changed {
-                return Err(format!(
-                    "the configuration in effect does not validate: {reason}"
-                ));
-            }
-            secrets_ok = false;
-            report.secrets = Some(Err(reason.clone()));
-            for name in pending.iter().chain(
-                candidate
-                    .iter()
-                    .filter(|(name, text)| current.get(*name) != Some(*text))
-                    .map(|(name, _)| name),
-            ) {
-                reasons
-                    .entry(name.clone())
-                    .or_insert_with(|| format!("refused with the new logins: {reason}"));
-            }
-            candidate = current.clone();
+        let staged = logins.clone();
+        logins.0.retain(|key, _| {
+            desired.secrets.0.contains_key(key)
+                || candidate
+                    .values()
+                    .any(|text| logins_named(text).any(|named| named == key))
+        });
+        if logins != staged {
+            self.stage_secrets(&logins)?;
         }
+        self.validate_staging(&logins, dirs)
+            .map_err(|reason| format!("the configuration in effect does not validate: {reason}"))?;
         for (name, why) in emptied {
             let reason = match reasons.remove(&name) {
                 Some(stays) if candidate.contains_key(&name) => {
@@ -776,8 +889,19 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             candidate,
             rendered,
             reasons,
-            secrets_ok,
+            logins,
         })
+    }
+
+    fn staged_secrets(&self) -> PathBuf {
+        self.layout.staging_dir().join("secrets.json")
+    }
+
+    fn stage_secrets(&self, secrets: &Secrets) -> Result<(), String> {
+        let path = self.staged_secrets();
+        self.layout
+            .write_secrets(&path, secrets)
+            .map_err(|error| io_error("write", &path, error))
     }
 
     fn stage(&self, name: &str, text: Option<&str>) -> Result<(), String> {
@@ -823,12 +947,13 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             local: None,
             local_listing: None,
             additional: served.clone(),
+            in_effect: BTreeMap::new(),
         };
-        if let Err(reason) = desired.check() {
-            report.vector = VectorOutcome::Failed { reason };
-            return report;
-        }
-        match self.apply_checked(desired, policy, &mut report) {
+        let applied = desired
+            .check()
+            .and_then(|()| self.apply_checked(desired, policy, &mut report));
+        report.in_effect = self.specs_in_effect(policy);
+        match applied {
             Ok(()) => {}
             Err(reason) => {
                 report.vector = VectorOutcome::Failed {
@@ -857,18 +982,16 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             layout.own_dir(&dir)?;
         }
         layout.prepare_data_dir(&layout.data_dir())?;
-        let applied = AppliedState::read(&layout.applied_file());
+        let mut applied = AppliedState::read(&layout.applied_file());
         let mut current = read_set(&layout.config_dir())?;
-        let current_secrets = fs::read(layout.secrets_file())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(Secrets);
+        let current_secrets = self.secrets_in_effect();
         let live_base = layout.base_file(&layout.secrets_file());
         let base_changed = fs::read_to_string(layout.config_dir().join(BASE_FILE))
             .ok()
             .as_deref()
             != Some(&live_base);
-        let secrets_changed = current_secrets.as_ref() != Some(&desired.secrets);
+        let old_secrets = current_secrets.as_ref();
+        let secrets_changed = old_secrets != Some(&desired.secrets);
 
         // Files in effect that the policy no longer allows (it was narrowed since): Vector stops
         // before anything else, and they go. What the configuration still wants of them is tried
@@ -898,107 +1021,159 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 current.remove(name);
             }
         }
+        // The set in effect with nothing left out for another source: what every change is tried on
+        // top of, so a file that stays because its new version is refused leaves nothing out for a
+        // source that may be gone (#2118).
+        let mut plain = current.clone();
+        for (name, text) in &mut plain {
+            let Some(spec) = applied.specs.get(name) else {
+                continue;
+            };
+            if claims::reads_containers(spec) {
+                if let Ok(rendered) = schema::render(&claims::as_sent(spec), policy) {
+                    *text = rendered;
+                }
+            }
+        }
+        // Nor does it name an input that is not there (a source the policy took, a set written only
+        // in part): several products' pipelines would each keep the others from being mended.
+        let Pruned { files, emptied, .. } = prune::prune(&plain);
+        plain = files;
+        plain.retain(|name, _| !emptied.contains(name));
+        if !disallowed.is_empty() {
+            // Vector is stopped and some readers are gone: what is left reads all it may.
+            self.write_set(&current, &plain, None)?;
+            current.clone_from(&plain);
+            applied.files.retain(|name, _| plain.contains_key(name));
+            applied.specs.retain(|name, _| plain.contains_key(name));
+            for spec in applied.specs.values_mut() {
+                *spec = claims::as_sent(spec);
+            }
+            self.save_applied(&applied)?;
+        }
 
         // Staging: the base pointing at the staged logins, the logins, the set in effect.
-        let staged_secrets = layout.staging_dir().join("secrets.json");
-        layout
-            .write_secrets(&staged_secrets, &desired.secrets)
-            .map_err(|error| io_error("write", &staged_secrets, error))?;
+        self.stage_secrets(&desired.secrets)?;
         layout
             .write_shared(
                 &layout.staging_dir().join(BASE_FILE),
-                layout.base_file(&staged_secrets).as_bytes(),
+                layout.base_file(&self.staged_secrets()).as_bytes(),
             )
             .map_err(|error| io_error("write", &layout.staging_dir().join(BASE_FILE), error))?;
-        self.stage_set(&current)?;
-
-        // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
-        let files_sent: BTreeMap<&str, &crate::host_config::ConfigFile> = desired
-            .files
-            .iter()
-            .map(|file| (file.name.as_str(), file))
-            .collect();
-        let originals: BTreeMap<String, Result<String, String>> = desired
-            .files
-            .iter()
-            .map(|file| (file.name.clone(), schema::render(&file.spec, policy)))
-            .collect();
+        self.stage_set(&plain)?;
 
         // The `local` folder (see the module). A configuration with no file stops Vector, which then
         // reads the folder no more: it is neither judged nor reported, and never holds the stop.
         // Otherwise it must be trusted, and it is blamed only when the set this apply reaches
         // validates without it and fails with it: a local file may read from a component only the
         // configuration sent has (a fresh host, the first configuration after an empty one, a file
-        // a narrowed policy removed), and a failure of HSM's own set (new logins) is not its.
+        // a narrowed policy removed), and a failure of HSM's own set is not its.
         let with_local = vec![layout.local_dir()];
-        let reached = if desired.files.is_empty() {
-            self.reach(desired, &originals, &current, secrets_changed, &[], report)?
+        let held = Held {
+            applied: &applied,
+            current: &current,
+            disallowed: &disallowed,
+            stopped_for_policy,
+            secrets_changed,
+        };
+        let local_files = if desired.files.is_empty() {
+            None
         } else {
-            let held = Held {
-                applied: &applied,
-                current: &current,
-                disallowed: &disallowed,
-                stopped_for_policy,
-                secrets_changed,
-            };
-            let files = match self.local_files(report) {
-                Ok(files) => files,
+            match self.local_files(report) {
+                Ok(files) => Some(files),
                 Err(error) => return self.hold(desired, &held, false, &error, report),
-            };
-            if files == 0 || self.validate_staging(&desired.secrets, &with_local).is_ok() {
+            }
+        };
+        // What each container source leaves out, decided as if everything sent were taken; when a
+        // product proves not to be (a file of it refused, or not removed), decided again without it
+        // and tried from the start, before anything is in place (#2118, [`claims`]). The products
+        // left out only grow, so this ends.
+        let mut not_clean: BTreeSet<ProductTag> = BTreeSet::new();
+        let (reached, sent) = loop {
+            let mut sent = desired.files.clone();
+            claims::decide(&mut sent, &not_clean);
+            // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
+            let originals: BTreeMap<String, Result<String, String>> = sent
+                .iter()
+                .map(|file| {
+                    let text = match plain.get(&file.name) {
+                        // [`Applier::products_in_effect`]
+                        Some(text) if file.spec.is_null() => Ok(text.clone()),
+                        None if file.spec.is_null() => Err("it is no longer in effect".into()),
+                        _ => schema::render(&file.spec, policy).and_then(|text| {
+                            let not_sent = logins_named(&text)
+                                .find(|key| !desired.secrets.0.contains_key(*key))
+                                .map(|key| format!("it names the login '{key}', not sent"));
+                            not_sent.map_or(Ok(text), Err)
+                        }),
+                    };
+                    (file.name.clone(), text)
+                })
+                .collect();
+            let reached = match local_files {
+                None => self.reach(desired, &originals, &plain, old_secrets, &[], report)?,
                 // Valid with the set in effect: every change is tried with it, so a change that
                 // clashes with it (a duplicate id) is refused alone.
-                report.local = Some(LocalStatus::valid(files));
-                self.reach(
-                    desired,
-                    &originals,
-                    &current,
-                    secrets_changed,
-                    &with_local,
-                    report,
-                )?
-            } else {
-                let without =
-                    self.reach(desired, &originals, &current, secrets_changed, &[], report)?;
-                if without.secrets_ok {
+                Some(files)
+                    if files == 0
+                        || self.validate_staging(&desired.secrets, &with_local).is_ok() =>
+                {
+                    report.local = Some(LocalStatus::valid(files));
+                    self.reach(
+                        desired,
+                        &originals,
+                        &plain,
+                        old_secrets,
+                        &with_local,
+                        report,
+                    )?
+                }
+                Some(files) => {
+                    let without =
+                        self.reach(desired, &originals, &plain, old_secrets, &[], report)?;
                     self.stage_set(&without.candidate)?;
-                    if let Err(with) = self.validate_staging(&desired.secrets, &with_local) {
+                    if let Err(with) = self.validate_staging(&without.logins, &with_local) {
                         let error = local::first_error(&with);
                         report.local = Some(LocalStatus::invalid(files, error.clone()));
                         return self.hold(desired, &held, true, &error, report);
                     }
                     report.local = Some(LocalStatus::valid(files));
-                } else {
-                    // HSM's own set fails with the new logins: the folder cannot be judged now.
-                    report.local = None;
+                    without
                 }
-                without
+            };
+            let refused = reached.not_clean();
+            if refused.is_subset(&not_clean) {
+                break (reached, sent);
             }
+            not_clean.extend(refused);
+            self.stage_set(&plain)?;
+            self.stage_secrets(&desired.secrets)?;
         };
         let Reached {
             candidate,
             rendered,
             reasons,
-            secrets_ok,
+            logins,
         } = reached;
-        let secrets_written = secrets_changed && secrets_ok;
+        let secrets_written = old_secrets != Some(&logins);
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
-        for (name, file) in &files_sent {
+        for file in &sent {
+            let name = &file.name;
             let text = rendered
-                .get(*name)
+                .get(name)
                 .and_then(|text| text.as_ref().ok())
                 .map(String::as_str);
-            let outcome = match reasons.get(*name) {
+            let outcome = match reasons.get(name) {
                 Some(reason)
-                    if text.is_none() || candidate.get(*name).map(String::as_str) != text =>
+                    if text.is_none() || candidate.get(name).map(String::as_str) != text =>
                 {
                     FileOutcome::Refused {
                         version: file.version.clone(),
                         reason: redact(reason, &desired.secrets),
                         kept: candidate
-                            .get(*name)
+                            .get(name)
                             .map(|_| version_of(name).unwrap_or_default()),
                     }
                 }
@@ -1006,7 +1181,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                     version: file.version.clone(),
                 },
             };
-            report.files.insert((*name).to_string(), outcome);
+            report.files.insert(name.clone(), outcome);
         }
         // What was taken out matters only of a file applied without it.
         report
@@ -1020,7 +1195,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         }
         for name in current
             .keys()
-            .filter(|name| !originals.contains_key(name.as_str()))
+            .filter(|name| !rendered.contains_key(name.as_str()))
         {
             let outcome = if candidate.contains_key(name) {
                 FileOutcome::RemovalRefused {
@@ -1045,7 +1220,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         let was_active = self.service.is_active()?;
         if secrets_written {
             layout
-                .write_secrets(&layout.secrets_file(), &desired.secrets)
+                .write_secrets(&layout.secrets_file(), &logins)
                 .map_err(|error| io_error("write", &layout.secrets_file(), error))?;
         }
         self.write_set(
@@ -1055,102 +1230,118 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         )?;
         let mut state = AppliedState {
             version: desired.version.clone(),
-            files: BTreeMap::new(),
+            ..AppliedState::default()
         };
         for name in candidate.keys() {
-            let version = match report.files.get(name) {
-                Some(FileOutcome::Applied { version }) => version.clone(),
-                _ => version_of(name).unwrap_or_default(),
+            let applied_now = matches!(report.files.get(name), Some(FileOutcome::Applied { .. }));
+            let (version, spec) = match sent.iter().find(|file| file.name == *name) {
+                Some(file) if applied_now && !file.spec.is_null() => {
+                    (file.version.clone(), Some(file.spec.clone()))
+                }
+                _ => (
+                    version_of(name).unwrap_or_default(),
+                    applied.specs.get(name).map(claims::as_sent),
+                ),
             };
             state.files.insert(name.clone(), version);
+            if let Some(spec) = spec {
+                state.specs.insert(name.clone(), spec);
+            }
         }
-        let save_state = |state: &AppliedState| {
-            layout
-                .write_private(
-                    &layout.applied_file(),
-                    serde_json::to_string_pretty(state)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .map_err(|error| io_error("write", &layout.applied_file(), error))
+        self.save_applied(&state)?;
+
+        // Back to the last good files and logins after a failure (`down`: Vector is not up).
+        let back = |applier: &mut Self, report: &mut ApplyReport, reason: String, down: bool| {
+            applier.write_set(&candidate, &current, None)?;
+            if secrets_written {
+                if let Some(old) = &current_secrets {
+                    layout
+                        .write_secrets(&layout.secrets_file(), old)
+                        .map_err(|error| io_error("write", &layout.secrets_file(), error))?;
+                }
+                report.secrets = Some(Err(reason.clone()));
+            }
+            let state = AppliedState {
+                version: applied.version.clone(),
+                files: current
+                    .keys()
+                    .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
+                    .collect(),
+                specs: applied.specs.clone(),
+            };
+            applier.save_applied(&state)?;
+            mark_rolled_back(report, &current, &candidate, &applied, &reason);
+            if current.is_empty() {
+                applier.service.disable_and_stop()?;
+                return Ok(VectorOutcome::Failed { reason });
+            }
+            if down {
+                applier.metrics.forget();
+                applier.service.restart()?;
+                if let Err(still) = applier.wait_up() {
+                    let reason = format!("{reason}; with what was in effect: {still}");
+                    return Ok(VectorOutcome::Failed { reason });
+                }
+            } else if secrets_written {
+                applier.service.reload()?;
+            }
+            Ok::<_, String>(VectorOutcome::RolledBack { reason })
         };
-        save_state(&state)?;
 
         // Vector.
         let should_run = !candidate.is_empty();
-        report.vector =
-            if !should_run {
-                if was_active {
-                    self.service.disable_and_stop()?;
-                    VectorOutcome::Stopped
-                } else if stopped_for_policy {
-                    VectorOutcome::Stopped
-                } else {
-                    VectorOutcome::Unchanged
-                }
-            } else if !was_active {
-                self.metrics.forget();
-                self.service.enable_and_start()?;
-                match self.wait_up() {
-                    Ok(()) => VectorOutcome::Started,
-                    Err(reason) => VectorOutcome::Failed { reason },
-                }
-            } else if files_changed || base_changed || secrets_written {
-                if !files_changed && !base_changed {
-                    // Only the logins: the folder watch does not see them.
-                    self.service.reload()?;
-                }
-                // (why it failed, whether Vector is down and needs a restart after the rollback)
-                let failure = match self.confirm_reload(before, &candidate) {
-                    Reload::Confirmed => None,
-                    // Vector keeps running what it had: put the files back to match it.
-                    Reload::Refused(reason) => Some((reason, false)),
-                    Reload::Unconfirmed(reason) => {
-                        self.metrics.forget();
-                        self.service.restart()?;
-                        match self.wait_up() {
-                            Ok(()) => {
-                                report.vector = VectorOutcome::Restarted;
-                                None
-                            }
-                            Err(down) => Some((format!("{reason}; restarted: {down}"), true)),
-                        }
-                    }
-                };
-                match failure {
-                    None if report.vector == VectorOutcome::Restarted => VectorOutcome::Restarted,
-                    None => VectorOutcome::Reloaded,
-                    Some((reason, down)) => {
-                        // Back to the last good files and logins.
-                        self.write_set(&candidate, &current, None)?;
-                        if secrets_written {
-                            if let Some(old) = &current_secrets {
-                                layout.write_secrets(&layout.secrets_file(), old).map_err(
-                                    |error| io_error("write", &layout.secrets_file(), error),
-                                )?;
-                            }
-                            report.secrets = Some(Err(reason.clone()));
-                        }
-                        state.files = current
-                            .keys()
-                            .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
-                            .collect();
-                        state.version.clone_from(&applied.version);
-                        save_state(&state)?;
-                        if down {
-                            self.metrics.forget();
-                            self.service.restart()?;
-                            let _ = self.wait_up();
-                        } else if secrets_written {
-                            self.service.reload()?;
-                        }
-                        mark_rolled_back(report, &current, &candidate, &applied, &reason);
-                        VectorOutcome::RolledBack { reason }
-                    }
-                }
+        report.vector = if !should_run {
+            if was_active {
+                self.service.disable_and_stop()?;
+                VectorOutcome::Stopped
+            } else if stopped_for_policy {
+                VectorOutcome::Stopped
             } else {
                 VectorOutcome::Unchanged
+            }
+        } else if !was_active {
+            self.metrics.forget();
+            self.service.enable_and_start()?;
+            match self.wait_up() {
+                Ok(()) => VectorOutcome::Started,
+                // Nothing to go back to: one that is still up may only be slow.
+                Err(reason)
+                    if !files_changed || (current.is_empty() && self.service.is_active()?) =>
+                {
+                    VectorOutcome::Failed { reason }
+                }
+                Err(reason) => back(self, report, reason, true)?,
+            }
+        } else if files_changed || base_changed || secrets_written {
+            if !files_changed && !base_changed {
+                // Only the logins: the folder watch does not see them.
+                self.service.reload()?;
+            }
+            // (why it failed, whether Vector is down and needs a restart after the rollback)
+            let failure = match self.confirm_reload(before, &candidate) {
+                Reload::Confirmed => None,
+                // Vector keeps running what it had: put the files back to match it.
+                Reload::Refused(reason) => Some((reason, false)),
+                Reload::Unconfirmed(reason) => {
+                    self.metrics.forget();
+                    self.service.restart()?;
+                    match self.wait_up() {
+                        Ok(()) => {
+                            report.vector = VectorOutcome::Restarted;
+                            None
+                        }
+                        Err(down) => Some((format!("{reason}; restarted: {down}"), true)),
+                    }
+                }
             };
+            match failure {
+                None if report.vector == VectorOutcome::Restarted => VectorOutcome::Restarted,
+                None => VectorOutcome::Reloaded,
+                Some((reason, down)) => back(self, report, reason, down)?,
+            }
+        } else {
+            VectorOutcome::Unchanged
+        };
 
         if sweep_due(desired, report) {
             let (removed, problems) = self.sweep(desired, report, candidate.values());
@@ -1183,7 +1374,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         );
         let version_of = |name: &str| held.applied.files.get(name).cloned();
         for file in &desired.files {
-            let in_effect = held.current.contains_key(&file.name)
+            // Of a container source whose spec is not known, the file may leave a container out for a
+            // reader that is gone: not as it was sent.
+            let known = !claims::reads_containers(&file.spec)
+                || held.applied.specs.contains_key(&file.name);
+            let in_effect = known
+                && held.current.contains_key(&file.name)
                 && version_of(&file.name).as_deref() == Some(file.version.as_str());
             let outcome = if in_effect {
                 FileOutcome::Applied {
@@ -1219,24 +1415,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // Nothing of the rounds an apply may have run before it judged the folder stands.
         report.pruned.clear();
         report.secrets = held.secrets_changed.then_some(Err(reason));
-        if !held.disallowed.is_empty() {
-            let state = AppliedState {
-                version: held.applied.version.clone(),
-                files: held
-                    .current
-                    .keys()
-                    .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
-                    .collect(),
-            };
-            self.layout
-                .write_private(
-                    &self.layout.applied_file(),
-                    serde_json::to_string_pretty(&state)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .map_err(|error| io_error("write", &self.layout.applied_file(), error))?;
-        }
         report.vector = if trusted && held.stopped_for_policy && !held.current.is_empty() {
             // What Vector would load at a start: the live base, the files left, the folder.
             if self.live_set_loads(held.current) {
@@ -1477,8 +1655,29 @@ struct Reached {
     rendered: BTreeMap<String, Result<String, String>>,
     /// Why each file not in effect as sent (or not removed) was refused.
     reasons: BTreeMap<String, String>,
-    /// Whether the logins validate; when not, the candidate is the set in effect.
-    secrets_ok: bool,
+    /// The logins sent, and of those in effect the ones a file that stays names.
+    logins: Secrets,
+}
+
+impl Reached {
+    /// The products not everything sent of which is in effect: a file refused (kept or not), or one
+    /// no longer sent that stays.
+    fn not_clean(&self) -> BTreeSet<ProductTag> {
+        let gone = self
+            .candidate
+            .keys()
+            .filter(|name| !self.rendered.contains_key(*name));
+        self.rendered
+            .iter()
+            .filter(|(name, text)| {
+                self.reasons.contains_key(*name)
+                    && (text.is_err() || self.candidate.get(*name) != text.as_ref().ok())
+            })
+            .map(|(name, _)| name)
+            .chain(gone)
+            .map(|name| additional::tag_of_name(name).map(str::to_string))
+            .collect()
+    }
 }
 
 /// The outcome of each changed file after a rollback to `current`: a change applied is refused and
@@ -1647,8 +1846,22 @@ pub fn remove_checkpoints(
     (removed, problems)
 }
 
+/// Whether `spec`, of `applied.json`, is the one the file `text` in effect was rendered from: not
+/// when the agent stopped after it wrote the files and before it wrote `applied.json`. Judged for
+/// container sources only (nothing else is asked of a spec in effect).
+fn is_spec_of(spec: &Value, text: &str, policy: &Policy) -> bool {
+    !claims::reads_containers(spec) || schema::render(spec, policy).as_deref() == Ok(text)
+}
+
+/// The keys of the logins a rendered file names (`SECRET[store.<key>]`).
+fn logins_named(text: &str) -> impl Iterator<Item = &str> {
+    text.split("SECRET[store.")
+        .skip(1)
+        .filter_map(|rest| rest.split(']').next())
+}
+
 /// Source id -> file name, for every source a sent file's spec names (refused or not).
-fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
+pub(crate) fn sources_of(desired: &HostConfiguration) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for file in &desired.files {
         if let Some(serde_json::Value::Object(sources)) = file.spec.get("sources") {
@@ -1770,6 +1983,7 @@ mod tests {
             local: None,
             local_listing: None,
             additional: Served::default(),
+            in_effect: BTreeMap::new(),
         };
         assert!(report.complete(), "a cleanup problem is no failed apply");
         assert!(

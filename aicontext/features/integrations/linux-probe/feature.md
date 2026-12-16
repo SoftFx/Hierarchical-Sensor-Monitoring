@@ -411,7 +411,11 @@ against a root-owned local policy (`policy`), runs Vector as `hsm-vector` and `v
               "globMinimumCooldownMs": 1000 },
     "<id>": { "type": "journald", "includeUnits": ["app.service"], "excludeUnits": [] },
     "<id>": { "type": "docker_logs", "includeContainers": [], "excludeContainers": [],
-              "includeImages": [], "includeLabels": [] }
+              "includeImages": [], "includeLabels": [], "startPattern": "<regex>",
+              "module": { "product": "<guid>", "containers": [ { "name": "shop-api",
+                          "prefix": false, "enteredAt": "2026-12-15T10:00:00.0000000Z" } ] },
+              "leaveOut": [ { "source": "<module source id>",
+                              "containers": [ { "name": "shop-api", "prefix": false } ] } ] }
   },
   "transforms": {
     "<id>": { "type": "remap", "inputs": ["<id>"], "source": "<VRL>",
@@ -446,7 +450,13 @@ journal is never shipped) and every `includeUnits` entry must match a policy `jo
 (as Vector reads it: `.service` added to a name without a dot); `docker_logs` needs at least one
 `includeContainers` entry (every container is never shipped), each a container name starting with
 a policy `containers` prefix and not all hex (Vector matches the filter as a prefix of names and of
-ids); `auth` is `basic {user, password}` or `bearer {token}`, each
+ids); since 0.18.18 a `docker_logs` source may carry `startPattern` (rendered as on a file source,
+below), `module` (a module source: `product` a lower-case GUID, 1 to 256 `containers`, each a valid
+container name once, `prefix`, `enteredAt` as `YYYY-MM-DDTHH:MM:SS.fffffffZ`, the names exactly those
+of `includeContainers`) and `leaveOut` (at most 256 names in all, each entry a source id other than its own with at
+least one valid name): both are read by the claims (below) and rendered as nothing of their own.
+`leftOut` (`{container: {name, prefix}, to: "<source id>"}`, at most 256 exact names) is the
+helper's own: what the claims leave out; the server never sends it; `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
@@ -518,7 +528,7 @@ before it is listed and each file before it is opened, and only a regular file i
 folder or blocks on a FIFO or a device; the first thing not trusted ends the check. A trusted folder is validated with the set
 the apply would reach (`--config-dir local`; with no file in it, no validate): the folder is blamed
 only when that set validates without it and fails with it, so a local sink reading a source HSM sends
-in the same configuration is not held, and when HSM's own set fails (new logins that break it) the
+in the same configuration is not held, and when HSM's own set fails without it the
 folder is not judged that pass. When the folder is what fails (not trusted, or the set without it
 validates), nothing is changed: no
 file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
@@ -619,14 +629,19 @@ Modules:
   Vector's error lines (`x …`, `error[E…]`), every quoted text in them replaced by `…` unless it is
   a plain lower-case name, at most six lines and 600 characters, secret values redacted: Vector
   echoes refused VRL and the content of files it was made to read. A file in effect that the
-  policy no longer allows (`schema::check_rendered`) stops Vector and is removed.
+  policy no longer allows (`schema::check_rendered`) stops Vector and is removed; since 0.18.18 the
+  inputs of the files left that named something of it go too (`prune`), before any change is tried, so
+  Vector starts again with whatever is still allowed, for every product, and a set an earlier helper
+  left broken on disk is mended.
   *One refused source does not stop the others* (`prune`): the server sends one file per source and
   one shared `pipeline.json` whose first transform reads every source's stamp. Before validate, every
   input that names nothing in the set aimed at (a source refused by the schema or policy, one the
   server no longer sends, a typo) is taken out of the component reading it; a transform or sink left
   with no input goes too, and so on to a fixpoint. The outputs counted are a component's id,
   `<route>.<output>`, `<route>._unmatched` unless `rerouteUnmatched: false`, and `<remap>.dropped`
-  with `rerouteDropped: true`. Then every change is tried on top of the set in effect as before; if
+  with `rerouteDropped: true`. Then all the changes are tried at once on top of the set in effect
+  (0.18.18: products removed together while another drops a source each need the others gone), and
+  one by one only when that is refused; if
   Vector refuses a file, the refused files that no other refused file reads from are taken as the
   cause, leave the set aimed at (their last good version, if any, stays in it), and the rest is pruned
   and tried again (rounds, at most one per file). The report carries `pruned` (file → "'<id>' no
@@ -667,7 +682,31 @@ Modules:
   the group and mode of its folders only when they differ (before 0.18.10 every pass did, and the
   `chmod` of `config` made Vector reload; with a broken `local` file that reload was refused, and the
   next apply took the refusal for its own, CI run 48289393927).
-  `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
+  `applied.json` records what is in effect, with the spec of each file (0.18.18); an incomplete apply
+  is retried every 5 min. Since 0.18.18:
+  - *Logins that go* stay until the last file in effect that names them is gone: a file refused in the
+    pass that changes its product's logins keeps its last good version and the logins of that version,
+    and every other product's change is applied. A file that names a login not sent is refused alone
+    (`it names the login '<key>', not sent`); before, the logins of the whole host were refused.
+  - *A handover that is missing or unreadable when the helper starts* (the own product's missing, or
+    the others' unreadable) changes nothing of those products: each file in effect stays as it is,
+    also when `applied.json` is of an agent before 0.18.18 and holds no specs. Until the handover is
+    back their sources leave no container to another product's, are not listed as `Sources/<id>`, and
+    their files are not deleted, so a container may be read twice meanwhile (said as `read twice`). The
+    version of such another product is not known (`applied ?`). A narrowed policy still takes what it no longer allows. A missing file
+    of the *others'* means there are none, so theirs go, as before.
+  - *What counts as a product's last good configuration* (the one it goes back to when Vector refuses
+    the next, or is tried for another product) is the one Vector ran with last: when a file of that was
+    refused, its files in effect as they are (`its files in effect stay`). One the `local` folder held
+    never counts.
+  - *A Vector that does not come up at a start* goes back to the files in effect before, as it
+    does after a restart; with none before, it stops and the files that never ran go, so the other
+    products start without them (a process still up after the wait may only be slow: it and its files
+    stay). Not covered: an own configuration that validates but that
+    Vector exits with, when nothing ran before it: the other products wait for it to be fixed.
+  - A product left out for a moment, while the helper looks for the one Vector does not run with,
+    keeps its read positions.
+
   **Read positions of a source that is gone** (#2102, since 0.18.3; `apply::remove_stale_checkpoints`):
   after an apply that Vector runs (started, reloaded, restarted, stopped or unchanged; never after
   a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect, nor in the
@@ -807,7 +846,8 @@ Modules:
   are not component errors), discarded events (every `component_discarded_events_total` but that
   of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops
   every internal metric the helper does not read — about 10 000 a minute on a field host, no line
-  lost; a class route's unmatched lines, dropped on purpose too, still count), lag (bytes of complete unread lines, age of the oldest
+  lost; a class route's unmatched lines, dropped on purpose too, still count, and so do the lines of
+  a container skipped on purpose because only the start of its name matches), lag (bytes of complete unread lines, age of the oldest
   since it was first seen behind; `lag.incomplete`, the first survey doubt and how many more, when
   the survey could not see every file — the two numbers then count only what it saw), configuration
   version/complete/problem, per-source state, the undelivered files deleted. Problems: a survey
@@ -869,23 +909,81 @@ Modules:
     file that cannot be read or written is a problem; one that does not parse is written anew at
     once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
     narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
-  - *One container, two products (#2118, 0.18.17).* On a host whose agent ships several products
-    (part 6c) the server composes each product alone, so a container two products' `docker_logs`
-    sources name would be read twice. `claims::resolve`, run by `additional::merge` on the own
-    configuration with the other products beside it, reads it once: a containers convention
-    (`src-containers`, `<tag>-src-containers`) leaves out (`excludeContainers`) what another
-    product's explicit containers source names, silently; of two explicit sources of different
-    products the first reads (the own product, then the others by tag: the first 8 hex digits of
-    the product's id), and the other leaves the names out and is `notRead` with `read by product
-    <name>: containers '<prefix>*' are read there, not by this source` (its source `error`, counted
-    in `Not read`). Names compare as Vector's prefixes (one begins with the other; the longer is
-    left out). A source narrowed by images or labels takes none. A source whose own excludes cut
-    into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, to
-    a convention too: it leaves out `app-worker-` and is `notRead` naming the other product, which
-    reads all of `app-worker-*`; when the other does not read them whole either (narrowed, or its
-    own excludes cut in), both read them, as before. Nothing goes unread; the decision is the same on a configuration it already
-    decided, so the status is read off the configuration in effect (`InEffect::claims_not_read`).
-    One product alone is unchanged. Not covered: two conventions, folders, journal units.
+  - *One container, two products (#2118; 0.18.17, simplified in 0.18.18).* The server composes each
+    product alone, so on a host whose agent ships several products (part 6c) a container two
+    `docker_logs` sources name would be read twice. `claims::decide` writes into each such source
+    what it leaves out for another one (`leftOut`), inside the one apply and before anything is in
+    place:
+    1. *Only clean products share.* A product is clean when every file sent for it will be in effect
+       in the version sent, its pipeline included: nothing refused (by the checks, the policy or
+       Vector), kept, or not removed. Any other product takes no container from anybody and leaves
+       none to anybody, its own `leaveOut` included: its sources read what they were sent to read,
+       possibly twice. The applier decides as if every product were clean, stages and validates,
+       and when a product proves not to be, decides again without it and stages again. Nothing is
+       written before that ends, so Vector never runs with a container left out whose reader is not
+       in effect.
+    2. *Between products* the strongest source that names a container reads it: a module source
+       (`module`, server 3.46.22) before any other, of two the one that listed it first (the
+       earlier `enteredAt`, then the lower product id); then the other sources, the agent's own
+       product's first, then by tag. A containers convention (`src-containers`,
+       `<tag>-src-containers`) takes nothing, and neither does a source that does not read all of
+       its containers: one with `includeImages`, `includeLabels`, any `excludeContainers` entry
+       (a held container's id too), or a drop (`abort`) in the remap of a source that is no
+       module's.
+    3. *Within a product* a source leaves out the names of its `leaveOut` that the module source
+       listed there lists; a name it does not list is ignored.
+    4. A source that would leave out more than 256 exact names leaves out none of them, nor
+       anything else.
+
+    A module source names a container exactly or by a prefix, any other source by prefixes, as
+    Vector matches them. A prefix is left out through `exclude_containers`, an exact name through a
+    guard at the top of the remap that reads the source (`if includes([…],
+    replace(string(.container_name) ?? "", r'^/', "")) { abort }`), so a source reading `shop-`
+    that leaves out `shop-api` keeps `shop-api-admin`. The source then needs exactly one such
+    remap, with `dropOnAbort` true and `rerouteDropped` false, and no sink reading it directly;
+    without it the file is refused, so the product is not clean and reads everything.
+    The guard is not counted in the 64 KiB VRL limit. Not covered: folders, journal units, two
+    agents on one host.
+
+    *A file that stays* because its new version is refused is rendered again from its spec without
+    what it left out (`applied.json` keeps the spec of every file in effect, `specs`), so it never
+    leaves a container out for a reader that is gone, also after a restart of the helper.
+
+    *What is said* is worked out after the apply, from the files in effect (`claims::said`): two
+    sources that can read one container, neither leaving it out, both say `read twice` with the
+    name and the other source's product; a source that leaves a container to another product
+    (a convention excepted) is `notRead`, so its state is `error`: `read by product <name>, which
+    listed it first: …` (two module sources), `…, whose module lists it: …`, or `read by product
+    <name>: …`. Over-reporting is possible when images or labels keep two sources apart.
+  - *A source is `ok` only* when its file is in effect in the version sent, so are its product's
+    other files that carry no source (the pipeline), and Vector runs with them (0.18.18). A source
+    without an outcome, or of a product left out, is `not applied`. The worst state wins; the
+    detail names first what is read twice, then what another product reads, in the words above
+    alone; the rest (what else is not read, the reason of the state) follows on a new line, which
+    the server never shows to another product.
+  - *Per-source sensors (0.18.18).* The probe posts `Product logs/Sources/<id>` for the own
+    product's sources, then for every source of the other products (the tagged ids), so the server
+    shows each product what this host does with its sources. The Windows agent posts its own
+    product's only, has no `read twice`, and its sensor table
+    (`tests/contracts/product-logs/sensors.json`) names neither. At most `sensors::MAX_SOURCES` =
+    100 sources have a sensor, the own product's first (`sensors::within_budget`); a source that is
+    gone gives its place up, though its container is still held. The sources left out are named in
+    the probe's log (WARN, on a change) and in the comment of `Configuration`, after the `local`
+    folder's line: `N of this host's log sources have no state sensor (at most 100, the agent's own
+    product first): <five ids> and M more.`
+  - *Upgrade to 0.18.18.* Server first, then the agent: no step on the host, no file to migrate.
+    Server 3.46.22 sends an agent up to 0.18.17 the configuration without module containers, byte
+    for byte the one before, and the modules say `needs agent`. Agent 0.18.18 with a server 3.46.19
+    or 3.46.20 gets module container sources without `module`: they take nothing, and containers
+    they share with another source are read twice and said. A file an agent before 0.18.18 applied
+    has no spec in `applied.json`: while its new version is refused it stays exactly as it is, with
+    the names 0.18.17 left out of it. A package built by CI is `0.18.18~ci…` for `dpkg`, but the
+    agent in it says `0.18.18` and is served as that version.
+  - *Rollback.* Agent back to 0.18.17: its helper refuses the container files handed over to 0.18.18
+    (unknown fields) until the agent has fetched the configuration without module containers, in its
+    next round; then the product's other container sources read them, if one names them. It ignores
+    `specs` in `applied.json`. Server back to 3.46.20: the next fetch brings the form without
+    `module`, as above.
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
     (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows
     agent `file` and `windows_event_log`; only the docker loop was reproduced end to end. *Not
@@ -897,15 +995,17 @@ Modules:
   at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon; both Error
   with `survey incomplete, counts only the files it could see: …` in the comment while
   `lag.incomplete` is set — field test 2026-12-07: a survey with only doubts posted a confident 0),
-  `Errors` and `Discarded events` (per-minute deltas; none after a helper restart), `Undelivered
+  `Errors` and `Discarded events` (per-minute deltas; none after a helper restart; `Discarded events`
+  also counts the lines of containers skipped on purpose because only the start of their name
+  matches), `Undelivered
   files deleted` (since 0.18.0: Int delta like `Errors`, Error with the last file in the comment
   when above 0, Instant alert > 0 hourly, error icon), `Not read` (since 0.18.4, #2101: Int, how
   many sources and held containers Vector does not read now, status Ok, the comment `<source>:
   <detail>; …` for at most 20 then `; and <n> more`; Instant alert value > 0 hourly, warning icon,
   `[$product]$path: Vector does not read $value log source(s) or container(s): $comment`),
   `Configuration` (String, Error
-  when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100; `undelivered
-  deleted` until the next deletion pass). A status older
+  when incomplete), `Sources/<id>` (String state, detail in the comment, at most 100, the own
+  product's first; `undelivered deleted` until the next deletion pass). A status older
   than 90 s posts nothing but `Host`. A counter whose post failed (registration or add) keeps its increments: it
   stays measured from the status it was measured from then, so the next good post carries the failed
   interval too, while a counter that was posted moves on (rule 8; per counter, the same as the Windows

@@ -314,12 +314,10 @@ pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handov
 /// The own configuration with `products` beside it, for the applier: their files and secrets
 /// added, the version and the known sources the own ones (the additional products' known sources
 /// are in [`Served`]). A product with a file name or a secret key the own configuration has too is
-/// left out, with why (the server never makes one: an own name never carries a tag). A container
-/// two products' sources name is read once ([`crate::claims`]).
+/// left out, with why (the server never makes one: an own name never carries a tag).
 pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfiguration, Vec<Refused>) {
     let mut merged = own.clone();
     let mut refused = Vec::new();
-    let mut names = BTreeMap::new();
     for product in products {
         let clash = product
             .configuration
@@ -345,7 +343,6 @@ pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfigurati
             });
             continue;
         }
-        names.insert(product.tag.clone(), product.product.clone());
         merged
             .files
             .extend(product.configuration.files.iter().cloned());
@@ -358,7 +355,6 @@ pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfigurati
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    let (merged, _) = crate::claims::resolve(&merged, &names);
     (merged, refused)
 }
 
@@ -774,37 +770,6 @@ mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].tag, "p0000000b");
         assert!(refused[0].reason.contains("the agent's own product's too"));
-    }
-
-    #[test]
-    fn a_container_the_own_convention_and_another_products_source_name_is_read_once() {
-        let own = HostConfiguration {
-            version: "v".into(),
-            files: vec![ConfigFile {
-                name: "source-containers.json".into(),
-                version: "r1".into(),
-                spec: json!({"sources": {"src-containers": {"type": "docker_logs", "includeContainers": ["web-", "app-"]}}}),
-            }],
-            secrets: Secrets::default(),
-            known_sources: None,
-        };
-        let mut app = tagged("p0000000a", "va", "app");
-        app.files[0].spec["sources"]["p0000000a-src-app"] =
-            json!({"type": "docker_logs", "includeContainers": ["app-worker-"]});
-        let app = Product {
-            tag: "p0000000a".into(),
-            product: "Billing".into(),
-            configuration: app,
-        };
-        let (merged, refused) = merge(&own, &[&app]);
-        assert!(refused.is_empty());
-        assert_eq!(
-            merged.files[0].spec["sources"]["src-containers"]["excludeContainers"],
-            json!(["app-worker-"])
-        );
-        assert_eq!(merged.files[1], app.configuration.files[0]);
-        // The own configuration alone is merged as it is.
-        assert_eq!(merge(&own, &[]).0, own);
     }
 
     #[test]

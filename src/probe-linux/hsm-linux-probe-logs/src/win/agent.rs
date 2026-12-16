@@ -35,7 +35,7 @@ use crate::metrics::MetricsSource;
 use crate::platform::{PathFlavor, Platform};
 use crate::policy::Policy;
 use crate::report::{
-    mark_not_read, pass_problems, source_states, Counter, DeletionTotals, LagTracker, NotReadJudge,
+    mark, pass_problems, source_states, Counter, DeletionTotals, LagTracker, NotReadJudge,
     ReadErrorTracker,
 };
 use crate::rule::PassReport;
@@ -275,8 +275,9 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             Ok(errors) => self.read_errors.measure(&errors),
             Err(_) => Default::default(),
         };
+        let running = matches!(active, Ok(true));
         status.vector = VectorStatus {
-            running: matches!(active, Ok(true)) && metrics.is_ok(),
+            running: running && metrics.is_ok(),
             errors_total: self.errors.total,
             discarded_events_total: self.discarded.total,
         };
@@ -290,13 +291,14 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 .applied
                 .as_ref()
                 .map(|(_, _, report, _)| report),
+            running,
             &sources,
             &policies,
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
         let not_read = self.not_read.judge(&read_errors, &Default::default(), mono);
-        mark_not_read(&mut status, not_read);
+        mark(&mut status, Default::default(), not_read);
         status
     }
 }

@@ -19,11 +19,17 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <see cref="Host"/>: the host's name; null when the agent does not say it (a Linux agent before 0.18.16).
     /// <see cref="Text"/>: one of the fixed sentences of <see cref="ProductLogHosts"/>, never the agent's words.
     /// <see cref="Platform"/>: whose configuration it names; null when not known. <see cref="Shared"/>: the agent of
-    /// another product, which reports no state per source. <see cref="RefusedFolders"/>: the module folders of this product
-    /// the host does not allow.
+    /// another product. <see cref="RefusedFolders"/>: the module folders of this product the host does not allow.
+    /// <see cref="Sources"/>: the states an agent of another product posts of this product's sources in its own product's
+    /// tree (the Linux agent from 0.18.18, <c>Product logs/Sources/&lt;tag&gt;-src-*</c>), each with this product's source
+    /// id; null for an agent that posts none (an older one, the Windows agent): its <see cref="State"/> speaks for each.
     /// </summary>
     public sealed record ProductLogHost(string Host, ProductLogHostState State, string Text, DateTime LastReport, bool Silent, HostPlatform? Platform, bool Shared,
-        IReadOnlyList<string> RefusedFolders);
+        IReadOnlyList<string> RefusedFolders, IReadOnlyList<HostReportedSource> Sources = null)
+    {
+        /// <summary>The other agents on the host that post states of this product's sources, when one row stands for several.</summary>
+        public IReadOnlyList<ProductLogHost> Others { get; init; } = [];
+    }
 
 
     /// <summary>
@@ -63,9 +69,6 @@ namespace HSMServer.Core.ProductLogs.Host
             (["unknown field "], "The agent on this host does not know a part of the configuration; it may be too old."),
         ];
 
-        [GeneratedRegex(@"[0-9a-f]{16} (?:stays|is|is partly) in effect")]
-        private static partial Regex StaysInEffect();
-
         [GeneratedRegex(": '((?:(?!: ').)+?)' is not under readRoots of ")]
         private static partial Regex RefusedFolder();
 
@@ -75,7 +78,7 @@ namespace HSMServer.Core.ProductLogs.Host
         /// configuration now for the platforms the agent may be of, as this agent gets it.
         /// </summary>
         public static ProductLogHost Of(string host, AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, HostPlatform? platform, bool shared,
-            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now)
+            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now, IReadOnlyList<HostReportedSource> sources = null)
         {
             var folders = RefusedFolder().Matches(report.Said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
             var (state, text) = Judge(report, compositions, folders);
@@ -84,7 +87,7 @@ namespace HSMServer.Core.ProductLogs.Host
             if (state == ProductLogHostState.Applied && compositions.Any(c => c.Sources.Any(s => s.Skipped == HostConfigurationComposer.ConventionalRootIsShared)))
                 text = $"{text} {HostConfigurationComposer.ConventionalRootIsShared}";
 
-            return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : []);
+            return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : [], sources);
         }
 
         private static (ProductLogHostState, string) Judge(AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, List<string> folders)
@@ -101,7 +104,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     ? $"There is nothing to send: {nothing.Reason}"
                     : "The server cannot make this host's configuration now; the server's log says why.");
 
-            var kept = StaysInEffect().IsMatch(said) || said.Contains("rolled back: ", StringComparison.Ordinal) ? KeepsPrevious : string.Empty;
+            var kept = AgentLogReport.StaysInEffect().IsMatch(said) || said.EndsWith("; its files in effect stay", StringComparison.Ordinal) || said.Contains("rolled back: ", StringComparison.Ordinal) ? KeepsPrevious : string.Empty;
             var isCurrent = compositions.Any(c => c.IsVersion(report.Version));
 
             switch (report.Kind)

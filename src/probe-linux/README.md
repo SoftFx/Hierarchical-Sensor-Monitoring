@@ -1139,22 +1139,22 @@ defence is its input.
   the rounds are the shared crate's (`hsm_linux_probe_logs::shipper`), which the Windows agent runs
   too, and the helper tries the own files before any other product's: of two configurations that
   claim what Vector lets only one component have, the other product's is refused, never the own one.
-- **One container, read once** (#2118, 0.18.17): a container two products' `docker_logs` sources name
-  is read once (`claims.rs`, in `additional::merge`). A product's containers convention
-  (`src-containers`, `<tag>-src-containers`) adds to its `excludeContainers` what another product's
-  explicit containers source names, and says nothing. Of two explicit sources of different products,
-  the first in a stable order reads (the agent's own product, then the other products by tag, the
-  first 8 hex digits of the product's id); the other adds those names to its `excludeContainers`
-  and turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
-  source` (`read by the agent's own product: …` for the own one), counted in `Not read`. Names are
-  Vector's prefixes: two meet when one begins with the other, and the source that yields leaves out
-  the longer one. A source narrowed by `includeImages` or `includeLabels` takes none. A source
-  whose own `excludeContainers` cuts into those names (`app-` but `app-worker-x` against
-  `app-worker-`) yields them all instead, convention or not: it leaves out the shorter name and
-  reports `read by …`, and the other source reads all of them, `app-worker-x` too. When the other
-  does not read them whole either (narrowed, or its own excludes cut in), both read them, as
-  before. No container is read twice that one source could read whole, and none is left unread. A host with one product is unchanged. Not covered: two conventions,
-  folders and journal units.
+- **One container, read once** (#2118, 0.18.18): of the `docker_logs` sources that name one
+  container, one reads it and the others leave it out (`claims.rs`). Between products: the module
+  source that listed it first, then any other source, the agent's own product's before the rest; a
+  containers convention takes nothing, nor does a source narrowed by images, labels or excludes.
+  Within a product: what the server's `leaveOut` gives to a module source. **Only products whose
+  whole configuration will be in effect take part.** When a file of a product is refused, kept or
+  cannot be removed, its sources read what they were sent to read and nobody leaves a container to
+  them: read twice rather than by nobody. It is decided while the configuration is staged, before
+  Vector gets anything. Sources that read one container both say `read twice`; a source that leaves
+  one to another product turns `error` with `read by product <name>…`. A source is `ok` only when its
+  file and its product's pipeline are in effect as sent and Vector runs. The probe posts the state of
+  the other products' sources too (`Product logs/Sources/<tag>-src-*`), after the own product's; at
+  most 100 sources have a sensor, and the ones left out are named in the probe's log and in the
+  comment of `Product logs/Configuration`. Not covered: folders and journal units. Upgrade the server
+  first, then the agent. The full rule is in
+  [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md).
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
@@ -1172,8 +1172,10 @@ defence is its input.
   the staging copy, with a cleared environment, as `hsm-vector-validate` (a user of its own in
   Vector's group, so the running Vector has no process of its uid to reach), killed after 60 s; a refused file
   keeps the last good one and is reported with its version and Vector's error lines only, with
-  anything Vector quoted (VRL, file contents) cut out. A file in effect that the policy no longer
-  allows stops Vector and is removed. One refused source does not stop the others: inputs that name
+  anything Vector quoted (VRL, file contents) cut out. All changes are tried at once first, and one by
+  one only when that is refused. A file in effect that the policy no longer
+  allows stops Vector and is removed, with the inputs that named it, and Vector starts again with the
+  rest. One refused source does not stop the others: inputs that name
   nothing in effect are taken out of the shared pipeline (and a component left with no input with
   them) before validate, the rest is applied, and the problem sensor says what was taken out; a file
   left with nothing to run is refused and removed. The write logins go to `/var/lib/hsm-vector/shared/secrets.json`
@@ -1188,7 +1190,7 @@ defence is its input.
   not confirmed in 30 s (a sink in retry never finishes reloading, direct.md Q1) is followed by a
   restart (such a Vector does not act on SIGTERM either: systemd's SIGKILL after
   `TimeoutStopSec=75s` ends it); a Vector that does not come back puts the last good configuration back and restarts
-  again. `applied.json` records the version and files in effect. An incomplete apply is retried
+  again. `applied.json` records the version and files in effect, with the spec of each. An incomplete apply is retried
   every 5 minutes.
 - **Deletion** (every 5 minutes; ADR-0026 points 11–13) follows the **delivery-bound retention**
   (ADR-0026 point 12, amendment 2026-12-07; since 0.18.0): a file on the host exists only to be
@@ -1253,12 +1255,12 @@ defence is its input.
 | `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB; Error with `survey incomplete, counts only the files it could see: …` while the survey cannot see every file |
 | `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly; Error like `Undelivered bytes` |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
-| `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
+| `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included, and the lines of containers skipped on purpose because only the start of their name matches), except the internal metrics the base file's own filter `hsm_metric_series` drops |
 | `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
 | `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Host` | String | this host's name, as its log lines carry it in `host` (0.18.16, #2118): the server shows it as the host that ships the product's logs, the probe having no computer name in its path by default; no value when the name is empty or cannot be read |
-| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
+| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `read twice` (0.18.18: containers another source reads too), `not applied`, `error`; the file, container or reason in the comment; at most 100 sources, the own product's first |
 
 A missing or stale status (older than 90 s) posts nothing but `Host`, so `Vector running` turns to Timeout.
 

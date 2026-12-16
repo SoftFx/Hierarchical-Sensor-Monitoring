@@ -15,7 +15,7 @@
 //! | `Product logs/Not read` | Int · count; status Ok, the sources and containers named in the comment | value > 0 → warning notification, hourly |
 //! | `Product logs/Configuration` | String | — |
 //! | `Product logs/Other products` | String: the products the host's keys of other products name, then each key's problem (#2118 part 6a, `crate::product_keys`); Error when a key has one | — |
-//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `not applied`, `error`; the detail in the comment | — |
+//! | `Product logs/Sources/<source>` | String: `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted`, `read twice` (Linux, since 0.18.18), `not applied`, `error`; the detail in the comment; also each source of an additional product (`<tag>-src-*`; Linux, since 0.18.18: `error` with "read by product …" when another product reads its containers); at most [`MAX_SOURCES`], the own product's first ([`within_budget`]) | — |
 //!
 //! "Undelivered" counts complete lines Vector has not read yet: its read position of a file moves
 //! only when the log store answered 2xx (ADR-0026 point 7), so a store that refuses or is
@@ -32,7 +32,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::service::HELPER_UNIT;
-use crate::status::{LocalStatus, Status};
+use crate::status::{LocalStatus, SourceState, Status};
 
 /// What the sensors' texts call the host's own parts: the only thing that differs between the
 /// agents' sensors (the paths, types, units, alert and readings are the same).
@@ -48,6 +48,11 @@ pub struct HostNames {
     pub applier_log: &'static str,
     /// The pointer `Configuration` gives when the report names no problem.
     pub see_log: &'static str,
+    /// The host reads Docker containers: `read twice` (#2118) is a state of its sources, and the
+    /// other products' sources are posted too. The Windows agent has none (its schema refuses
+    /// `docker_logs`), so its sensor table, the golden file its C++ is checked against, does not
+    /// name the state.
+    pub containers: bool,
 }
 
 /// The Linux agent: `hsm-vector.service` and the root helper.
@@ -57,6 +62,7 @@ pub const LINUX: HostNames = HostNames {
     applier: HELPER_UNIT,
     applier_log: "its journal",
     see_log: "see the helper's log",
+    containers: true,
 };
 
 /// The Windows agent: the `HsmVector` service, applied by the agent itself.
@@ -66,6 +72,7 @@ pub const WINDOWS: HostNames = HostNames {
     applier: "the HSM agent",
     applier_log: "its log",
     see_log: "see the agent's log",
+    containers: false,
 };
 
 pub const ROOT: &str = "Product logs";
@@ -106,7 +113,9 @@ pub const NOT_READ_ALERT_TEMPLATE: &str =
     "[$product]$path: Vector does not read $value log source(s) or container(s): $comment";
 /// The most entries `Not read` names in its comment; more read `and N more`.
 pub const NOT_READ_NAMED: usize = 20;
-/// At most this many per-source sensors (the server has no sensor delete).
+/// The most sources [`left_out_line`] names; more read `and N more`.
+pub const LEFT_OUT_NAMED: usize = 5;
+/// At most this many per-source sensors post at once (the server has no sensor delete).
 pub const MAX_SOURCES: usize = 100;
 
 pub const UNIT_BYTES: i32 = 1;
@@ -162,17 +171,75 @@ pub const OTHER_PRODUCTS_DESCRIPTION: &str =
      then `a key in <file> line N: <problem>` for a line that is not a key, a key the server \
      refuses or one without canSendLogs (Error). No key is ever shown. No value while the host \
      has no such file.";
-pub const SOURCE_DESCRIPTION: &str =
-    "The state of this log source on the host: `ok`; `repeated first line` \
-     (files start with the same line, Vector reads one of them); `deletion \
-     off` (its configuration does not let the agent tell delivered files); \
-     `line too long` (a line over max_line_bytes, which Vector discards: the \
-     file is not delivered and stays for its retention); `undelivered \
-     deleted` (the last deletion pass deleted an undelivered file after its \
-     retention); `not applied` (the server's configuration was refused); \
-     `error` (the agent could not look at its files, or Vector does not \
-     read it or one of its containers: see `Not read`). The comment names \
-     the file, the container or the reason.";
+
+/// The description of a source's sensor: the states the host's sources have.
+pub fn source_description(names: &HostNames) -> String {
+    let read_twice = if names.containers {
+        "`read twice` (it reads containers another source reads too, because leaving them out \
+         could lose them); "
+    } else {
+        ""
+    };
+    format!(
+        "The state of this log source on the host: `ok`; `repeated first line` (files start with \
+         the same line, Vector reads one of them); `deletion off` (its configuration does not let \
+         the agent tell delivered files); `line too long` (a line over max_line_bytes, which \
+         Vector discards: the file is not delivered and stays for its retention); `undelivered \
+         deleted` (the last deletion pass deleted an undelivered file after its retention); \
+         {read_twice}`not applied` (the server's configuration was refused); `error` (the agent \
+         could not look at its files, or Vector does not read it or one of its containers: see \
+         `Not read`). The comment names the file, the container or the reason."
+    )
+}
+
+/// The states of a source's sensor on the host, the least bad first.
+pub fn source_states(names: &HostNames) -> Vec<&'static str> {
+    [
+        SourceState::Ok,
+        SourceState::RepeatedFirstLine,
+        SourceState::DeletionOff,
+        SourceState::LineTooLong,
+        SourceState::UndeliveredDeleted,
+        SourceState::ReadTwice,
+        SourceState::NotApplied,
+        SourceState::Error,
+    ]
+    .into_iter()
+    .filter(|state| names.containers || *state != SourceState::ReadTwice)
+    .map(SourceState::as_str)
+    .collect()
+}
+
+/// A source's reading: its id, its state and the detail.
+pub type SourceReading = (String, String, Option<String>);
+
+/// The sources that get a sensor, and those left out: the first [`MAX_SOURCES`] of
+/// [`Readings::sources`], so the own product's come before the other products' (#2118). Of the
+/// sources now only: one that is gone takes no place.
+pub fn within_budget(sources: &[SourceReading]) -> (&[SourceReading], &[SourceReading]) {
+    sources.split_at(sources.len().min(MAX_SOURCES))
+}
+
+/// What says that sources have no sensor (rule 8), for the comment of `Configuration` and the
+/// agent's log; `None`: every source has one.
+pub fn left_out_line(left_out: &[SourceReading]) -> Option<String> {
+    let count = left_out.len();
+    (count > 0).then(|| {
+        let mut named = left_out
+            .iter()
+            .take(LEFT_OUT_NAMED)
+            .map(|(id, _, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if count > LEFT_OUT_NAMED {
+            named.push_str(&format!(" and {} more", count - LEFT_OUT_NAMED));
+        }
+        format!(
+            "{count} of this host's log sources have no state sensor (at most {MAX_SOURCES}, the \
+             agent's own product first): {named}."
+        )
+    })
+}
 
 /// The description of `Oldest undelivered`, which names its alert's threshold.
 pub fn oldest_undelivered_description() -> String {
@@ -238,9 +305,8 @@ pub fn table(names: &HostNames) -> Value {
              "aggregateData": true, "description": OTHER_PRODUCTS_DESCRIPTION}
         ],
         "source": {"folder": path(SOURCES), "type": "string", "aggregateData": true,
-                   "description": SOURCE_DESCRIPTION,
-                   "states": ["ok", "repeated first line", "deletion off", "line too long",
-                              "undelivered deleted", "not applied", "error"],
+                   "description": source_description(names),
+                   "states": source_states(names),
                    "okState": "ok"}
     })
 }
@@ -330,7 +396,7 @@ pub struct Readings {
     /// apply judged it.
     pub configuration_comment: Option<String>,
     /// (source, state, detail)
-    pub sources: Vec<(String, String, Option<String>)>,
+    pub sources: Vec<SourceReading>,
 }
 
 /// A count since the previous status, with its status and comment.
@@ -521,12 +587,17 @@ impl Readings {
                 .and(status.local.as_ref())
                 .map(LocalStatus::line),
             configuration,
-            // An additional product's sources (#2118 part 6c, `<tag>-src-*`) are not the own
-            // product's: its state is on `Other products`.
-            sources: status
-                .sources
-                .iter()
-                .filter(|(id, _)| crate::additional::tag_of_name(id).is_none())
+            // The own product's first. An additional product's (#2118 part 6c, `<tag>-src-*`)
+            // follow on Linux (0.18.18), so the server can tell that product what this host does
+            // with each of its sources; a Windows agent posts `Other products` alone for it.
+            sources: [false, true]
+                .into_iter()
+                .take(1 + usize::from(names.containers))
+                .flat_map(|additional| {
+                    status.sources.iter().filter(move |(id, _)| {
+                        crate::additional::tag_of_name(id).is_some() == additional
+                    })
+                })
                 .filter_map(|(id, source)| {
                     source.state.map(|state| {
                         (
@@ -545,7 +616,7 @@ impl Readings {
 mod tests {
     use super::*;
     use crate::service::UNIT as VECTOR_UNIT;
-    use crate::status::{ConfigurationStatus, LagStatus, SourceState, SourceStatus, VectorStatus};
+    use crate::status::{ConfigurationStatus, LagStatus, SourceStatus, VectorStatus};
 
     fn status(errors: u64, complete: bool) -> Status {
         let mut status = Status::new(1, 2);
@@ -756,6 +827,89 @@ mod tests {
         let mut huge = status(10, true);
         huge.lag.undelivered_bytes = 5 << 30;
         assert_eq!(Readings::of(&huge, None, None).undelivered_bytes, i32::MAX);
+    }
+
+    /// `read twice` is a state of the Linux agent's sources only: containers are read there alone.
+    #[test]
+    fn read_twice_is_a_state_of_a_host_that_reads_containers() {
+        let state = SourceState::ReadTwice.as_str();
+        assert!(source_states(&LINUX).contains(&state));
+        assert!(source_description(&LINUX).contains("; `read twice` (it reads containers another"));
+        assert!(!source_states(&WINDOWS).contains(&state));
+        assert!(!source_description(&WINDOWS).contains(state));
+        assert_eq!(source_status(state), SensorStatus::Error);
+        assert_eq!(table(&LINUX)["source"]["states"][5], state);
+    }
+
+    /// Finding 7 of the review of 2bce5dddc..5f0d60b4f: at most 100 sources have a sensor, the
+    /// own product's first, and the ones left out are said.
+    #[test]
+    fn the_own_products_sources_come_first_and_the_ones_left_out_are_said() {
+        let mut status = status(10, true);
+        status.sources.clear();
+        // "p0a1b2c3d-…" sorts before "src-…".
+        for i in 0..60 {
+            let own = format!("src-{i:03}");
+            let other = format!("p0a1b2c3d-src-{i:03}");
+            for id in [own, other] {
+                status.sources.insert(
+                    id,
+                    SourceStatus {
+                        state: Some(SourceState::Ok),
+                        detail: None,
+                    },
+                );
+            }
+        }
+        let sources = Readings::of(&status, None, None).sources;
+        let (kept, left_out) = within_budget(&sources);
+        assert_eq!(kept.len(), MAX_SOURCES);
+        assert!(kept[..60].iter().all(|(id, _, _)| id.starts_with("src-")));
+        assert_eq!(left_out.len(), 20);
+        assert_eq!(left_out[0].0, "p0a1b2c3d-src-040");
+        assert_eq!(
+            left_out_line(left_out).unwrap(),
+            "20 of this host's log sources have no state sensor (at most 100, the agent's own \
+             product first): p0a1b2c3d-src-040, p0a1b2c3d-src-041, p0a1b2c3d-src-042, \
+             p0a1b2c3d-src-043, p0a1b2c3d-src-044 and 15 more."
+        );
+        assert_eq!(left_out_line(&[]), None);
+    }
+
+    /// #2118, 0.18.18: an additional product's sources are posted after the own ones, so the server
+    /// can tell that product what this host does with each; a Windows agent posts none of them.
+    #[test]
+    fn an_additional_products_sources_follow_the_own_sources() {
+        let mut status = status(10, true);
+        for (id, state, detail) in [
+            ("p0a1b2c3d-src-container-api", SourceState::Error, Some("read by product Shop, which listed it first: container 'shop-api' is read there, not by this source")),
+            ("p0a1b2c3d-src-app", SourceState::Ok, None),
+            ("p0a1b2c3d-src-container-jobs", SourceState::Ok, None),
+        ] {
+            status.sources.insert(
+                id.into(),
+                SourceStatus {
+                    state: Some(state),
+                    detail: detail.map(str::to_string),
+                },
+            );
+        }
+        let ids: Vec<String> = Readings::of(&status, None, None)
+            .sources
+            .into_iter()
+            .map(|(id, state, _)| format!("{id}: {state}"))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "app: line too long",
+                "p0a1b2c3d-src-app: ok",
+                "p0a1b2c3d-src-container-api: error",
+                "p0a1b2c3d-src-container-jobs: ok",
+            ]
+        );
+        let windows = Readings::on(&WINDOWS, &status, None, None).sources;
+        assert_eq!(windows.len(), 1, "{windows:?}");
     }
 
     /// `Undelivered files deleted` counts like `Errors`, and is Error with the last file in its

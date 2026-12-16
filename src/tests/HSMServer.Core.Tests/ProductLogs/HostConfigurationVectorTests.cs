@@ -418,8 +418,9 @@ namespace HSMServer.Core.Tests.ProductLogs
 
 
         // A container belongs to one module (#2118, server 3.46.19): another container source of the product that reads a
-        // module's container by a prefix validates in Vector with the module's prefix entries among its exclusions, and its
-        // stamp drops the lines of a module's exact name while a longer name still goes on.
+        // module's container by a prefix validates in Vector with what it leaves out for the module sources as the Linux
+        // agent 0.18.18 renders it (leaveOut: the module's prefix entries among its exclusions, and its stamp dropping the
+        // lines of a module's exact name while a longer name still goes on).
         [VectorFact]
         public void AnotherContainerSourceOfTheProduct_LeavesOutTheModulesContainers_InVector()
         {
@@ -709,10 +710,16 @@ namespace HSMServer.Core.Tests.ProductLogs
             return test;
         }
 
-        /// <summary>The helper's rendering of one spec (<c>schema.rs</c>), with the remap flags the masking stage needs.</summary>
+        /// <summary>
+        /// The helper's rendering of one spec (<c>schema.rs</c>), with the remap flags the masking stage needs. A container
+        /// source's <c>leaveOut</c> is applied as the Linux agent 0.18.18 applies it when every module source it names runs on
+        /// the host (<c>claims.rs</c>, one product): a prefix joins <c>exclude_containers</c>, an exact name is dropped by
+        /// the remap that reads the source (<c>schema::exact_names_guard</c>).
+        /// </summary>
         internal static JsonObject Render(JsonObject spec)
         {
             var file = new JsonObject();
+            var exactNames = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>(StringComparer.Ordinal);
 
             if (spec["sources"] is JsonObject sources)
             {
@@ -733,6 +740,21 @@ namespace HSMServer.Core.Tests.ProductLogs
                         },
                         _ => DockerLogs(source),
                     };
+
+                    foreach (var container in (source["leaveOut"] as JsonArray ?? []).SelectMany(l => l!["containers"]!.AsArray()))
+                        if ((bool?)container!["prefix"] == true)
+                        {
+                            var excluded = table[id]!["exclude_containers"] as JsonArray ?? [];
+                            excluded.Add((string)container["name"]);
+                            table[id]!["exclude_containers"] = excluded;
+                        }
+                        else
+                        {
+                            if (!exactNames.TryGetValue(id, out var names))
+                                exactNames[id] = names = [];
+
+                            names.Add((string)container["name"]);
+                        }
                 }
 
                 file["sources"] = table;
@@ -750,7 +772,10 @@ namespace HSMServer.Core.Tests.ProductLogs
                     switch ((string)transform["type"])
                     {
                         case "remap":
-                            rendered["source"] = (string)transform["source"];
+                            var guards = string.Concat(transform["inputs"]!.AsArray().Select(i => (string)i)
+                                .Where(exactNames.ContainsKey)
+                                .Select(i => $"if includes([{string.Join(", ", exactNames[i].Select(n => $"\"{n}\""))}], replace(string(.container_name) ?? \"\", r'^/', \"\")) {{ abort }}\n"));
+                            rendered["source"] = guards + (string)transform["source"];
 
                             foreach (var (from, to) in new[] { ("dropOnAbort", "drop_on_abort"), ("dropOnError", "drop_on_error"), ("rerouteDropped", "reroute_dropped") })
                                 if (transform[from] is { } flag)
@@ -841,6 +866,16 @@ namespace HSMServer.Core.Tests.ProductLogs
             foreach (var (from, to) in new[] { ("includeContainers", "include_containers"), ("excludeContainers", "exclude_containers"), ("includeImages", "include_images"), ("includeLabels", "include_labels") })
                 if (source[from] is JsonArray { Count: > 0 } list)
                     table[to] = list.DeepClone();
+
+            // As on a file source (#2118, agent 0.18.18).
+            if ((string)source["startPattern"] is { } pattern)
+                table["multiline"] = new JsonObject
+                {
+                    ["start_pattern"] = pattern,
+                    ["condition_pattern"] = pattern,
+                    ["mode"] = "halt_before",
+                    ["timeout_ms"] = 1000,
+                };
 
             return table;
         }

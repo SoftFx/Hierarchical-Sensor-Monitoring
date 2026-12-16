@@ -1294,7 +1294,6 @@ function initTypeTab(data: PageData): Tab {
     const parsingName = byId<HTMLInputElement>('plKindParsingName');
     const start = byId<HTMLInputElement>('plKindStart');
     const vrl = byId<HTMLTextAreaElement>('plKindVrl');
-    const startNote = byId('plKindStartNote');
     const newTypeBox = byId('plKindNewTypeBox');
     const newTypeToggle = byId('plKindNewTypeToggle');
     const newTypeName = byId<HTMLInputElement>('plKindNewTypeName');
@@ -1754,17 +1753,6 @@ function initTypeTab(data: PageData): Tab {
             start.value = parsing.startPattern ?? '';
             vrl.value = parsing.vrl ?? '';
         }
-
-        renderStartNote();
-    }
-
-    // What the server says of the category on the product in "State of" (kinds[].note): on a container category, that the
-    // hosts do not apply the start pattern to containers yet.
-    function renderStartNote(): void {
-        const kind = currentKind();
-        const note = kind && readsContainer(kind) ? stateModules?.containerModules?.find(c => c.module === modules[selected!.module]?.name)?.kinds.find(k => k.kind === kind.name)?.note : null;
-        setText(startNote, note ?? '');
-        show(startNote, !!note);
     }
 
     // "<module> / <category>" over the card of a category set here, following its name as it is typed.
@@ -2273,10 +2261,8 @@ function initTypeTab(data: PageData): Tab {
         // What is open stays as it is being edited: only what the states say is drawn again.
         renderTree();
 
-        if (currentKind()) {
+        if (currentKind())
             renderOnLines();
-            renderStartNote();
-        }
         else if (selectedOwn !== null)
             renderOwnState(selectedOwn);
         else {

@@ -83,7 +83,8 @@ namespace HSMServer.Core.ProductLogs.Host
             ["host", "authorization", "proxy-authorization", "connection", "content-length", "content-type", "content-encoding", "transfer-encoding"];
 
 
-        [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$")]
+        // \z, not $: $ also matches before a final line feed, which the helper refuses.
+        [GeneratedRegex(@"^[a-z0-9][a-z0-9_-]{0,63}\z")]
         private static partial Regex IdRegex();
 
         [GeneratedRegex(@"^(?<scheme>https|http)://(?<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(?::(?<port>[0-9]{1,5}))?(?<rest>/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?$")]
@@ -229,7 +230,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             foreach (var (id, node) in sources)
-                if ((platform == HostPlatform.Windows ? CheckWindowsSource($"source '{id}'", node as JsonObject) : CheckSource($"source '{id}'", node as JsonObject)) is { } bad)
+                if ((platform == HostPlatform.Windows ? CheckWindowsSource($"source '{id}'", node as JsonObject) : CheckSource($"source '{id}'", node as JsonObject, id)) is { } bad)
                     return bad;
 
             foreach (var (id, node) in transforms)
@@ -284,7 +285,7 @@ namespace HSMServer.Core.ProductLogs.Host
         }
 
 
-        private static string CheckSource(string what, JsonObject source)
+        private static string CheckSource(string what, JsonObject source, string id)
         {
             if (source is null)
                 return $"{what}: not an object";
@@ -341,7 +342,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     return null;
 
                 case "docker_logs":
-                    if (Unknown(source, "type", "includeContainers", "excludeContainers", "includeImages", "includeLabels") is { } unknownDocker)
+                    if (Unknown(source, "type", "includeContainers", "excludeContainers", "includeImages", "includeLabels", "startPattern", "module", "leaveOut") is { } unknownDocker)
                         return $"{what}: unknown field '{unknownDocker}'";
 
                     var containers = Strings(source, "includeContainers");
@@ -358,12 +359,111 @@ namespace HSMServer.Core.ProductLogs.Host
                             if (Plain($"{what}: filter", filter, 256) is { } bad)
                                 return bad;
 
-                    return null;
+                    if (StartPatternProblem(what, source) is { } badDockerStart)
+                        return badDockerStart;
+
+                    return ModuleContainersProblem(what, source, containers, id);
 
                 default:
                     return $"{what}: unknown source type";
             }
         }
+
+        /// <summary>
+        /// The most names a module container source lists in <c>module</c>, or a container source leaves out for the product's
+        /// module sources in <c>leaveOut</c> (#2118, Linux agent 0.18.18, <c>schema::MAX_LISTED_CONTAINERS</c>).
+        /// </summary>
+        public const int MaxListedContainers = 256;
+
+        /// <summary>
+        /// The one form of <c>module.containers[].enteredAt</c> (#2118, Linux agent 0.18.18): UTC with seven fraction digits, so
+        /// two texts compare as the times do (<c>schema::entered_at_pattern</c>).
+        /// </summary>
+        public const string EnteredAtFormat = "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'";
+
+        [GeneratedRegex(@"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\z")]
+        private static partial Regex EnteredAtRegex();
+
+        [GeneratedRegex(@"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z")]
+        private static partial Regex ProductIdRegex();
+
+        // What a docker_logs source carries for the Linux agent's claims (#2118, 0.18.18; schema::check_docker_extras): module
+        // (the product's id, and per name whether it is a prefix and when the product listed it; the same names as
+        // includeContainers, each once) and leaveOut (per module source of the product, the names this source leaves out
+        // while that source is applied on the host).
+        // A field sent as null is refused where the helper's serde refuses it (a list or a boolean; review of 5f0d60b4f, point 8).
+        private static string ModuleContainersProblem(string what, JsonObject source, IReadOnlyList<string> include, string id)
+        {
+            if (source["module"] is { } moduleNode)
+            {
+                if (moduleNode is not JsonObject module || Unknown(module, "product", "containers") is not null)
+                    return $"{what}: module is not {{product, containers}}";
+
+                if (Text(module, "product") is not { } product || !ProductIdRegex().IsMatch(product))
+                    return $"{what}: module.product is not a product id (lower-case 8-4-4-4-12 hex digits)";
+
+                if (module["containers"] is not JsonArray listed || listed.Count is 0 or > MaxListedContainers)
+                    return $"{what}: module.containers: 1 to {MaxListedContainers} names";
+
+                var names = new HashSet<string>(StringComparer.Ordinal);
+
+                foreach (var item in listed)
+                {
+                    if (item is not JsonObject entry || Unknown(entry, "name", "prefix", "enteredAt") is not null || NotBoolean(entry, "prefix") || SentNull(entry, "prefix"))
+                        return $"{what}: module.containers: an entry is not {{name, prefix, enteredAt}}";
+
+                    if (CheckContainerName(Text(entry, "name")) is { } badName)
+                        return $"{what}: module.containers: {badName}";
+
+                    if (Text(entry, "enteredAt") is not { } entered || !EnteredAtRegex().IsMatch(entered))
+                        return $"{what}: module.containers: enteredAt of '{Text(entry, "name")}' is not {EnteredAtFormat}";
+
+                    if (!names.Add(Text(entry, "name")))
+                        return $"{what}: module.containers: '{Text(entry, "name")}' is given twice";
+                }
+
+                if (!names.SetEquals(include))
+                    return $"{what}: module.containers do not name what includeContainers names";
+            }
+
+            if (source["leaveOut"] is null)
+                return SentNull(source, "leaveOut") ? $"{what}: leaveOut is null" : null;
+
+            if (source["leaveOut"] is not JsonArray leaveOut || leaveOut.Count > MaxListedContainers)
+                return $"{what}: leaveOut: at most {MaxListedContainers} names";
+
+            var count = 0;
+
+            foreach (var item in leaveOut)
+            {
+                if (item is not JsonObject entry || Unknown(entry, "source", "containers") is not null)
+                    return $"{what}: leaveOut: an entry is not {{source, containers}}";
+
+                if (CheckId($"{what}: leaveOut.source", Text(entry, "source")) is { } badId)
+                    return badId;
+
+                if (entry["containers"] is not JsonArray containers || containers.Count == 0 || Text(entry, "source") == id)
+                    return $"{what}: leaveOut names another source and at least one container";
+
+                foreach (var container in containers)
+                {
+                    if (container is not JsonObject named || Unknown(named, "name", "prefix") is not null || NotBoolean(named, "prefix") || SentNull(named, "prefix"))
+                        return $"{what}: leaveOut: a container is not {{name, prefix}}";
+
+                    if (CheckContainerName(Text(named, "name")) is { } badName)
+                        return $"{what}: leaveOut: {badName}";
+
+                    if (++count > MaxListedContainers)
+                        return $"{what}: leaveOut: at most {MaxListedContainers} names";
+                }
+            }
+
+            return null;
+        }
+
+        // A container name as the helper takes one in module and leaveOut (schema::check_container_name).
+        private static string CheckContainerName(string name) =>
+            name is not null && ContainerPrefixRegex().IsMatch(name) ? null : $"'{name}' is not a container name";
 
         // logFilesOnly (#2118): a boolean; when true, every include names log files only.
         private static string LogFilesOnlyProblem(string what, JsonObject source, IReadOnlyList<string> include)
@@ -791,6 +891,8 @@ namespace HSMServer.Core.ProductLogs.Host
         // Present and not true or false.
         private static bool NotBoolean(JsonObject node, string name) =>
             node[name] is { } value && value.GetValueKind() is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False);
+
+        private static bool SentNull(JsonObject node, string name) => node.TryGetPropertyValue(name, out var value) && value is null;
 
         private static string Unknown(JsonObject node, params string[] known) => node.Select(p => p.Key).FirstOrDefault(k => !known.Contains(k));
 

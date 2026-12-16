@@ -431,16 +431,6 @@ test.describe('Product logs page: where the logs are', () => {
     await expect(page.locator('#plKindSummary')).toContainText('defaultContainer');
   });
 
-  test('Logs of a type: a container category says its parsing\'s start pattern is not applied to containers yet', async ({ adminPage: page }) => {
-    await openCategory(page, 'worker', 'app');
-    await expect(page.locator('#plKindStart')).toHaveValue('^\\d{4}-');
-    await expect(page.locator('#plKindStartNote')).toBeVisible();
-    await expect(page.locator('#plKindStartNote')).toContainText('not applied to containers yet');
-
-    await page.locator('#plKindModules > li[data-pl-module="api"] [data-pl-kind="requests"]').getByRole('button', { name: 'requests', exact: true }).click();
-    await expect(page.locator('#plKindStartNote')).toBeHidden();
-  });
-
   // Finding 4: a module reports from several hosts; the tree shows the worst of them, whichever row comes first.
   test('Logs of a type: the tree shows the host that has a problem, not the first row\'s state', async ({ adminPage: page }) => {
     let bad = 'host-2';

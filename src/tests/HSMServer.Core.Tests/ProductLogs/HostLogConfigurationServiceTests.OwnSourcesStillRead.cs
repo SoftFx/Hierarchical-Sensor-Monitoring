@@ -162,7 +162,9 @@ namespace HSMServer.Core.Tests.ProductLogs
                     text.Append(json.ToJsonString(new JsonSerializerOptions { WriteIndented = true })).Append('\n');
                 }
 
-            return Neutral(text.ToString()).ReplaceLineEndings("\n");
+            // When the product listed a module container is the time of the test's write (#2118, agent 0.18.18): pinned as a
+            // placeholder, so the golden files do not follow the clock.
+            return EnteredAt().Replace(Neutral(text.ToString()), "\"enteredAt\": \"<time>\"").ReplaceLineEndings("\n");
 
             string Neutral(string value) => value
                 .Replace(product.DisplayName, "<product>")
@@ -171,6 +173,9 @@ namespace HSMServer.Core.Tests.ProductLogs
                 .Replace(product.Id.ToString("N"), "<product-id>")
                 .Replace(HostNaming.TagOf(product.Id), "<tag>");
         }
+
+        [System.Text.RegularExpressions.GeneratedRegex("\"enteredAt\": \"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\"")]
+        private static partial System.Text.RegularExpressions.Regex EnteredAt();
 
         // The masking and parsing programs are long and repeat in every file: they are pinned by their hash, not spelled out.
         private static JsonNode HashLongStrings(JsonNode node)

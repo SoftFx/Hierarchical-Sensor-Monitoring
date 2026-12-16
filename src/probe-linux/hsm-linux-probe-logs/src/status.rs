@@ -32,6 +32,9 @@ pub enum SourceState {
     /// The last deletion pass deleted an undelivered file of this source after its retention
     /// (the delivery-bound retention, case 3); the detail says which and why.
     UndeliveredDeleted,
+    /// It reads containers another source reads too (#2118, 0.18.18): leaving them out could
+    /// lose them (`claims::said`); the detail says which.
+    ReadTwice,
     /// The server's configuration for it was refused; the last good one (if any) runs.
     NotApplied,
     /// The helper could not look at its files.
@@ -46,6 +49,7 @@ impl SourceState {
             SourceState::DeletionOff => "deletion off",
             SourceState::LineTooLong => "line too long",
             SourceState::UndeliveredDeleted => "undelivered deleted",
+            SourceState::ReadTwice => "read twice",
             SourceState::NotApplied => "not applied",
             SourceState::Error => "error",
         }
@@ -92,7 +96,7 @@ pub struct ConfigurationStatus {
 pub struct AdditionalStatus {
     /// The product's name, as the key check reported it.
     pub product: String,
-    /// The version handed over; `None` when its entry could not be read.
+    /// The version handed over; `None` when its entry, or the file of them all, could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// All of it is in effect.
