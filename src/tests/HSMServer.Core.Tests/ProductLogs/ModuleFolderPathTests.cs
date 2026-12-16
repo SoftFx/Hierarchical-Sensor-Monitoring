@@ -16,7 +16,7 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// parsing, the folder sources composed from them (marked logFilesOnly), each parsing as a program of its own in its kind's file, the
     /// checks the agents mirror and the state of a row.
     /// </summary>
-    public sealed class ModuleFolderPathTests
+    public sealed partial class ModuleFolderPathTests
     {
         // Vector compiles VRL strictly (a fallible call must be handled); the server checks the deny-list only, so a VRL that
         // does not compile is refused by `vector validate` on the host.
@@ -865,26 +865,149 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ProductLogsService.ModuleSources(product with { ModuleFolders = [product.ModuleFolders[0]] }, type).Select(s => s.Source.Id));
         }
 
-        // An administrator's row of a module overrides its reported rows, declared kinds included: it reads the type's kinds
-        // of the module only, as before part 5c. A module only its application declares kinds for is then not read.
+        // === Declared kinds in a folder an administrator entered (owner decision 2026-12-16: it moves only the place) ===
+
+        private static LogModuleFolder Entered(string module, string folder) => new() { Module = module, Folder = folder };
+
+        // A row without the mark of reporting hosts (stored before it). The folder is the administrator's on every host; each host reads the type's kinds there under the ids of an entered
+        // folder and the kinds declared from it, under the ids they have in the reported folder: two hosts with different
+        // declarations never mix, and nothing is read in the reported folders.
         [Fact]
-        public void AnAdministratorsRow_ReadsTheTypesKindsOnly_NotTheDeclaredKindsOfTheRowsItOverrides()
+        public void AnEnteredFolder_IsReadThroughTheTypesKinds_AndOnEachHostThroughThoseItDeclared()
         {
             var type = TypeWithTree();
-            var product = ProductWith(("Api", "/opt/api"), ("Worker", "/opt/worker"));
-            product = product with
+            var otherCounters = CountersKind with { Mask = "other-*.csv" };
+            var product = ProductWith() with
             {
                 ModuleFolders =
                 [
-                    .. product.ModuleFolders,
-                    Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind),
+                    Entered("Api", "/opt/api"), Entered("Worker", "/opt/worker"),
+                    Declaring(Reported("Api", "/var/log/api", "Host-A"), CountersKind, EventKind, new LogDeclaredKind { Name = "info", Mask = "declared *.log" }),
+                    Declaring(Reported("Api", "/srv/api", "host-b"), otherCounters),
                     Declaring(Reported("Worker", "/var/log/worker", null), EventKind),
                 ],
             };
 
             var sources = ProductLogsService.ModuleSources(product, type).ToList();
-            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Select(s => s.Source.Id));
-            Assert.All(sources, s => Assert.Equal("/opt/api", s.Source.Path));
+            Assert.Equal(
+            [
+                ("module:Api/info", "/opt/api", null, "* Info.log", false),
+                ("module:Api/errors", "/opt/api", null, type.Modules[0].Kinds[1].Mask, false),
+                ("module:Api@host-a/counters", "/opt/api", "Host-A", "counters-*.csv", true),
+                ("module:Api@host-a/event", "/opt/api", "Host-A", "event *.log", true),
+                ("module:Api@host-b/counters", "/opt/api", "host-b", "other-*.csv", true),
+                ("module:Worker/event", "/opt/worker", null, "event *.log", true),
+            ], sources.Select(s => (s.Source.Id, s.Source.Path, s.ModuleFolder.Host, s.Source.Include.Single(), s.ModuleFolder.Declared)));
+
+            // The type's kinds keep the sources they have without any report, and the declared ones the ids of the reported folder.
+            Assert.Equal(ProductLogsService.ModuleSources(ProductWith(("Api", "/opt/api")), type).Select(s => s.Source.Id), sources.Take(2).Select(s => s.Source.Id));
+            Assert.Subset(ProductLogsService.ModuleSources(product with { ModuleFolders = [.. product.ModuleFolders.Skip(2)] }, type).Select(s => s.Source.Id).ToHashSet(),
+                sources.Where(s => s.ModuleFolder.Declared).Select(s => s.Source.Id).ToHashSet());
+
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+            Assert.Null(HostConfigurationSchema.Check(composition.Configuration));
+            Assert.DoesNotContain("/var/log/api", string.Concat(composition.Configuration.Files.Select(f => f.Spec.ToJsonString())));
+
+            var counters = Source(composition, "module:Api@host-a/counters", out var entry);
+            Assert.True(entry.Included && entry.ModuleFolder, entry.Skipped);
+            Assert.Equal(("/opt/api/counters-*.csv", "Host-A", CountersKind.StartPattern),
+                ((string)counters["include"]!.AsArray().Single(), (string)counters["host"], (string)counters["startPattern"]));
+            Assert.Equal(DeclaredVrl, (string)Transforms(composition, entry.FileName)[$"p-{entry.ComponentId["src-".Length..]}-parse"]!["source"]);
+            Assert.False(Source(composition, "module:Worker/event", out _).ContainsKey("host"));
+        }
+
+        // The entered folder decides the platform, the reported one does not.
+        [Fact]
+        public void ADeclaredKind_InAnEnteredWindowsFolder_IsComposedForWindowsAgents()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with { ModuleFolders = [Entered("Api", @"D:\Logs\Api"), Declaring(Reported("Api", @"C:\App\Logs", "WIN-01"), CountersKind)] };
+
+            var windows = HostConfigurationComposerWindowsTests.Compose(InputWith(type, product));
+            Assert.True(windows.Outcome == HostCompositionOutcome.Composed, windows.Reason);
+            var counters = Source(windows, "module:Api@win-01/counters", out _);
+            Assert.Equal((@"D:\Logs\Api", "WIN-01"), ((string)counters["root"], (string)counters["host"]));
+        }
+
+        // The exceptions are a reported row's: the type's kind of the name wins (the case above), a switched-off kind is not
+        // read, a row for every host is set aside by the module's per-host rows, so no host reads a kind twice. A refused
+        // row (the conventional folder, stored before the rule) stays read by nobody, as it sets nothing aside.
+        [Fact]
+        public void InAnEnteredFolder_SwitchedOffSetAsideAndRefusedDeclarations_AreNotRead()
+        {
+            var type = TypeWithTree();
+            var everyHost = Declaring(Reported("Api", "/srv/api", null), CountersKind);
+            var perHost = Declaring(Reported("Api", "/var/log/api", "host-a"), CountersKind, EventKind);
+            LogModel With(params LogModuleFolder[] rows) => ProductWith() with { ModuleFolders = [Entered("Api", "/opt/api"), .. rows] };
+            IEnumerable<string> Declared(LogModel product, LogProductType of) =>
+                ProductLogsService.ModuleSources(product, of).Where(s => s.ModuleFolder.Declared).Select(s => s.Source.Id);
+
+            Assert.Equal(["module:Api@host-a/counters", "module:Api@host-a/event"], Declared(With(everyHost, perHost), type));
+            Assert.Equal(["module:Api@host-a/event"], Declared(With(everyHost, perHost), SwitchingOff(type, ("Api", "counters"))));
+            Assert.Equal(["module:Api/counters"], Declared(With(everyHost), type));
+            Assert.Equal(["module:Api/counters"], Declared(With(everyHost, perHost with { Folder = "/var/log/hsm" }), type));
+        }
+
+        // Under the cap the declared kinds of an entered folder are cut after everything an administrator entered, and the
+        // entered row says they are not sent, naming the host.
+        [Fact]
+        public void DeclaredKindsInAnEnteredFolder_CountTowardTheCap_AndTheOnesCutAreNotSent()
+        {
+            var type = TypeWithTree();
+            var rows = Enumerable.Range(0, 60).Select(i => Declaring(Reported("Api", "/var/log/api", $"host-{i:D2}"), CountersKind, EventKind)).ToList();
+            var product = ProductWith() with { ModuleFolders = [Entered("Api", "/opt/api"), .. rows] };
+
+            var sources = ProductLogsService.ModuleSources(product, type).ToList();
+            var cut = ProductLogsService.ModuleSourcesOverCap(product, type);
+            Assert.Equal(ProductLogsValidator.MaxKinds, sources.Count);
+            Assert.Equal(["module:Api/info", "module:Api/errors"], sources.Take(2).Select(s => s.Source.Id));
+            Assert.Equal(22, cut.Count);
+            Assert.Contains("module:Api@host-49/counters", cut);
+
+            var state = ModuleLogStates.Of(product, type, States(HostConfigurationComposerTests.Compose(InputWith(type, product))))[0];
+            Assert.Equal(ModuleLogState.NotSent, state.State);
+            Assert.Equal(cut, state.Kinds.Where(k => k.State == ModuleLogState.NotSent).Select(k => k.SourceId).ToHashSet());
+            Assert.StartsWith("counters (declared from host-49): not sent, the product has more than", state.Detail);
+        }
+
+        // The declared kinds' states are on the entered row, each with the host it was declared from, and its state is the
+        // worst of them; the reported rows say their folder is not read.
+        [Fact]
+        public void TheStateOfAnEnteredFolder_IsTheWorstOfTheTypesKindsAndTheDeclaredOnes()
+        {
+            var type = TypeWithTree();
+            var product = ProductWith() with
+            {
+                ModuleFolders =
+                [
+                    Entered("Api", "/opt/api"), Entered("Worker", "/opt/worker"), Entered("Other", "/opt/other"),
+                    Declaring(Reported("Api", "/var/log/api", "host-a"), EventKind), Declaring(Reported("Api", "/var/log/api", "host-b"), EventKind),
+                    Declaring(Reported("Worker", "/var/log/worker", null), EventKind),
+                ],
+            };
+            var composition = HostConfigurationComposerTests.Compose(InputWith(type, product));
+            string Component(string id) => composition.Sources.Single(s => s.SourceId == id).ComponentId;
+
+            var states = ModuleLogStates.Of(product, type, States(composition,
+                ("host-a", Component("module:Api/info"), "ok", null), ("host-a", Component("module:Api/errors"), "ok", null),
+                ("host-a", Component("module:Api@host-a/event"), "ok", null),
+                ("host-b", Component("module:Api@host-b/event"), "not applied", "'/opt/api' is not under readRoots of /etc/hsm/policy.json")));
+
+            Assert.Equal(
+            [
+                ("info", false, null, ModuleLogState.Read), ("errors", false, null, ModuleLogState.Read),
+                ("event", true, "host-a", ModuleLogState.Read), ("event", true, "host-b", ModuleLogState.NotAllowed),
+            ], states[0].Kinds.Select(k => (k.Kind, k.Declared, k.ReadOnHost, k.State)));
+            Assert.Equal(ModuleLogState.NotAllowed, states[0].State);
+            Assert.Contains("/opt/api", states[0].Detail);
+
+            // A module the type names no kind for is read through what it declared; one that declared nothing is not read.
+            Assert.Equal(("event", (string)null, ModuleLogState.Waiting), (states[1].Kinds.Single().Kind, states[1].Kinds.Single().ReadOnHost, states[1].State));
+            Assert.Equal(ModuleLogState.NoKinds, states[2].State);
+
+            Assert.All(states.Skip(3), s => Assert.Equal((ModuleLogState.NotSent, 0), (s.State, s.Kinds.Count)));
+            Assert.All(states.Skip(3), s => Assert.StartsWith("An administrator set this module's folder", s.Detail));
         }
 
         // A product without a type reads its modules' declared kinds: nothing overrides them. A product whose type cannot be

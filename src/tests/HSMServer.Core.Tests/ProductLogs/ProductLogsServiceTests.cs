@@ -1171,12 +1171,13 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ProductLogsOutcome.Invalid, service.SetModuleFolders(product.Id,
                 [new LogModuleFolder { Module = "Api", Folder = "/var/log/api", Origin = LogSourceOrigin.Collector, Host = "host-a" }], Admin).Outcome);
 
-            // An administrator's row of the module wins on every host: its collectors' rows are kept but not read.
+            // An administrator's row of the module wins: its collectors' rows are kept but not read, and the hosts that
+            // reported them read its folder, each under the id it had.
             Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api/logs" }], Admin).Success);
             var model = service.GetProduct(product.Id).Value.Model;
             Assert.Equal(4, model.ModuleFolders.Count);
-            Assert.Equal(["module:Api/info"], service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => s.Source.Id));
-            Assert.Equal("/opt/api/logs", service.GetProduct(product.Id).Value.EffectiveSources.Single(s => s.ModuleFolder != null).Source.Path);
+            Assert.Equal([("module:Api@host-a/info", "/opt/api/logs"), ("module:Api@host-b/info", "/opt/api/logs")],
+                service.GetProduct(product.Id).Value.EffectiveSources.Where(s => s.ModuleFolder != null).Select(s => (s.Source.Id, s.Source.Path)));
             Assert.All(model.ModuleFolders.Where(r => r.IsReported), r => Assert.True(ProductLogsService.IsOverridden(model, r)));
 
             // Stored with their hosts: a service started again reads the same.
@@ -1339,8 +1340,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             var (service, product, collector) = await ProductWithApiModuleAsync();
             var kinds = DeclaredKindsOf(10);
 
-            // An administrator's row of the module: the reported rows compose nothing, so only the stored caps apply.
+            // An administrator's row of the module, and the kinds switched off on the type: the reported rows compose nothing,
+            // so only the stored caps apply.
             Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }], Admin).Success);
+            Assert.True(SwitchOff(service, service.GetProduct(product.Id).Value.Model.ProductType, [.. kinds.Select(k => Off("Api", k.Name))]).Success);
             var fitting = ProductLogsValidator.MaxDeclaredKinds / kinds.Length;
 
             for (var i = 0; i < fitting; i++)
@@ -1358,7 +1361,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.All(rows.Take(fitting), r => Assert.Equal(kinds, r.DeclaredKinds));
             Assert.All(rows.Skip(fitting), r => Assert.Empty(r.DeclaredKinds));
             Assert.Equal(ProductLogsValidator.MaxDeclaredKinds, rows.Sum(r => r.DeclaredKinds.Count));
-            // The administrator's row is read, with the type's kind only.
+            // The administrator's row is read, with the type's kind only: the declared ones are switched off.
             Assert.Equal(["module:Api/k0"], ModuleSourceIds(service, product.Id));
 
             // The same report again writes nothing; a host that had kinds keeps them when it reports them again.
@@ -1511,6 +1514,39 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(service.ReportModuleFolder(product.Id, "host-z", "Api", "/var/log/api", collector));
             Assert.StartsWith("The log folder report is refused: the product would get", service.ReportModuleFolder(product.Id, "one-more", "Api", "/var/log/api", collector, [EventKind]));
             Assert.DoesNotContain(service.GetProduct(product.Id).Value.Model.ModuleFolders, r => r.Host == "one-more");
+        }
+
+        // A folder entered for a module is read through the kinds its hosts declare too (owner decision 2026-12-16), so a
+        // report counts them: past the cap of module sources the report keeps its folder and loses its kinds. Entering the
+        // folder is never refused for them, and removing it gives the hosts the same sources back.
+        [Fact]
+        public async Task TheDeclaredKindsInAnEnteredFolder_AreRead_AndCountedByAReport()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", "Api", "/var/log/api", collector, [EventKind, CountersKind]));
+            var reported = ModuleSourceIds(service, product.Id);
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-a/event", "module:Api@host-a/counters"], reported);
+
+            Assert.True(service.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }], Admin).Success);
+            Assert.Equal(reported, ModuleSourceIds(service, product.Id));
+
+            // Switched off, a declared kind of an entered folder is still a known source: the host keeps its read position.
+            var type = service.GetProduct(product.Id).Value.Model.ProductType;
+            Assert.True(SwitchOff(service, type, Off("Api", "counters")).Success);
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-a/event"], ModuleSourceIds(service, product.Id));
+            Assert.Equal(["module:Api@host-a/counters"], service.GetHostInput(product.Id).Value.SwitchedOffSourceIds);
+            Assert.True(SwitchOff(service, type).Success);
+
+            // Each host reads the type's kind and the one it declared.
+            for (var i = 0; ModuleSourceCount(service, product.Id) + 2 <= ProductLogsValidator.MaxKinds; i++)
+                Assert.Null(service.ReportModuleFolder(product.Id, $"host-{i}", "Api", "/var/log/api", collector, [EventKind]));
+
+            Assert.Contains("declared kinds are not stored", service.ReportModuleFolder(product.Id, "host-x", "Api", "/var/log/api", collector, [EventKind]));
+            Assert.Empty(service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => r.Host == "host-x").DeclaredKinds);
+            Assert.Equal(ProductLogsValidator.MaxKinds, ModuleSourceCount(service, product.Id));
+
+            Assert.True(service.SetModuleFolders(product.Id, [], Admin).Success);
+            Assert.Equal(reported, ModuleSourceIds(service, product.Id).Take(3));
         }
 
         // A product without a type reads the kinds its modules declare; the report path counts them.
@@ -1876,6 +1912,55 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(service.SetProductType(product.Id, type, Admin).Success);
 
             return (service, product, InitiatorInfo.AsCollector("api-key", false));
+        }
+
+        // What an administrator's row is read on is decided when it is added (#2118, server 3.46.21): true for a module that
+        // reports from a named host by then, kept by every later edit and report, decided anew when the row is added again.
+        // A caller cannot set it.
+        [Fact]
+        public async Task AnEnteredRow_RemembersThatNamedHostsReported_FromWhenItIsAddedUntilItIsRemoved()
+        {
+            var (service, product, collector) = await ProductWithApiModuleAsync();
+            LogModuleFolder Entered() => service.GetProduct(product.Id).Value.Model.ModuleFolders.Single(r => !r.IsReported);
+            void Enter(string folder, bool sent = false) =>
+                Assert.True(service.SetModuleFolders(product.Id, folder is null ? [] : [new LogModuleFolder { Module = "Api", Folder = folder, OfReportingHosts = sent }], Admin).Success);
+            void Report(string host, string module = "Api") => Assert.Null(service.ReportModuleFolder(product.Id, host, module, "/var/log/api", collector));
+
+            // Nothing reported, then a report for every host and one of another module: not marked, whatever the caller sends
+            // and whoever reports later.
+            Enter("/opt/api", sent: true);
+            Assert.False(Entered().OfReportingHosts);
+            Report(null);
+            Report("host-a", "Other");
+            Enter(null);
+            Enter("/opt/api");
+            Assert.False(Entered().OfReportingHosts);
+            Report("host-a");
+            Enter("/opt/api-2");
+            Assert.False(Entered().OfReportingHosts);
+            Assert.Equal(["module:Api/k0"], ModuleSourceIds(service, product.Id));
+
+            // Removed and added again: marked; the next edit, the next report and the removal of the last one keep it.
+            Enter(null);
+            Assert.Equal(["module:Api@host-a/k0"], ModuleSourceIds(service, product.Id));
+            Enter("/opt/api");
+            Assert.True(Entered().OfReportingHosts);
+            Enter("/opt/api-2");
+            Report("host-b");
+            Assert.True(Entered().OfReportingHosts);
+            Assert.Equal(["module:Api@host-a/k0", "module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
+            Assert.Equal(["host-a", "host-b"], ProductLogsService.HostsReading(service.GetProduct(product.Id).Value.Model, Entered()));
+
+            // Stored, and read back by a server started again.
+            Assert.Equal(service.GetProduct(product.Id).Value.Model.ModuleFolders, CreateService().GetProduct(product.Id).Value.Model.ModuleFolders);
+
+            foreach (var host in new[] { "host-a", "host-b" })
+                Assert.True(service.RemoveReportedModuleFolder(product.Id, "Api", host, Admin).Success);
+
+            Assert.True(Entered().OfReportingHosts);
+            Assert.Equal(["module:Api/k0"], ModuleSourceIds(service, product.Id));
+            Report("host-b");
+            Assert.Equal(["module:Api@host-b/k0"], ModuleSourceIds(service, product.Id));
         }
 
         [Fact]

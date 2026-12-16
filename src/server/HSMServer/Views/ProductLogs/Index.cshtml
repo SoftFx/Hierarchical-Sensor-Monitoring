@@ -47,6 +47,8 @@
         @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. Laid out as the
            owner's prototype of 2026-12-08: a header line with the product (or type) chosen in place, a short line, and cards. *@
         <div class="tab-pane fade @(Model.Tab == "modules" ? "show active" : null)" id="pl-pane-modules" role="tabpanel" aria-labelledby="pl-tab-modules">
+            <fieldset id="plModTab" class="pl-tab">
+            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
             <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
                 <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
                     <select id="plModProductSelect" class="form-select form-select-sm pl-head-select" aria-label="Product"></select>
@@ -66,9 +68,12 @@
                 <a id="plModAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=products" title="The product's own sources, on the Products tab">Advanced settings</a>
                 <div id="plModOpenLogs" class="ms-auto"></div>
             </div>
-            <p class="pl-lead">Where each module keeps its logs on this machine. Parsing is set on the product type.</p>
+            <p class="pl-lead">Where each module keeps its logs on the product's hosts: its root folder, its containers, or both. What each module's logs are and how they are parsed is set on the product type; its file masks are relative to the module's root folder.</p>
 
             <p id="plModEmpty" class="text-body-secondary">Choose a product.</p>
+
+            @* What of the chosen product could not be read, with Retry: nothing else of it is shown then. *@
+            <div id="plModFailed" class="alert alert-danger d-none" role="alert"></div>
 
             <div id="plMod" class="d-none">
                 <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
@@ -78,8 +83,7 @@
                         <thead>
                             <tr>
                                 <th class="pl-col-module">Module</th>
-                                <th>Log folder</th>
-                                <th class="pl-col-origin">Set by</th>
+                                <th>Where the logs are</th>
                                 <th class="pl-col-state">State</th>
                                 <th class="pl-col-actions"><span class="visually-hidden">Actions</span></th>
                             </tr>
@@ -89,13 +93,15 @@
                            module; the ones that name no module are the product's default module. Changed in Advanced settings. *@
                         <tbody id="plModSourceRows"></tbody>
                     </table>
-                    @* The card's last row: add a folder, and Save once something changed. *@
+                    @* The card's last row: add a module, and Save once something changed. *@
                     <div class="pl-card-foot-row">
-                        <button id="plModAdd" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module folder</button>
+                        <button id="plModAdd" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
                         <span id="plModNoneReported" class="pl-info d-none" tabindex="0"
                               title="An application can report its log folder itself, with ReportLogFolder of its collector; its row then appears here.">
                             <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">An application can report its log folder itself, with ReportLogFolder of its collector; its row then appears here.</span>
                         </span>
+                        @* Mockup v3 (#2118, 2026-12-15): which entry a host reads, said once in Save's row. *@
+                        <span id="plModEffectiveRule" class="pl-muted pl-small d-none"></span>
                         <span id="plModSaveBox" class="ms-auto d-flex align-items-center gap-2 d-none">
                             <span id="plModDirty" class="pl-muted d-none">Unsaved changes</span>
                             <span class="pl-info" tabindex="0" title="Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the host (readRoots of the host's policy file); until then the row says &quot;Not allowed on this host&quot; and names the one command to run on that host. Only .log and .csv files are read.">
@@ -127,9 +133,12 @@
                     </details>
                 </div>
             </div>
+            </fieldset>
         </div>
 
         <div class="tab-pane fade @(Model.Tab == "kinds" ? "show active" : null)" id="pl-pane-kinds" role="tabpanel" aria-labelledby="pl-tab-kinds">
+            <fieldset id="plKindTab" class="pl-tab">
+            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
             <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
                 <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
                     <select id="plKindTypeSelect" class="form-select form-select-sm pl-head-select" aria-label="Product type"></select>
@@ -162,6 +171,7 @@
             </div>
 
             <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
+            <div id="plKindFailed" class="alert alert-danger d-none" role="alert"></div>
             <p id="plKindNoType" class="text-body-secondary">Choose a product type, or a product without a type.</p>
             @* A product with a type has no sources of its own (#2118, owner 2026-12-13): one that still has some is told so here. *@
             <div id="plKindMoveNotice" class="alert alert-warning d-none" role="status">
@@ -182,13 +192,16 @@
                         </span>
                     </div>
                     <ul id="plKindModules" class="list-unstyled mb-0 pl-tree"></ul>
-                    @* The parts of the tree that come later (#2118): drawn disabled with their mark, they do nothing. *@
+                    @* The tree's last line (mockup v3): the computer's logs, set on the computer later; drawn disabled with its mark. *@
                     <div id="plKindNotYetBox"></div>
-                    @* A quiet last row, as the product card's "+ Add module folder"; the name is typed in place. *@
+                    @* A quiet last row, as the product card's "+ Add module"; the name is typed in place. *@
                     <div class="d-flex flex-wrap">
                         <button id="plKindAddModuleToggle" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
-                        <button id="plKindAddSource" class="pl-card-link" type="button" title="A category that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
+                        @* A product without a type only: a type reads through its modules. *@
+                        <button id="plKindAddSource" class="pl-card-link d-none" type="button" title="A category of this product that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
                     </div>
+                    @* A type's sources outside its modules (old data): named here, edited under Advanced settings, not on the tree. *@
+                    <div id="plKindOutsideModules" class="pl-card-foot pl-muted pl-small d-none" data-pl-outside-modules></div>
                     <div id="plKindNewModuleBox" class="pl-card-foot d-none">
                         <div class="input-group input-group-sm">
                             <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
@@ -204,10 +217,7 @@
                     @* A category an application declares (#2118 part 5c): read-only, with Override (5d) and Switch off (5e). *@
                     <div id="plKindDeclared" class="d-none"></div>
 
-                    @* A convention source of the product in "State of" (#2118, owner 2026-12-12): read-only. *@
-                    <div id="plKindSource" class="d-none"></div>
-
-                    @* A source of the owner (the type's, or a product's without a type), edited (#2118, owner 2026-12-13). *@
+                    @* A source of a product without a type, edited (#2118, owner 2026-12-13). *@
                     <div id="plKindOwn" class="d-none"></div>
 
                     <div id="plKind" class="d-none">
@@ -215,16 +225,54 @@
                             <h6 id="plKindTitle" class="mb-0 pl-card-title"></h6>
                             <div id="plKindCounters"></div>
                         </div>
+                        @* Mockup v3 (#2118, 2026-12-15): the module's default container, on the card of each of its categories
+                           while it has a container category. *@
+                        <div id="plKindDefaults" class="pl-mod-defaults d-none">
+                            <div id="plKindDefaultsHead" class="pl-where-head"></div>
+                            <div class="pl-def-row">
+                                <label for="plKindDefaultName" class="pl-muted mb-0">Default container</label>
+                                <input id="plKindDefaultName" class="form-control form-control-sm font-monospace" autocomplete="off" spellcheck="false" placeholder="(no default)"
+                                       title="The container a product of the type reads for this module when it lists none of its own. Empty: no default." />
+                                <select id="plKindDefaultMatch" class="form-select form-select-sm" aria-label="How the default container's name matches">
+                                    <option value="exact">This name</option>
+                                    <option value="prefix">Names starting with</option>
+                                </select>
+                            </div>
+                            <div class="small text-body-secondary">
+                                A product reads it unless it enters its own containers for the module, in "Logs of a product". A module's first container category prefills it from the module's name.
+                                <span id="plKindDefaultPrefilled" class="pl-src pl-src-default d-none">prefilled from the module name</span>
+                            </div>
+                        </div>
                         <div class="row g-2">
-                            <div class="col-md-6">
+                            <div class="col-md-5">
                                 <label for="plKindName" class="form-label pl-label">Category (kind)</label>
                                 <input id="plKindName" class="form-control form-control-sm font-monospace" autocomplete="off"
                                        title="The value of the field kind. Renaming a category or its module makes the hosts read its files again from the start." />
                             </div>
-                            <div class="col-md-6">
-                                <label id="plKindMaskLabel" for="plKindMask" class="form-label pl-label">Files to read</label>
-                                <input id="plKindMask" class="form-control form-control-sm font-monospace" placeholder="* Info.log" autocomplete="off" spellcheck="false"
-                                       title="A file mask under the module's folder; only .log and .csv files are read." />
+                            <div class="col-md-7">
+                                <label for="plKindReadsFrom" class="form-label pl-label">Reads from</label>
+                                <select id="plKindReadsFrom" class="form-select form-select-sm pl-reads-select">
+                                    <option value="files">Files</option>
+                                    <option value="container">Container</option>
+                                </select>
+                                <div id="plKindFilesBox">
+                                    <label id="plKindMaskLabel" for="plKindMask" class="form-label pl-label mt-2">Files to read</label>
+                                    <div class="input-group input-group-sm">
+                                        <span class="input-group-text pl-prefix-chip" title="The module's root folder, entered on each product">&lt;module folder&gt;/</span>
+                                        <input id="plKindMask" class="form-control form-control-sm font-monospace" placeholder="* Info.log" autocomplete="off" spellcheck="false"
+                                               title="A file mask under the module's root folder; only .log and .csv files are read." />
+                                    </div>
+                                    <div class="small text-body-secondary mt-1">Relative to the module's root folder, entered on each product.</div>
+                                    <div id="plKindFilesOn" class="small text-body-secondary mt-1"></div>
+                                </div>
+                                <div id="plKindContainersBox" class="d-none">
+                                    <div class="pl-label mt-2">Containers to read</div>
+                                    <div class="input-group input-group-sm">
+                                        <span class="input-group-text pl-prefix-chip" title="The module's containers, entered on each product, or the type's default container">&lt;module containers&gt;</span>
+                                    </div>
+                                    <div id="plKindContainersNote" class="small text-body-secondary mt-1"></div>
+                                    <div id="plKindContainersOn" class="small text-body-secondary mt-1"></div>
+                                </div>
                             </div>
                         </div>
                         <hr class="my-3" />
@@ -243,6 +291,8 @@
                             <label for="plKindStart" class="form-label pl-label"
                                    title="A regex: a line that matches starts a record, and the lines up to the next match (a stack trace) join it. Empty: each line is a record.">A record starts with</label>
                             <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" spellcheck="false" />
+                            @* What the server says of a container category's start pattern (kinds[].note): not applied to containers yet. *@
+                            <div id="plKindStartNote" class="small text-warning-emphasis mb-2 d-none" data-pl-start-note></div>
                             <label for="plKindVrl" class="form-label pl-label">VRL</label>
                             <textarea id="plKindVrl" class="form-control form-control-sm font-monospace" rows="8" spellcheck="false"></textarea>
                         </div>
@@ -261,6 +311,7 @@
                     </div>
                 </div>
             </div>
+            </fieldset>
         </div>
 
         <div class="tab-pane fade @(Model.Tab == "products" ? "show active" : null)" id="pl-pane-products" role="tabpanel" aria-labelledby="pl-tab-products">

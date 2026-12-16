@@ -106,6 +106,32 @@ export async function whileSaving<T>(scope: HTMLElement | HTMLElement[], work: (
     }
 }
 
+// A tab that does one piece of work at a time. From the click to the answer shown everything in its fieldset is disabled,
+// what is drawn meanwhile included, so no answer can meet a newer selection or a newer edit. Work asked for while another
+// runs (the tab opened again) is not started.
+export function oneAtATime(tab: HTMLFieldSetElement): (work: () => Promise<void>) => Promise<void> {
+    return async work => {
+        if (tab.disabled)
+            return;
+
+        const focused = document.activeElement;
+        tab.disabled = true;
+        tab.setAttribute('aria-busy', 'true');
+
+        try {
+            await work();
+        }
+        finally {
+            tab.disabled = false;
+            tab.removeAttribute('aria-busy');
+
+            // A disabled control loses the focus: it is given back, unless the work or the user moved it on.
+            if (focused instanceof HTMLElement && tab.contains(focused) && document.activeElement === document.body)
+                focused.focus();
+        }
+    };
+}
+
 // Enables or disables a control the page keeps (not one rendered afresh). Under a whileSaving lock it stays disabled, and
 // the lock's end leaves it as asked here.
 export function setEnabled(control: Lockable, enabled: boolean): void {

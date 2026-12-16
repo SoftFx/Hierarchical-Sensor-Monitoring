@@ -17,7 +17,7 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// with the write logins resolved, and <c>vector test</c> shows the stamp, the class routing and the guard on lines.
     /// </summary>
     [Collection(VectorAloneCollection.Name)]
-    public sealed class HostConfigurationVectorTests
+    public sealed partial class HostConfigurationVectorTests
     {
         [VectorFact]
         public void TheComposedConfiguration_ValidatesInVector() => Validate(Composed());
@@ -852,8 +852,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(exit == 0, output);
         }
 
-        // Vector in Docker on the prepared folder: its exit code and what it printed.
-        private static (int Exit, string Output) Execute(Func<string, string> prepare, HostConfiguration configuration)
+        // Vector in Docker on the prepared folder: its exit code and what it printed. options: more of `docker run`.
+        private static (int Exit, string Output) Execute(Func<string, string> prepare, HostConfiguration configuration, string options = "", int minutes = 3)
         {
             var folder = Path.Combine(Path.GetTempPath(), "hsm-host-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
@@ -864,7 +864,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
                 var arguments = prepare(folder);
 
-                using var process = Process.Start(new ProcessStartInfo("docker", $"run --rm -v \"{folder}:/w\" {VectorFactAttribute.Image} {arguments}")
+                using var process = Process.Start(new ProcessStartInfo("docker", $"run --rm {options} -v \"{folder}:/w\" {VectorFactAttribute.Image} {arguments}")
                 {
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
@@ -874,7 +874,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                 var stdout = process.StandardOutput.ReadToEndAsync();
                 var stderr = process.StandardError.ReadToEndAsync();
 
-                if (!process.WaitForExit(TimeSpan.FromMinutes(3)))
+                if (!process.WaitForExit(TimeSpan.FromMinutes(minutes)))
                 {
                     process.Kill(entireProcessTree: true);
                     Assert.Fail("vector timed out");

@@ -161,7 +161,7 @@ export function setByText(row: SourceRow): string {
 export function setByTitle(row: SourceRow, productType: string | null): string {
     switch (row.from) {
         case 'convention':
-            return 'Read by HSM convention, without a setting.';
+            return "An HSM convention: read without a setting once the collection of the product's logs is set up.";
         case 'type':
             return `A source of the product type ${productType ?? ''}, set on the server (Logs of a type).`;
         default:

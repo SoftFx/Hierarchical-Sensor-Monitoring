@@ -48,8 +48,8 @@ namespace HSMServer.Core.ProductLogs
         // A name the product had before a rename: its stored lines still carry it.
         FormerName = 1,
 
-        // Found in the name field of an existing store, equal to the product's name (attached by itself) or attached by
-        // an administrator from the list of unattached names.
+        // Found in the name field of an existing store, equal to the product's name: attached by the server itself. One an
+        // administrator attaches from the list of unattached names is an administrator's.
         Store = 2,
 
         // The product's own name in a tenant it no longer writes to (its folder moved to another tenant).
@@ -174,7 +174,8 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="LogSourceOrigin.Administrator"/>, part 2) is the folder on every host of the product, one per module. A
     /// collector's row (<see cref="LogSourceOrigin.Collector"/>, part 4) is the folder a module reported from
     /// <see cref="Host"/>, one per module and host; without a host (the collector has no computer name) it is the folder
-    /// on every host. An administrator's row of a module wins over every collector's row of it, on every host.
+    /// on every host. An administrator's row of a module is the folder read instead of every one its collectors reported; the
+    /// kinds they declared are read in it. Which hosts read it: <see cref="OfReportingHosts"/>.
     /// </summary>
     public sealed record LogModuleFolder
     {
@@ -193,6 +194,13 @@ namespace HSMServer.Core.ProductLogs
         // the type has a kind of the same name in the module (ProductLogsService.KindsOfRow).
         public IReadOnlyList<LogDeclaredKind> DeclaredKinds { get; init; } = [];
 
+        // On an administrator's row (#2118, server 3.46.21): it was first entered for a module that reported from named hosts,
+        // so it moves only the place. The hosts that report the module read it, each under the source ids its reported folder
+        // has, so no host reads a file again (ProductLogsService.HostsReading). Decided by the server when the row is added
+        // and kept while it stays; false on a row stored before and on one of a module that had reported nothing, or only for
+        // every host: read on every host, under the ids without a host.
+        public bool OfReportingHosts { get; init; }
+
         public bool IsReported => Origin == LogSourceOrigin.Collector;
 
 
@@ -200,7 +208,7 @@ namespace HSMServer.Core.ProductLogs
         // same row, and changes nothing.
         public bool Equals(LogModuleFolder other) =>
             other is not null && Module == other.Module && Folder == other.Folder && Origin == other.Origin && Host == other.Host &&
-            (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
+            OfReportingHosts == other.OfReportingHosts && (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
 
         public override int GetHashCode() => HashCode.Combine(Module, Folder, Origin, Host, (DeclaredKinds ?? []).Count);
     }
@@ -408,8 +416,20 @@ namespace HSMServer.Core.ProductLogs
         /// module containers need not count (#2118, server 3.46.19): they are read only through a container category of the
         /// product's type, and a product with a type has its logs in use already; a product without a type reads none of
         /// them, so with containers alone it has no host configuration, as before them.
+        /// It says that lines of the product exist or may come (its names, tenant, orphans, sensors and links go by it), not
+        /// that its hosts collect anything: <see cref="CollectsLogs"/>.
         /// </summary>
         public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
+
+        /// <summary>
+        /// Whether someone set up the collection of the product's logs: a type, a source, a module folder, or a log name an
+        /// administrator added. Only then do its hosts get a configuration, the implicit conventional root included. A name
+        /// the server added itself (found in a store, the name before a rename, the tenant before a move) says that lines
+        /// exist, so <see cref="HasLogs"/> holds, and starts nothing: without this, the old lines of a product whose type and
+        /// sources were removed would start its agents again.
+        /// </summary>
+        public bool CollectsLogs => ProductType is not null || Sources.Count > 0 || ModuleFolders.Count > 0 ||
+            Names.Any(n => n.Origin == LogNameOrigin.Administrator);
     }
 
 
