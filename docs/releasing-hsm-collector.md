@@ -2,7 +2,7 @@
 
 How to publish a new version of the native collector (`src/native/collector`) so downstream projects
 can consume it. This is the **maintainer** procedure; consumers only need the wiki page
-[C++ Data Collector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Cpp-Data-Collector).
+[C++ Collector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Cpp-Collector).
 
 > **A release here is a git tag + a registry entry — not a GitHub Release with binaries.** This
 > repository *is* a [vcpkg registry](https://learn.microsoft.com/vcpkg/produce/publish-to-a-git-registry):
