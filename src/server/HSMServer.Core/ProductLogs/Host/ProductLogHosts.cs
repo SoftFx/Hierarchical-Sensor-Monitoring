@@ -104,7 +104,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     ? $"There is nothing to send: {nothing.Reason}"
                     : "The server cannot make this host's configuration now; the server's log says why.");
 
-            var kept = AgentLogReport.StaysInEffect().IsMatch(said) || said.Contains("rolled back: ", StringComparison.Ordinal) ? KeepsPrevious : string.Empty;
+            var kept = AgentLogReport.StaysInEffect().IsMatch(said) || said.EndsWith("; its files in effect stay", StringComparison.Ordinal) || said.Contains("rolled back: ", StringComparison.Ordinal) ? KeepsPrevious : string.Empty;
             var isCurrent = compositions.Any(c => c.IsVersion(report.Version));
 
             switch (report.Kind)

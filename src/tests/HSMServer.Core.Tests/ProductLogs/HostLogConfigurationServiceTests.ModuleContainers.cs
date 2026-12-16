@@ -301,6 +301,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             foreach (var report in new[]
                      {
                          "applied 00000000000000b1", $"{version} not fully applied: not fetched: timeout; 00000000000000b1 stays in effect", $"{version} not fully applied: not applied yet",
+                         "applied ?", $"{version} not fully applied: left out: {vector}; its files in effect stay",
                      })
             {
                 var before = await SaysAsync(report,

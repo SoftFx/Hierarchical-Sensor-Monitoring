@@ -37,6 +37,9 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData($"applied {Current}", AgentLogReportKind.Applied, Current)]
         [InlineData($"{Current} not fully applied: p0000000a-source-app.json r1 refused: x", AgentLogReportKind.NotApplied, Current)]
         [InlineData("? not fully applied: refused: its tag is not p and 8 lower-case hex digits", AgentLogReportKind.NotApplied, null)]
+        // Its configuration could not be read after a restart: what is in effect goes on, of a version not known.
+        [InlineData("applied ?", AgentLogReportKind.Unreadable, null)]
+        [InlineData($"{Current} not fully applied: left out: Vector did not run with it beside the other products: x; its files in effect stay", AgentLogReportKind.NotApplied, Current)]
         // shipper.rs, states.
         [InlineData($"{Current} handed over to the helper", AgentLogReportKind.HandedOver, Current)]
         [InlineData($"{Current} not handed over to the helper", AgentLogReportKind.NotApplied, Current)]
@@ -203,6 +206,10 @@ namespace HSMServer.Core.Tests.ProductLogs
         // configure.rs, hold.
         [InlineData($"{Current} not fully applied: left out: Vector did not run with it beside the other products: x; {Previous} stays in effect", ProductLogHostState.Refused,
             "Vector did not run with the configuration. The host keeps what worked before.")]
+        [InlineData($"{Current} not fully applied: left out: Vector did not run with it beside the other products: x; its files in effect stay", ProductLogHostState.Refused,
+            "Vector did not run with the configuration. The host keeps what worked before.")]
+        [InlineData("applied ?", ProductLogHostState.Waiting,
+            "The agent has not reported this product's configuration in a way the server can read; the agent's log on the host says what it did.")]
         [InlineData($"{Current} not fully applied: rolled back: x", ProductLogHostState.Refused, "Vector did not run with the configuration. The host keeps what worked before.")]
         [InlineData($"{Current} not fully applied: logins refused: x", ProductLogHostState.Refused, "Vector on this host does not run with the log store's logins.")]
         [InlineData($"{Current} not fully applied: p0000000a-source-x.json r1 refused: vector validate exited 78: Transform \"p0000000a-p-x-parse\"; error[E203]: syntax error", ProductLogHostState.Refused,

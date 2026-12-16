@@ -692,11 +692,13 @@ Modules:
     the others' unreadable) changes nothing of those products: each file in effect stays as it is,
     also when `applied.json` is of an agent before 0.18.18 and holds no specs. Until the handover is
     back their sources leave no container to another product's, are not listed as `Sources/<id>`, and
-    their files are not deleted. A narrowed policy still takes what it no longer allows. A missing file
+    their files are not deleted, so a container may be read twice meanwhile (said as `read twice`). The
+    version of such another product is not known (`applied ?`). A narrowed policy still takes what it no longer allows. A missing file
     of the *others'* means there are none, so theirs go, as before.
   - *What counts as a product's last good configuration* (the one it goes back to when Vector refuses
-    the next) is one all of whose files Vector ran with: not one the `local` folder held, nor one the
-    policy or Vector refused a file of.
+    the next, or is tried for another product) is the one Vector ran with last: when a file of that was
+    refused, its files in effect as they are (`its files in effect stay`). One the `local` folder held
+    never counts.
   - *A Vector that does not come up at a start* goes back to the files in effect before, as it
     does after a restart; with none before, it stops and the files that never ran go, so the other
     products start without them (a process still up after the wait may only be slow: it and its files

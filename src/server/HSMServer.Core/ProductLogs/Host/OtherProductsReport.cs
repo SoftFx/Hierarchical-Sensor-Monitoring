@@ -38,7 +38,7 @@ namespace HSMServer.Core.ProductLogs.Host
         internal static partial Regex StaysInEffect();
 
         // The version named is not in effect: not fetched, not taken by the part of the agent that applies it, or not yet.
-        [GeneratedRegex("^not fetched: |not handed over to the helper|not fully applied: (?:not fetched: |not applied yet$|[^:]{1,60} (?:did not take it: |has not taken it ))|; nothing is in effect$")]
+        [GeneratedRegex("^not fetched: |not handed over to the helper|not fully applied: (?:not fetched: |not applied yet$|[^:]{1,60} (?:did not take it: |has not taken it ))|; nothing is in effect$|; its files in effect stay$")]
         private static partial Regex IsNotInEffect();
 
 
@@ -70,7 +70,7 @@ namespace HSMServer.Core.ProductLogs.Host
         private const int MaxNameLength = 200;
 
         private const string State =
-            @"(?:applied (?<version>[0-9a-f]{16})(?=$|;|…)" +
+            @"(?:applied (?:(?<version>[0-9a-f]{16})|(?<unknown>\?))(?=$|;|…)" +
             @"|(?:(?<version>[0-9a-f]{16})|\?|none) (?:(?<refused>not fully applied: |not handed over to the helper)|(?<handed>handed over to the helper))" +
             @"|(?<nothing>nothing to send)(?=$|;|…)" +
             @"|(?<key>the server refuses the key \(40[13]\))" +
@@ -152,6 +152,8 @@ namespace HSMServer.Core.ProductLogs.Host
                 : state.Groups["handed"].Success ? AgentLogReportKind.HandedOver
                 : state.Groups["nothing"].Success ? AgentLogReportKind.NothingToSend
                 : state.Groups["key"].Success ? AgentLogReportKind.KeyRefused
+                // Its configuration could not be read after a restart: what is in effect goes on, of which version is not known.
+                : state.Groups["unknown"].Success ? AgentLogReportKind.Unreadable
                 : AgentLogReportKind.Applied;
 
             return new AgentLogReport(kind, state.Groups["version"] is { Success: true } version ? version.Value : null,
