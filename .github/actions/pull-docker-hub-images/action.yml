@@ -1,0 +1,31 @@
+name: Pull Docker Hub images
+description: >
+  Pull public Docker Hub images before the steps that use them, with a few bounded tries. Docker
+  and Testcontainers pull once, with the login the runner image brings for Docker Hub; Docker Hub
+  refused that login on some runners (#2219: "incorrect username or password"), so each try pulls
+  without a login too.
+
+inputs:
+  images:
+    description: The images, separated by spaces.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGES: ${{ inputs.images }}
+      run: |
+        anonymous=$(mktemp -d)
+        pull() {
+          local try
+          for try in 1 2 3; do
+            docker pull "$1" && return 0
+            DOCKER_CONFIG="$anonymous" docker pull "$1" && return 0
+            sleep $((try * 15))
+          done
+          echo "::error::$1 could not be pulled from Docker Hub"
+          return 1
+        }
+        for image in $IMAGES; do pull "$image"; done
