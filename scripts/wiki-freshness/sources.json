@@ -1,0 +1,68 @@
+{
+  "_comment": "What each page of docs/wiki describes: git paths whose change can make the page wrong. Prefer the feature documents in aicontext/, which change together with behavior, and add the code that holds exact names, labels and defaults.",
+  "common": {
+    "Home": ["README.md"],
+    "Concepts": ["aicontext/glossary.md", "src/api/HSMSensorDataObjects/SensorType.cs", "src/api/HSMSensorDataObjects/SensorStatus.cs"]
+  },
+  "start": {
+    "Set-Up-With-an-AI-Agent": ["AGENT-SETUP.md", "scripts/ask-secret.ps1", "scripts/ask-secret.sh"],
+    "Tutorial-Getting-Started": ["AGENT-SETUP.md", "scripts/ask-secret.sh", "aicontext/features/server/management-api", "src/server/HSMServer/Views/Configuration", "src/server/HSMServer/Views/Product", "src/server/HSMServer/Views/Folders"]
+  },
+  "run the server": {
+    "Install": ["docker-compose.yml", "docker-compose.direct.yml", ".env.example", "caddy", "aicontext/architecture/docker.md"],
+    "Upgrade-and-Roll-Back": ["docker-compose.yml", ".env.example", "ReleaseNote.md", "src/server/HSMServer/Migrations"],
+    "Users-Roles-and-SSO": ["aicontext/features/server/authentication", "aicontext/features/server/sso-login", "aicontext/features/server/web-ui-access", "src/server/HSMServer/Views/Account", "src/server/HSMServer/Controllers/AccountController.cs"],
+    "Configuration": ["src/server/HSMServer/Views/Configuration", "src/server/HSMServer/Model/Configuration", "src/server/HSMServer/Views/Shared/_Layout.cshtml", "src/server/HSMServer/Helpers/UserRoleHelper.cs"],
+    "Folders-and-Products": ["src/server/HSMServer/Views/Product", "src/server/HSMServer/Views/Folders", "src/server/HSMServer/Controllers/ProductController.cs", "src/server/HSMServer/Controllers/FoldersController.cs", "src/server/HSMServer/Folders/FolderManager.cs"],
+    "Security-Checklist": ["aicontext/features/server/authentication", "aicontext/features/server/api-tokens", "aicontext/features/server/web-ui-access", "aicontext/features/server/dump-password", ".env.example"],
+    "Storage-and-Retention": ["aicontext/features/storage/overview.md", "aicontext/features/storage/sealed-history", "src/server/HSMServer/Model/Controls/TimeIntervals.cs", "src/server/HSMServer/Views/Configuration"],
+    "Backups-and-Restore": ["aicontext/features/server/database-backup-monitoring", "aicontext/features/storage/restore", "src/server/HSMServer/Views/Configuration"],
+    "Self-Monitoring": ["src/server/HSMServer/BackgroundServices/DatacollectorService", "aicontext/features/server/client-statistics", "aicontext/features/server/token-usage-monitoring", "aicontext/features/storage/write-faults"],
+    "Troubleshooting": ["aicontext/features/api", "aicontext/architecture/docker.md", "src/server/HSMServer/nlog.config", "src/server/HSMServer/SensorApi"]
+  },
+  "send data": {
+    "Choose-a-Source": ["aicontext/features/api/overview.md", "src/server/HSMServer/Controllers/SensorsController.cs"],
+    "Access-Keys": ["src/server/HSMServer/Views/AccessKeys", "src/server/HSMServer/Controllers/AccessKeysController.cs", "src/server/HSMServer.Core/Model/AccessKeyModel.cs"],
+    "Windows-Agent": ["docs/hsm-agent.md", "src/agent/packaging", "src/agent/config.template.json", "aicontext/features/server/agent-download"],
+    "Linux-Probe": ["aicontext/features/integrations/linux-probe", "aicontext/features/server/linux-probe-download"],
+    "DotNet-Collector-Quick-Start": ["ReleaseNote.Collector.md", "src/collector/HSMDataCollector/Options/CollectorOptions.cs"],
+    "DotNet-Collector-Sensors": ["aicontext/features/collector/sensors", "aicontext/features/collector/default-sensors", "aicontext/features/collector/alerts", "src/collector/HSMDataCollector/Core/IDataCollector.cs", "src/collector/HSMDataCollector/PublicAPI", "src/collector/HSMDataCollector/Options/SensorOptions.cs"],
+    "DotNet-Collector-Lifecycle-and-Diagnostics": ["aicontext/features/collector/overview.md", "aicontext/features/collector/data-pipeline", "aicontext/features/collector/http-client", "aicontext/features/collector/error-handling", "src/collector/HSMDataCollector/Options"],
+    "Cpp-Collector": ["aicontext/features/integrations/native-collector", "src/native/collector/include", "src/native/collector/examples", "ports/hsm-collector", "docs/releasing-hsm-collector.md"],
+    "Table-Sensors": ["aicontext/features/collector/table-sensors", "aicontext/features/server/table-sensors", "aicontext/features/server/table-sensors-ui", "aicontext/features/server/table-feed-sensors"],
+    "Large-Files-and-Dumps": ["aicontext/features/collector/large-files", "aicontext/features/server/file-sensor-page", "aicontext/features/server/large-file-download", "aicontext/features/server/dump-password"],
+    "Sensor-Paths-Moves-and-Aliases": ["aicontext/features/server/sensor-move", "src/server/HSMServer/Views/Tree/_MoveSensorsModal.cshtml"]
+  },
+  "look at data": {
+    "Web-UI-Tour": ["src/server/HSMServer/Views/Shared/_Layout.cshtml", "src/server/HSMServer/Views/Tree", "src/server/HSMServer/Views/Home", "src/server/HSMServer/wwwroot/src/js/tree.js", "src/server/HSMServer/Filters/UserFilters", "src/server/HSMServer/Controllers/AlertsController.cs"],
+    "Dashboards": ["aicontext/features/server/dashboards", "src/server/HSMServer/Views/Dashboards", "src/server/HSMServer/Controllers/DashboardsController.cs"],
+    "Grafana": ["src/server/HSMServer/Controllers/GrafanaDatasources"],
+    "Export-History": ["src/server/HSMServer/Controllers/SensorHistoryController.cs", "src/server/HSMServer/Controllers/SensorsController.cs", "src/api/HSMSensorDataObjects/HistoryRequests"]
+  },
+  "alerts": {
+    "How-Alerts-Work": ["aicontext/features/server/alerts", "src/server/HSMServer.Core/Model/Policies"],
+    "Value-Rules": ["aicontext/features/server/alerts", "src/server/HSMServer.Core/Model/Policies", "src/server/HSMServer/Controllers/SensorPoliciesApiController.cs"],
+    "Silence-Rules": ["aicontext/features/server/alerts", "src/server/HSMServer/Controllers/ProductPoliciesApiController.cs", "src/server/HSMServer/Controllers/SensorPoliciesApiController.cs"],
+    "Alert-Templates": ["aicontext/features/server/alerts", "src/server/HSMServer.Core/PathTemplates", "src/server/HSMServer/Controllers/AlertTemplatesApiController.cs", "src/server/HSMServer/Views/AlertTemplates"],
+    "Alert-Schedules": ["src/server/HSMServer.Core/AlertSchedule", "src/server/HSMServer/Controllers/AlertSchedulesApiController.cs"],
+    "Mute": ["src/server/HSMServer/Controllers/SensorMuteApiController.cs", "src/server/HSMServer/Views/Tree/_IgnoreNotificationsModal.cshtml"],
+    "Alert-Cookbook": ["aicontext/features/server/alerts", "aicontext/features/collector/default-sensors"],
+    "Chats": ["aicontext/features/server/notifications", "src/server/HSMServer/Controllers/ChatsApiController.cs", "src/server/HSMServer/Controllers/TelegramBotApiController.cs", "src/server/HSMServer/Views/Notifications"]
+  },
+  "automate": {
+    "Connect-an-MCP-Client": ["aicontext/features/server/mcp"],
+    "API-Tokens": ["aicontext/features/server/api-tokens", "src/server/HSMServer/Views/Profile", "scripts/ask-secret.ps1", "scripts/ask-secret.sh"],
+    "Management-API-Guide": ["aicontext/features/server/management-api"],
+    "Agent-Recipes": ["aicontext/features/server/mcp", "aicontext/features/server/management-api"],
+    "Journal-and-Rollback": ["aicontext/features/server/journal", "src/server/HSMServer/Controllers/JournalApiController.cs"]
+  },
+  "reference": {
+    "Reference-Limits-and-Defaults": ["src/server/HSMServer/ServerConfiguration", "src/collector/HSMDataCollector/Options/CollectorOptions.cs", "aicontext/features/server/management-api"],
+    "Reference-Ports-and-Endpoints": ["docker-compose.yml", "caddy", "src/server/HSMServer/Program.cs"],
+    "Reference-Version-Compatibility": ["ReleaseNote.md", "ReleaseNote.Collector.md", "src/server/HSMServer/agent-release.txt", "src/server/HSMServer/probe-release.txt"],
+    "Reference-Glossary": ["aicontext/glossary.md"]
+  },
+  "contributors": {
+    "Contributing": ["aicontext/architecture/testing.md", "aicontext/README.md", "CLAUDE.md", ".github/workflows/server-build.yml", "scripts/local-docker-build.ps1"]
+  }
+}

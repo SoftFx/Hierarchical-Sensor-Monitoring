@@ -48,7 +48,9 @@ HSM (Hierarchical Sensor Monitoring) — система мониторинга �
     /features/server                 -> Server feature docs
     /features/api                    -> API specs and sensor data contracts
     /features/_TEMPLATE_feature.md   -> Template for adding feature docs
-  /wiki-git                          -> GitHub Wiki source
+  /docs/wiki                         -> New wiki source, published by scripts/publish-wiki.ps1 (docs/initiatives/wiki-rebuild.md)
+  /wiki-git                          -> Previous wiki source; its Home, _Sidebar, Access-keys, Alert-Schedules, Alert-Templates,
+                                        Configuration and Table-Sensors are replaced by the pages in docs/wiki: edit those there
   /wiki-draft                        -> Wiki drafts
 ```
 
