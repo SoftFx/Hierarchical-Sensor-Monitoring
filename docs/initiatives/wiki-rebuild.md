@@ -45,7 +45,7 @@ HSM up or works with it for a person.
    release. A fact that holds only from some version says so in the sentence where it matters.
 6. **The source lives in the repository** (`docs/wiki/`), goes through PRs and review, and is
    published to the GitHub wiki. Page files use GitHub wiki names (`Page-Name.md`) and wiki-style
-   links (`[text](Page-Name)`), so the folder can be pushed to the wiki as is.
+   links (the page name without `.md`), so the folder can be pushed to the wiki as is.
 7. **Written for AI agents first, people second:** meaning lives in text, never only in images;
    commands are complete and copyable; placeholders look the same everywhere (`<HSM_DOMAIN>`);
    steps only a person can do are marked **USER**; no hidden instructions.

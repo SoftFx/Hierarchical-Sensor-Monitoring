@@ -74,7 +74,7 @@ for f in "${FILES[@]}"; do
       echo "CASE-MISMATCH  $f  ->  $target"
       broken=$((broken + 1))
     fi
-  done < <(perl -ne 's/`[^`]*`//g; while (/\]\(([^)]+)\)/g) { print "$1\n"; }' "$f")
+  done < <(perl -ne 'while (/\]\(([^)]+)\)/g) { print "$1\n"; }' "$f")
 done
 
 echo ""

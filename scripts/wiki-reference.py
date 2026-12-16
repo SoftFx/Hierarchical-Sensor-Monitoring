@@ -233,6 +233,8 @@ def page_sensor_api(spec, types, statuses):
         params = [p for p in op.get("parameters", []) if p.get("in") == "query"]
         for p in params:
             out.append(f"- Query `{p['name']}`: {cell(p.get('description', '')) or type_of(spec, p.get('schema'))}")
+        if params:
+            out.append("")
         body = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
         if body:
             if body.get("type") == "array":
@@ -242,8 +244,6 @@ def page_sensor_api(spec, types, statuses):
                 rows = [(k, v) for k, v in props.items() if not v.get("deprecated") and not v.get("readOnly")]
                 if rows:
                     out += ["| Field | Type |", "|---|---|"] + [f"| `{k}` | {type_of(spec, v)} |" for k, v in rows] + [""]
-        if params:
-            out.append("")
     return "\n".join(out) + FOOTER
 
 
