@@ -10,6 +10,8 @@ param(
     [string[]]$Overwrite = @(),
     # Also delete pages published earlier from docs/wiki that are no longer in it.
     [switch]$Prune,
+    # Publish although the wiki was published from a commit that $Ref does not contain (a rollback).
+    [switch]$AllowOlder,
     # Commit and push. Without it the script only prints what it would do.
     [switch]$Apply
 )
@@ -30,6 +32,9 @@ param(
 #   as the same one and is renamed when it is replaced.
 # - A page is deleted only with -Prune, and only when it is owned, not edited by hand since, and
 #   no longer in docs/wiki.
+#
+# - The ref must contain the commit the wiki was last published from. Otherwise an outdated checkout
+#   would put older pages back; -AllowOlder does that on purpose.
 #
 # Pages are taken from a git ref, not from the working tree, so only committed (by default: merged)
 # content is published. Without -Apply nothing is pushed.
@@ -102,6 +107,18 @@ try {
         $owned = @((Read-Text $manifestPath) -split "`n" | Where-Object { $_ -and -not $_.StartsWith("#") })
     }
 
+    # The commit the wiki was last published from, and whether $Ref contains it.
+    $behind = ""
+    $lastSubject = [string](& git -C $wiki log -1 --format=%s --grep "^$CommitPrefix")
+    if ($lastSubject) {
+        $lastSha = $lastSubject.Substring($CommitPrefix.Length).Trim()
+        $known = & git rev-parse --verify --quiet "$lastSha^{commit}"
+        if ($known) { & git merge-base --is-ancestor $lastSha $sha }
+        if (-not $known -or $LASTEXITCODE -ne 0) {
+            $behind = "The wiki was last published from $lastSha, which $Ref ($sha) does not contain: publishing could put older pages back. Run 'git fetch origin' and use a newer ref, or add -AllowOlder to do it on purpose."
+        }
+    }
+
     # 3. The plan.
     $added = @(); $updated = @(); $unchanged = @(); $conflicts = @(); $taken = @()
     $pageNames = @($pages | ForEach-Object { $_.Name })
@@ -148,6 +165,11 @@ try {
     Write-Host "  other wiki pages, never touched: $($notOwned.Count)"
 
     if ($unknownOverwrite) { throw "-Overwrite names pages that are not in '$Source': $($unknownOverwrite -join ', ')" }
+    if ($behind -and -not $AllowOlder) {
+        Write-Host ""
+        Write-Host $behind -ForegroundColor Yellow
+        if ($Apply) { throw "Not published: $Ref is older than the wiki." }
+    }
     if ($conflicts) {
         Write-Host ""
         Write-Host "Conflicts: a person wrote these wiki pages, or edited or deleted them since the last publish:" -ForegroundColor Yellow
@@ -168,7 +190,7 @@ try {
     }
     if (-not $Apply) {
         Write-Host ""
-        Write-Host ("Dry run: nothing was pushed. " + $(if ($conflicts) { "Resolve the conflicts above first." } else { "Add -Apply to publish." }))
+        Write-Host ("Dry run: nothing was pushed. " + $(if ($conflicts -or ($behind -and -not $AllowOlder)) { "Resolve the problems above first." } else { "Add -Apply to publish." }))
         return
     }
 
@@ -178,7 +200,8 @@ try {
         Write-Text (Join-Path $wiki $name) (Read-Text (Join-Path $srcDir $name))
     }
     if ($Prune) { foreach ($name in $gone) { Remove-Item (Join-Path $wiki $name) } }
-    $newOwned = @($pageNames + @($owned | Where-Object { $pageNames -notcontains $_ -and -not ($Prune -and $gone -contains $_) })) | Sort-Object -Unique
+    # Only pages this script wrote: one that is identical but not ours stays somebody else's.
+    $newOwned = @($added + $updated + $taken + @($owned | Where-Object { -not ($Prune -and $gone -contains $_) })) | Sort-Object -Unique
     Write-Text $manifestPath ("# Pages published from $Source by scripts/publish-wiki.ps1; edit them there, not here.`n" + ($newOwned -join "`n") + "`n")
 
     Invoke-Git -C $wiki add -A

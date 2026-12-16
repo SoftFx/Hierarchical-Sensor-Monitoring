@@ -253,7 +253,9 @@ The wiki is also edited by hand, so the script keeps a list of the pages it publ
   `-Overwrite`, and owned from then on;
 - a page is deleted only with `-Prune`, and only when it is owned, not edited in the wiki since, and
   no longer in `docs/wiki/`;
-- every other page of the wiki is never touched.
+- every other page of the wiki is never touched;
+- the ref must contain the commit the wiki was last published from, so that an outdated checkout does not
+  put older pages back; `-AllowOlder` does that on purpose.
 
 The first publish conflicts on seven pages written by hand: `Home`, `_Sidebar`, `Access-Keys` (there as
 `Access-keys`), `Alert-Schedules`, `Alert-Templates`, `Configuration` and `Table-Sensors`. Replacing them switches the wiki's entry page and menu to the new pages; the old pages stay reachable by their

@@ -246,7 +246,7 @@ def page_sensor_api(spec, statuses):
         body = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
         if body:
             if body.get("type") == "array":
-                out += [f"Body: a JSON array of values, each with its numeric `type`.", ""]
+                out += ["Body: a JSON array of values, each with its numeric `type`.", ""]
             else:
                 props, _ = properties(spec, body)
                 rows = [(k, v) for k, v in props.items() if not v.get("deprecated") and not v.get("readOnly")]
@@ -430,6 +430,27 @@ def check_fresh(settings):
                  f"Use the file of a fresh server. Keys with a value: {', '.join(filled)}")
 
 
+def defaults_in(page):
+    """The Default column of a settings page: {"Section.Key": default}."""
+    result, section = {}, ""
+    for line in page.splitlines():
+        if line.startswith("## "):
+            section = line[3:]
+        row = re.match(r"\| `([^`]+)` \| (.*?) \| ", line)
+        if row:
+            result[f"{section}.{row.group(1)}"] = row.group(2)
+    return result
+
+
+def warn_changed_defaults(old, new):
+    """check_fresh cannot see a configured server whose secrets are empty, so show every default that changes."""
+    old, new = defaults_in(old), defaults_in(new)
+    changed = [f"  {k}: {old[k]} -> {new[k]}" for k in new if k in old and old[k] != new[k]]
+    if changed:
+        print("Defaults that differ from the committed page. Make sure that the new server version changed them, and "
+              "that appsettings.json is not from a configured server:\n" + "\n".join(changed))
+
+
 def page_server_settings(settings):
     known = json.loads(SETTINGS.read_text(encoding="utf-8"))
     keys = dict(flatten(settings))
@@ -499,6 +520,8 @@ def main():
         if current == text:
             continue
         stale.append(name)
+        if name == "Reference-Server-Settings.md" and current:
+            warn_changed_defaults(current, text)
         if not args.check:
             target.write_text(text, encoding="utf-8", newline="\n")
     version = spec["info"]["version"]
