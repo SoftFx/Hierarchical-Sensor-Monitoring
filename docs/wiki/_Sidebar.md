@@ -27,6 +27,7 @@
 - [C++ Collector](Cpp-Collector)
 - [Table Sensors](Table-Sensors)
 - [Large Files and Dumps](Large-Files-and-Dumps)
+- [Product Logs](Product-Logs)
 - [Sensor Paths, Moves and Aliases](Sensor-Paths-Moves-and-Aliases)
 
 **Look at data**
