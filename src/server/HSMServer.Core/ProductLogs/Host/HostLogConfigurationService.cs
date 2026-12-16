@@ -24,7 +24,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // The key may not receive logs: blocked, expired, or without canSendLogs.
         Forbidden = 2,
 
-        // Nothing to send: the store is off or the product's logs are not in use.
+        // Nothing to send: the store is off or nobody set up the collection of the product's logs.
         NotFound = 3,
 
         // The configuration is refused now (a row or login cannot be read); the agent keeps the one it has.

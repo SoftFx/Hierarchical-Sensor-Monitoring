@@ -316,6 +316,30 @@ test.describe('Product logs page: a product without a type on "Logs of a type"',
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
+  // #2118, 2026-12-16: a product whose type and sources were removed, its old lines still in the store (their name makes
+  // its logs "in use"), gets no configuration. A local server has no log store, so the Hosts answer is the one a server
+  // with a store gives then (HostLogConfigurationServiceTests.CollectsLogs).
+  test('A product whose collection nobody set up says that nothing is sent', async ({ adminPage: page }) => {
+    const reason = "The collection of the product's logs is not set up: it has no product type, source, module folder or log name added by an administrator.";
+    await page.route(url => url.pathname === '/ProductLogs/Hosts', async route => {
+      const response = await route.fetch();
+      const hosts = await response.json();
+      hosts.hosts = [];
+      hosts.shippingHosts = [];
+      hosts.platforms = ['linux', 'windows'].map(platform => ({ platform, state: 'nothingToSend', reason, version: null, sources: [], deliveries: [] }));
+      await route.fulfill({ response, json: hosts });
+    });
+
+    await page.goto('/ProductLogs?tab=modules');
+    await page.locator('#plModProductSelect').selectOption(productId);
+    const root = page.locator('#plModSourceRows tr[data-pl-source="convention:root"]');
+    await expect(root.locator('.pl-state')).toHaveText('Not sent');
+    await expect(root.locator('.pl-state')).toHaveAttribute('title', reason);
+    await expect(root).not.toContainText('Read');
+    await expect(page.locator('.card', { has: page.locator('#plModHosts') }).last()).toContainText("No agent ships this product's logs yet.");
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
   // Codex review, finding 5: the card of a removed source keeps no hidden field to take the error of the source that has
   // its place in the list now.
   test('After a category is removed, the error of the remaining one is said, not put on a hidden field', async ({ adminPage: page }) => {
