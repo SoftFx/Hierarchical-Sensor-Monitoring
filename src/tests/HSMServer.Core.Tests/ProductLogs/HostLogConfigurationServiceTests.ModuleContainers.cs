@@ -144,6 +144,40 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(HostConfigurationSchema.Check(newer.Configuration));
         }
 
+        // The agent of another product asks for this product's configuration (?as=additional) with the version it states.
+        // The Linux agent 0.18.18 stated none there, so a product with module containers alone got 404 and no host read
+        // them. The version is the one the probe of this repository sends (its Cargo version, CARGO_PKG_VERSION).
+        [Fact]
+        public async Task TheAdditionalAnswer_HasTheModuleContainers_ForTheVersionTheProbeStates()
+        {
+            var (logs, hosts) = CreateServices();
+            var type = CreateType(logs);
+            Assert.True(logs.SetTypeModules(type,
+                [new LogTypeModule { Name = "api", Kinds = [new LogTypeKind { Name = "out", ReadsFrom = LogKindReadsFrom.Container }] }], [], null, Admin).Success);
+
+            var product = await AddProductAsync(logs, type);
+            Assert.True(logs.SetModuleFolders(product.Id, [], Admin, containers: [new LogModuleContainer { Module = "api", Name = "shop-api" }]).Success);
+            var key = AddKey(product, LogKey);
+
+            var cargo = File.ReadAllText(Path.Combine(HostConfigurationComposerTests.RepositoryRoot(), "src", "probe-linux", "Cargo.toml"));
+            var probeVersion = System.Text.RegularExpressions.Regex.Match(cargo, "(?m)^version = \"([^\"]+)\"").Groups[1].Value;
+
+            Assert.IsType<Microsoft.AspNetCore.Mvc.NotFoundObjectResult>(AgentController(key).GetLogConfiguration(hosts, "linux", "additional"));
+
+            var content = Assert.IsType<Microsoft.AspNetCore.Mvc.ContentResult>(AgentController(key, probeVersion).GetLogConfiguration(hosts, "linux", "additional"));
+            var json = System.Text.Json.Nodes.JsonNode.Parse(content.Content)!.AsObject();
+            var tag = HostNaming.Additional(product.Id).Tag;
+
+            Assert.Contains(json["files"]!.AsArray(), f => ((string)f["name"]).StartsWith($"{tag}-source-container-api", StringComparison.Ordinal));
+
+            // knownSources comes with the version: every source the host may have read before and does not run now (the
+            // conventional root) is named, so the agent keeps its read positions.
+            var older = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional);
+            var known = json["knownSources"]!.AsArray().Select(id => (string)id).ToList();
+            Assert.NotEmpty(older.Sources);
+            Assert.All(older.Sources, s => Assert.Contains(s.ComponentId, known));
+        }
+
         // A downgrade from 0.18.18 to 0.18.17 (review of eaed43ccc, finding 5): the host applied the older configuration
         // (its knownSources version) and its sensor of the module's container source is still recent. On a host that runs a
         // configuration only that configuration's sources are its own: the module's source is not, so the module shows

@@ -979,6 +979,8 @@ Modules:
     has no spec in `applied.json`: while its new version is refused it stays exactly as it is, with
     the names 0.18.17 left out of it. A package built by CI is `0.18.18~ci…` for `dpkg`, but the
     agent in it says `0.18.18` and is served as that version.
+  - *The other products' containers need 0.18.19.* 0.18.18 stated no `X-Agent-Version` when it
+    fetched another product's configuration, so it got module containers for its own product only.
   - *Rollback.* Agent back to 0.18.17: its helper refuses the container files handed over to 0.18.18
     (unknown fields) until the agent has fetched the configuration without module containers, in its
     next round; then the product's other container sources read them, if one names them. It ignores
