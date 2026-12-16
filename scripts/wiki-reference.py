@@ -438,7 +438,8 @@ def page_server_settings(settings):
     sections_missing = [s for s in settings if s not in known["sections"]]
     if missing or stale or sections_missing:
         sys.exit("scripts/wiki-reference/settings.json is out of date.\n"
-                 + (f"  keys without a description: {', '.join(missing)}\n" if missing else "")
+                 + (f"  keys without a description: {', '.join(missing)}\n"
+                    "  (a key that holds a secret or a value of one installation also goes into 'private')\n" if missing else "")
                  + (f"  descriptions of keys the server no longer has: {', '.join(stale)}\n" if stale else "")
                  + (f"  sections without a description: {', '.join(sections_missing)}\n" if sections_missing else ""))
     out = ["# Server settings reference", "",

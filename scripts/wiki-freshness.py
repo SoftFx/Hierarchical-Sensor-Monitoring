@@ -87,7 +87,7 @@ def main():
             print(f"The map is complete: {len(pages)} pages, {len(generated_pages())} more are generated.")
         return 1 if problems else 0
 
-    fresh = []
+    changed, fresh = [], []
     for page, paths in pages.items():
         if not paths:  # reported by check(); git log without a path would list every commit
             continue
@@ -95,10 +95,11 @@ def main():
         if not log:
             fresh.append(page)
             continue
+        changed.append(page)
         print(f"\n{page}  ({len(log)} commits)")
         for line in log:
             print(f"  {line}")
-    print(f"\n{len(pages) - len(fresh)} pages to look at, {len(fresh)} unchanged: {', '.join(fresh) or 'none'}")
+    print(f"\n{len(changed)} pages to look at, {len(fresh)} unchanged: {', '.join(fresh) or 'none'}")
     print("Also run scripts/wiki-reference.py against the new server for the generated pages.")
     return 1 if problems else 0
 
