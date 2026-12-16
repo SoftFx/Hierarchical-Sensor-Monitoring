@@ -64,7 +64,7 @@ Both collectors must behave the same. A change of what a collector does comes wi
 ## Change this wiki
 
 The pages are in `docs/wiki` of the repository and are published from there. Send changes as a pull
-request: an edit made on GitHub's wiki page is lost with the next publish.
+request: an edit made on GitHub's wiki page does not reach the repository and is replaced in the end.
 
 - A page whose last line says that it is generated is written by `scripts/wiki-reference.py`. Change the
   script or the source, not the page.

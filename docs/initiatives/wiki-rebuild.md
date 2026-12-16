@@ -247,20 +247,22 @@ merged pages) to the GitHub wiki. Without `-Apply` it only prints the plan.
 The wiki is also edited by hand, so the script keeps a list of the pages it published
 (`.docs-wiki-pages` in the wiki repository) and touches only those:
 
-- a page it owns is updated freely;
+- a page it owns is updated freely, unless somebody edited it in the wiki since the last publish: that is
+  a conflict too, and the edit goes into `docs/wiki/` first;
 - a page that exists but is not owned, and differs, is a conflict: it is replaced only when named in
   `-Overwrite`, and owned from then on;
-- a page is deleted only with `-Prune`, and only when it is owned and no longer in `docs/wiki/`;
+- a page is deleted only with `-Prune`, and only when it is owned, not edited in the wiki since, and
+  no longer in `docs/wiki/`;
 - every other page of the wiki is never touched.
 
-The first publish conflicts on `Home.md` and `_Sidebar.md`, which are edited by hand today. Replacing
-them switches the wiki's entry page and menu to the new pages; the old pages stay reachable by their
+The first publish conflicts on seven pages written by hand: `Home`, `_Sidebar`, `Access-Keys` (there as
+`Access-keys`), `Alert-Schedules`, `Alert-Templates`, `Configuration` and `Table-Sensors`. Replacing them switches the wiki's entry page and menu to the new pages; the old pages stay reachable by their
 names. That is the "retire the old pages" step and is agreed with the wiki's maintainers first.
 
 ```powershell
 ./scripts/publish-wiki.ps1                                      # dry run of what is merged
-./scripts/publish-wiki.ps1 -Apply                               # publish new and owned pages
-./scripts/publish-wiki.ps1 -Overwrite Home.md,_Sidebar.md -Apply  # also take over the entry page and menu
+./scripts/publish-wiki.ps1 -Overwrite <pages> -Apply            # publish, replacing the named conflicts
+./scripts/publish-wiki.ps1 -Apply                               # later: publish new and owned pages
 ```
 
 Pushing needs write access to the repository (the wiki shares it).

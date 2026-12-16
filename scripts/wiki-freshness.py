@@ -56,6 +56,8 @@ def check(pages, ref):
         problems.append(f"{page}: in the map, but there is no such page")
     for page in sorted(pages.keys() & generated):
         problems.append(f"{page}: is generated, remove it from the map")
+    for page in sorted(page for page, paths in pages.items() if not paths):
+        problems.append(f"{page}: has no sources in the map, add what it describes")
     for path in sorted({path for paths in pages.values() for path in paths}):
         if not git("ls-tree", "--name-only", ref, "--", path).strip():
             users = ", ".join(sorted(page for page, paths in pages.items() if path in paths))
@@ -87,6 +89,8 @@ def main():
 
     fresh = []
     for page, paths in pages.items():
+        if not paths:  # reported by check(); git log without a path would list every commit
+            continue
         log = git("log", "--no-merges", "--format=%h %s", f"{args.since}..{args.to}", "--", *paths).splitlines()
         if not log:
             fresh.append(page)

@@ -204,8 +204,16 @@ def check_known(members, known, what):
         sys.exit(f"New {what} in the code, describe them in scripts/wiki-reference.py: {', '.join(missing)}")
 
 
-def page_sensor_api(spec, types, statuses):
+def check_endpoints(ops):
+    existing = {path.rsplit("/", 1)[-1].lower() for path, _, _ in ops}
+    missing = [endpoint for _, endpoint, _ in TYPE_INFO.values() if endpoint and endpoint.lower() not in existing]
+    if missing:
+        sys.exit(f"The server has no such Sensor API endpoints, correct TYPE_INFO in scripts/wiki-reference.py: {', '.join(missing)}")
+
+
+def page_sensor_api(spec, statuses):
     ops = [(p, m, o) for p, item in spec["paths"].items() for m, o in item.items() if "Sensors" in o.get("tags", [])]
+    check_endpoints(ops)
     out = ["# Sensor API reference", "",
            "Sources send values to HSM through the Sensor API. Every request goes to "
            "`https://<HSM_DOMAIN>/api/sensors/<endpoint>` with the access key of a product in the `Key` header; "
@@ -461,7 +469,7 @@ def main():
     types = read_enum("src/api/HSMSensorDataObjects/SensorType.cs", "SensorType")
     statuses = read_enum("src/api/HSMSensorDataObjects/SensorStatus.cs", "SensorStatus")
     pages = {
-        "Reference-Sensor-API.md": page_sensor_api(spec, types, statuses),
+        "Reference-Sensor-API.md": page_sensor_api(spec, statuses),
         "Reference-Management-API.md": page_management_api(spec),
         "Reference-MCP-Tools.md": page_mcp_tools(tools),
         "Reference-Sensor-Types-and-Statuses.md": page_sensor_types(types, statuses),

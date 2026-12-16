@@ -6,7 +6,7 @@ param(
     [string]$Source = "docs/wiki",
     # The GitHub wiki repository.
     [string]$WikiUrl = "https://github.com/SoftFx/Hierarchical-Sensor-Monitoring.wiki.git",
-    # Existing wiki pages, not yet published from docs/wiki, that may be replaced (e.g. Home.md).
+    # Conflicting wiki pages (see below) that may be replaced, e.g. Home.md.
     [string[]]$Overwrite = @(),
     # Also delete pages published earlier from docs/wiki that are no longer in it.
     [switch]$Prune,
@@ -16,15 +16,18 @@ param(
 
 # Publishes docs/wiki/ to the GitHub wiki.
 #
-# The wiki is also edited by hand, so the script never touches a page it does not own:
+# The wiki is also edited by hand, so the script never silently replaces what a person wrote there:
 # - It owns the pages listed in .docs-wiki-pages in the wiki repository, which it writes on every
-#   publish. Those pages are updated freely.
+#   publish. Those pages are updated freely, unless the last commit on the page in the wiki is not one
+#   of this script: then somebody edited it there, and it is a conflict too. Bring the edit into
+#   docs/wiki first, then name the page in -Overwrite.
 # - A page that exists in the wiki but is not owned (for example Home.md written by hand) is a
-#   conflict. It is replaced only when named in -Overwrite; from then on it is owned.
+#   conflict. A conflict is replaced only when named in -Overwrite; from then on the page is owned.
 # - GitHub treats page names that differ only in case (Access-keys, Access-Keys) as one page, and shows
 #   a page in a subfolder under its file name alone (sub/Concepts.md is Concepts). Such a page counts
 #   as the same one and is renamed when it is replaced.
-# - A page is deleted only with -Prune, and only when it is owned and no longer in docs/wiki.
+# - A page is deleted only with -Prune, and only when it is owned, not edited by hand since, and
+#   no longer in docs/wiki.
 #
 # Pages are taken from a git ref, not from the working tree, so only committed (by default: merged)
 # content is published. Without -Apply nothing is pushed.
@@ -36,6 +39,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Manifest = ".docs-wiki-pages"
+# The subject of every publish commit starts with this; it is how later runs recognise their own work.
+$CommitPrefix = "Publish $Source from "
 
 function Invoke-Git {
     # A plain function, so that git options such as -o and -C reach git instead of PowerShell.
@@ -50,6 +55,12 @@ function Read-Text([string]$path) {
 
 function Write-Text([string]$path, [string]$text) {
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Test-EditedByHand([string]$path) {
+    # True when the last change of this wiki page was not made by this script.
+    $subject = [string](& git -C $wiki log -1 --format=%s -- $path)
+    return -not $subject.StartsWith($CommitPrefix)
 }
 
 $repoRoot = & git rev-parse --show-toplevel
@@ -105,11 +116,13 @@ try {
         if (-not $current.ContainsKey($page.Name)) { $added += $page.Name; continue }
         $target = Join-Path $wiki $current[$page.Name]
         if ($current[$page.Name] -ceq $page.Name -and (Read-Text $target) -ceq (Read-Text $page.FullName)) { $unchanged += $page.Name; continue }
-        if ($owned -contains $page.Name) { $updated += $page.Name; continue }
+        if ($owned -contains $page.Name -and -not (Test-EditedByHand $current[$page.Name])) { $updated += $page.Name; continue }
         if ($Overwrite -contains $page.Name) { $taken += $page.Name; continue }
         $conflicts += $page.Name
     }
     $gone = @($owned | Where-Object { $pageNames -notcontains $_ -and (Test-Path (Join-Path $wiki $_)) })
+    $goneEdited = @($gone | Where-Object { Test-EditedByHand $_ })
+    $gone = @($gone | Where-Object { $goneEdited -notcontains $_ })
     $unknownOverwrite = @($Overwrite | Where-Object { $pageNames -notcontains $_ })
 
     Write-Host "Publishing $Source at $Ref ($sha) to $WikiUrl"
@@ -121,13 +134,14 @@ try {
         $verb = if ($Prune) { "deleted (-Prune):     " } else { "no longer in source:  " }
         Write-Host ("  " + $verb + "  " + ($gone -join ', ') + $(if ($Prune) { '' } else { ' (kept; -Prune deletes them)' }))
     }
+    if ($goneEdited) { Write-Host ("  no longer in source, but edited in the wiki; kept, delete by hand: " + ($goneEdited -join ', ')) }
     $notOwned = @($wikiPages | Where-Object { $pageNames -notcontains $_.Name -and $owned -notcontains $_.Name })
     Write-Host "  other wiki pages, never touched: $($notOwned.Count)"
 
     if ($unknownOverwrite) { throw "-Overwrite names pages that are not in '$Source': $($unknownOverwrite -join ', ')" }
     if ($conflicts) {
         Write-Host ""
-        Write-Host "Conflicts: these pages exist in the wiki, were not published from $Source, and differ:" -ForegroundColor Yellow
+        Write-Host "Conflicts: these wiki pages differ, and a person wrote them or edited them since the last publish:" -ForegroundColor Yellow
         foreach ($name in $conflicts) {
             $last = (& git -C $wiki log -1 --format="%an, %ad" --date=short -- $current[$name]).Trim()
             $now = if ($current[$name] -cne $name) { ", there as $($current[$name])" } else { '' }
@@ -157,7 +171,7 @@ try {
     Write-Text $manifestPath ("# Pages published from $Source by scripts/publish-wiki.ps1; edit them there, not here.`n" + ($newOwned -join "`n") + "`n")
 
     Invoke-Git -C $wiki add -A
-    Invoke-Git -C $wiki commit --quiet -m "Publish $Source from $sha"
+    Invoke-Git -C $wiki commit --quiet -m ($CommitPrefix + $sha)
     Invoke-Git -C $wiki push --quiet origin HEAD
     Write-Host "Published: $Source at $sha."
 }
