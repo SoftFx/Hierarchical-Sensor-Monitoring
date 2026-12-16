@@ -395,7 +395,14 @@ pub fn source_states(
         }
     }
     for source in sources {
-        raise(&source.id, SourceState::Ok, None);
+        match applied {
+            Some(report) if !report.sources.contains_key(&source.id) => raise(
+                &source.id,
+                SourceState::NotApplied,
+                Some("no longer configured, but still read".into()),
+            ),
+            _ => raise(&source.id, SourceState::Ok, None),
+        }
         if let Some(why) = source.deletion_blockers.first() {
             raise(&source.id, SourceState::DeletionOff, Some(why.clone()));
         } else if let Some(why) = survey.deletion_off.get(&source.id) {

@@ -306,9 +306,21 @@ impl InEffect {
     }
 
     /// The files of a held product's configuration are not in effect as sent: the report says so,
-    /// its sources included.
+    /// and its sources are the ones sent.
     fn mark_held(&self, report: &mut ApplyReport) {
-        for (configuration, why, _) in self.additional_held.values() {
+        let of = |name: &str, tag: &str| additional::tag_of_name(name) == Some(tag);
+        for (tag, (configuration, why, _)) in &self.additional_held {
+            report.sources.retain(|id, _| !of(id, tag));
+            for (name, outcome) in &mut report.files {
+                if let (true, FileOutcome::Applied { version }) = (of(name, tag), &*outcome) {
+                    if !configuration.files.iter().any(|file| file.name == *name) {
+                        *outcome = FileOutcome::RemovalRefused {
+                            version: version.clone(),
+                            reason: why.clone(),
+                        };
+                    }
+                }
+            }
             for file in &configuration.files {
                 let kept = match report.files.get(&file.name) {
                     Some(FileOutcome::Applied { version }) if *version == file.version => continue,

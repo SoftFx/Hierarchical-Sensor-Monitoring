@@ -593,6 +593,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         products
     }
 
+    fn save_applied(&self, state: &AppliedState) -> Result<(), String> {
+        let path = self.layout.applied_file();
+        let text = serde_json::to_string_pretty(state).unwrap_or_default();
+        self.layout
+            .write_private(&path, text.as_bytes())
+            .map_err(|error| io_error("write", &path, error))
+    }
+
     fn secrets_in_effect(&self) -> Option<Secrets> {
         let bytes = fs::read(self.layout.secrets_file()).ok()?;
         serde_json::from_slice(&bytes).ok().map(Secrets)
@@ -1009,10 +1017,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             // Vector is stopped and some readers are gone: what is left reads all it may.
             self.write_set(&current, &plain, None)?;
             current.clone_from(&plain);
+            applied.files.retain(|name, _| plain.contains_key(name));
             applied.specs.retain(|name, _| plain.contains_key(name));
             for spec in applied.specs.values_mut() {
                 *spec = claims::as_sent(spec);
             }
+            self.save_applied(&applied)?;
         }
 
         // Staging: the base pointing at the staged logins, the logins, the set in effect.
@@ -1210,17 +1220,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         if !secrets_ok {
             state.specs.clone_from(&applied.specs);
         }
-        let save_state = |state: &AppliedState| {
-            layout
-                .write_private(
-                    &layout.applied_file(),
-                    serde_json::to_string_pretty(state)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .map_err(|error| io_error("write", &layout.applied_file(), error))
-        };
-        save_state(&state)?;
+        self.save_applied(&state)?;
 
         // Vector.
         let should_run = !candidate.is_empty();
@@ -1283,7 +1283,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                             .collect();
                         state.specs.clone_from(&applied.specs);
                         state.version.clone_from(&applied.version);
-                        save_state(&state)?;
+                        self.save_applied(&state)?;
                         if down {
                             self.metrics.forget();
                             self.service.restart()?;
@@ -1366,25 +1366,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // Nothing of the rounds an apply may have run before it judged the folder stands.
         report.pruned.clear();
         report.secrets = held.secrets_changed.then_some(Err(reason));
-        if !held.disallowed.is_empty() {
-            let state = AppliedState {
-                version: held.applied.version.clone(),
-                files: held
-                    .current
-                    .keys()
-                    .map(|name| (name.clone(), version_of(name).unwrap_or_default()))
-                    .collect(),
-                specs: held.applied.specs.clone(),
-            };
-            self.layout
-                .write_private(
-                    &self.layout.applied_file(),
-                    serde_json::to_string_pretty(&state)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .map_err(|error| io_error("write", &self.layout.applied_file(), error))?;
-        }
         report.vector = if trusted && held.stopped_for_policy && !held.current.is_empty() {
             // What Vector would load at a start: the live base, the files left, the folder.
             if self.live_set_loads(held.current) {

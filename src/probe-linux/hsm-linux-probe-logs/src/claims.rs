@@ -220,7 +220,7 @@ pub fn of_text(text: &str) -> Value {
 }
 
 /// How strongly a source keeps `name`, the strongest first (see the module); conventions last.
-fn strength<'a>(source: &'a Source, index: usize) -> (u8, &'a str, &'a str, &'a str) {
+fn strength(source: &Source, index: usize) -> (u8, &str, &str, &str) {
     let tag = source.product.as_deref().unwrap_or("");
     match &source.spec.module {
         Some(module) => (

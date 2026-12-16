@@ -454,8 +454,9 @@ ids); since 0.18.18 a `docker_logs` source may carry `startPattern` (rendered as
 below), `module` (a module source: `product` a lower-case GUID, 1 to 256 `containers`, each a valid
 container name once, `prefix`, `enteredAt` as `YYYY-MM-DDTHH:MM:SS.fffffffZ`, the names exactly those
 of `includeContainers`) and `leaveOut` (at most 256 names in all, each entry a source id other than its own with at
-least one valid name): both are read by the claims (below) and rendered as nothing of their own; the
-server never sends `excludeContainerNames`, which the claims write (a valid name each, at most 256); `auth` is `basic {user, password}` or `bearer {token}`, each
+least one valid name): both are read by the claims (below) and rendered as nothing of their own.
+`leftOut` (`{container: {name, prefix}, to: "<source id>"}`, at most 256 exact names) is the
+helper's own: what the claims leave out; the server never sends it; `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
@@ -676,7 +677,12 @@ Modules:
   the group and mode of its folders only when they differ (before 0.18.10 every pass did, and the
   `chmod` of `config` made Vector reload; with a broken `local` file that reload was refused, and the
   next apply took the refusal for its own, CI run 48289393927).
-  `applied.json` records what is in effect; an incomplete apply is retried every 5 min.
+  `applied.json` records what is in effect, with the spec of each file (0.18.18); an incomplete apply
+  is retried every 5 min. Since 0.18.18 files that are no longer sent go together when they can
+  (two products removed at once), a handover that is missing or unreadable when the helper starts
+  leaves what `applied.json` says is in effect (the own product's and the others'), and a product
+  left out for a moment, while the helper looks for the one Vector does not run with, keeps its
+  read positions.
   **Read positions of a source that is gone** (#2102, since 0.18.3; `apply::remove_stale_checkpoints`):
   after an apply that Vector runs (started, reloaded, restarted, stopped or unchanged; never after
   a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect, nor in the
@@ -878,93 +884,79 @@ Modules:
     file that cannot be read or written is a problem; one that does not parse is written anew at
     once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
     narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
-  - *One container, two products (#2118, 0.18.17; first listed, 0.18.18).* On a host whose agent
-    ships several products (part 6c) the server composes each product alone, so a container two
-    products' `docker_logs` sources name would be read twice. `claims::resolve_with`, run by
-    `additional::merge_with` on the own configuration with the other products beside it, reads it
-    once, in two steps (the module doc of `claims.rs` is the full rule set):
-    1. *Between products*, each product taken whole (its `leaveOut` plays no part). A containers
-       convention (`src-containers`, `<tag>-src-containers`) leaves out what another product's
-       explicit source names, silently; two conventions both read (`read twice`, below). Of two **module sources**
-       (0.18.18: a source with `module`, the server's source of a product's module) the product
-       that listed the container **first** reads (the earlier `enteredAt`, of two equal times the
-       lower product id; the agent's own product has no priority), the other is `notRead` with
-       `read by product <name>, which listed it first: …`. A module source reads before another
-       product's non-module explicit source (`read by product <name>, whose module lists it: …`).
-       Of two non-module explicit sources the own product reads, then the others by tag (the first
-       8 hex digits of the product's id), the other `notRead` with `read by product <name>: …`
-       (`the agent's own product` for the own one). The yielding source's state is `error`,
-       counted in `Not read`.
-    2. *Within each product*: a source's `leaveOut` (server 3.46.21: the names a module source of
-       the same product reads, per module source by component id) is applied only while that
-       module source is **applied on the host**: its file is not refused by the host's policy
-       (checked before the merge, `schema::render`) nor by Vector (below). A `leaveOut` naming
-       another product's source, or a source that is not a module source, is ignored.
-    *Names.* A module source names each container exactly (`prefix: false`) or by a prefix; every
-    other `includeContainers` entry is a prefix, as Vector matches it. Two prefixes meet when one
-    begins with the other (the longer is what both name); an exact name and a prefix when the name
-    starts with it (the exact name); two exact names when equal. A prefix is left out through
-    `excludeContainers`, an exact name through `excludeContainerNames`, which the helper renders as
-    a guard at the top of the remap that reads the source (`if includes([…],
-    replace(string(.container_name) ?? "", r'^/', "")) { abort }`; the source needs exactly one
-    such remap, with `dropOnAbort` true and `rerouteDropped` false, and no sink reading it directly), so a convention reading
-    `shop-` that yields the exact `shop-api` keeps `shop-api-admin`. The guard is not counted in
-    the 64 KiB VRL limit. A source narrowed by images or labels takes none. A source whose own
-    excludes cut into the names (`app-` but `app-worker-x` against `app-worker-`) yields them all
-    instead, to a convention too: it leaves out `app-worker-` and is `notRead` naming the other
-    product, which reads all of `app-worker-*`; when the other does not read them whole either
-    (narrowed, or its own excludes cut in), both read them. The decision is the same on a
-    configuration it already decided, so the status is read off the configuration in effect
-    (`InEffect::claims_not_read`, `InEffect::claims_read_twice`). One product alone is unchanged
-    except for its `leaveOut`. Not covered: folders, journal units.
-    *Read twice rather than by nobody (0.18.18).* Where leaving a container out could lose it, or is
-    not possible, both sources read it, and the source state `read twice` says so with the
-    container, the other product and why; each is also in the status's `problems` (the helper's
-    journal). The cases:
-    - two conventions, or a source narrowed by images or labels, or two sources that each read a
-      part only: said on both sources;
-    - a source leaves out at most 256 exact names (`excludeContainerNames`'s limit); past them it
-      keeps reading the rest;
-    - a source whose file the claims would make refused (the exact name has no remap to be dropped
-      in) stays as the server sent it;
-    - a module source of a server before 3.46.21 (`src-container-…-<8 hex>` without `module`) does
-      not say which names are exact: it takes nothing;
-    - a container source's file **Vector refuses** (`InEffect::note_refused_containers`; every
-      `docker_logs` file, not only a module's): with no version kept it reads nothing, so it takes
-      nothing and the helper merges and applies once more without it; with a version kept the
-      claims see that version, as last applied and with what they left out of it then, and cannot
-      change it: what it should leave out it reads too. After a restart of the helper the kept
-      version is not known: the source counts as not applied and says that its containers may be
-      read by other sources too.
-    In a source's state the worst wins, `error` and `not applied` before `read twice`, and the
-    double read is then written after their reason (`…; read twice: …`). Of many containers the
-    detail names what fits in a comment (1024 characters) and counts the rest (`; and N more`).
-    *Per-source report (0.18.18).* The probe posts `Product logs/Sources/<id>` for the own
-    product's sources, then for each additional product's `docker_logs` sources (the tagged ids,
-    `status.additional_containers`), so the server shows whether a product's module containers
-    are read on a host another product's agent ships them from. `read twice` is a state of the
-    Linux agent only (`sensors::HostNames::containers`): the Windows agent takes no `docker_logs`,
-    and its sensor table (`tests/contracts/product-logs/sensors.json`) does not name it.
-    *The 100 sensors.* At most `sensors::MAX_SOURCES` = 100 sources have a sensor
-    (`sensors::within_budget`): the own product's first, then the other products'. A source that is
-    gone gives its place up, an own one that comes later displaces another product's. The sources
-    left out are named in the probe's log (WARN, on a change) and in the comment of
-    `Configuration`, after the `local` folder's line: `N of this host's log sources have no state
-    sensor (at most 100, the agent's own product first): <five ids> and M more.`
-    *Upgrade.* Server first or agent first, no step on the host and no file to migrate; nothing is
-    lost in between. Server 3.46.21 with an agent up to 0.18.17: that agent gets the configuration
-    without module containers, byte for byte the one before (the server's gate), and the modules say
-    `needs agent`. Agent 0.18.18 with a server 3.46.19 or 3.46.20: it gets the module container
-    sources without `module`; they take nothing from another product's sources and nothing is
-    divided by "first listed", so a container of two products may be read twice, which the state
-    says. Agent 0.18.18 with an older server: no module containers, as before. Two agents on one
-    host do not see each other's sources: the claims hold inside one agent. A package built by CI is
-    `0.18.18~ci…` for `dpkg`, but the agent in it says `0.18.18` and is served as that version.
-    *Rollback.* Agent back to 0.18.17: its helper refuses the container files handed over to 0.18.18
+  - *One container, two products (#2118; 0.18.17, simplified in 0.18.18).* The server composes each
+    product alone, so on a host whose agent ships several products (part 6c) a container two
+    `docker_logs` sources name would be read twice. `claims::decide` writes into each such source
+    what it leaves out for another one (`leftOut`), inside the one apply and before anything is in
+    place:
+    1. *Only clean products share.* A product is clean when every file sent for it will be in effect
+       in the version sent, its pipeline included: nothing refused (by the checks, the policy or
+       Vector), kept, or not removed. Any other product takes no container from anybody and leaves
+       none to anybody, its own `leaveOut` included: its sources read what they were sent to read,
+       possibly twice. The applier decides as if every product were clean, stages and validates,
+       and when a product proves not to be, decides again without it and stages again. Nothing is
+       written before that ends, so Vector never runs with a container left out whose reader is not
+       in effect.
+    2. *Between products* the strongest source that names a container reads it: a module source
+       (`module`, server 3.46.21) before any other, of two the one that listed it first (the
+       earlier `enteredAt`, then the lower product id); then the other sources, the agent's own
+       product's first, then by tag. A containers convention (`src-containers`,
+       `<tag>-src-containers`) takes nothing, and neither does a source that does not read all of
+       its containers: one with `includeImages`, `includeLabels`, any `excludeContainers` entry
+       (a held container's id too), or a drop (`abort`) in the remap of a source that is no
+       module's.
+    3. *Within a product* a source leaves out the names of its `leaveOut` that the module source
+       listed there lists; a name it does not list is ignored.
+    4. A source that would leave out more than 256 exact names leaves out none of them, nor
+       anything else.
+
+    A module source names a container exactly or by a prefix, any other source by prefixes, as
+    Vector matches them. A prefix is left out through `exclude_containers`, an exact name through a
+    guard at the top of the remap that reads the source (`if includes([…],
+    replace(string(.container_name) ?? "", r'^/', "")) { abort }`), so a source reading `shop-`
+    that leaves out `shop-api` keeps `shop-api-admin`. The source then needs exactly one such
+    remap, with `dropOnAbort` true and `rerouteDropped` false, and no sink reading it directly;
+    without it the file is refused, so the product is not clean and reads everything.
+    The guard is not counted in the 64 KiB VRL limit. Not covered: folders, journal units, two
+    agents on one host.
+
+    *A file that stays* because its new version is refused is rendered again from its spec without
+    what it left out (`applied.json` keeps the spec of every file in effect, `specs`), so it never
+    leaves a container out for a reader that is gone, also after a restart of the helper.
+
+    *What is said* is worked out after the apply, from the files in effect (`claims::said`): two
+    sources that can read one container, neither leaving it out, both say `read twice` with the
+    name and the other source's product; a source that leaves a container to another product
+    (a convention excepted) is `notRead`, so its state is `error`: `read by product <name>, which
+    listed it first: …` (two module sources), `…, whose module lists it: …`, or `read by product
+    <name>: …`. Over-reporting is possible when images or labels keep two sources apart.
+  - *A source is `ok` only* when its file is in effect in the version sent, so are its product's
+    other files that carry no source (the pipeline), and Vector runs with them (0.18.18). A source
+    without an outcome, or of a product left out, is `not applied`. The worst state wins; the
+    detail names first what is read twice, then what is not read, then the reason of the state.
+  - *Per-source sensors (0.18.18).* The probe posts `Product logs/Sources/<id>` for the own
+    product's sources, then for every source of the other products (the tagged ids), so the server
+    shows each product what this host does with its sources. The Windows agent posts its own
+    product's only, has no `read twice`, and its sensor table
+    (`tests/contracts/product-logs/sensors.json`) names neither. At most `sensors::MAX_SOURCES` =
+    100 sources have a sensor, the own product's first (`sensors::within_budget`); a source that is
+    gone gives its place up, though its container is still held. The sources left out are named in
+    the probe's log (WARN, on a change) and in the comment of `Configuration`, after the `local`
+    folder's line: `N of this host's log sources have no state sensor (at most 100, the agent's own
+    product first): <five ids> and M more.`
+  - *Upgrade to 0.18.18.* Server first, then the agent: no step on the host, no file to migrate.
+    Server 3.46.21 sends an agent up to 0.18.17 the configuration without module containers, byte
+    for byte the one before, and the modules say `needs agent`. Agent 0.18.18 with a server 3.46.19
+    or 3.46.20 gets module container sources without `module`: they take nothing, and containers
+    they share with another source are read twice and said. A file an agent before 0.18.18 applied
+    has no spec in `applied.json`: while its new version is refused it stays exactly as it is, with
+    the names 0.18.17 left out of it. A package built by CI is `0.18.18~ci…` for `dpkg`, but the
+    agent in it says `0.18.18` and is served as that version.
+  - *Rollback.* Agent back to 0.18.17: its helper refuses the container files handed over to 0.18.18
     (unknown fields) until the agent has fetched the configuration without module containers, in its
-    next round; then the modules' containers are read by the product's other container sources, if
-    one names them, as before the upgrade. Server back to 3.46.20: the next fetch brings the form
-    without `module`, as above.
+    next round; then the product's other container sources read them, if one names them. It ignores
+    `specs` in `applied.json`. Server back to 3.46.20: the next fetch brings the form without
+    `module`, as above.
   - *Covered:* every error Vector 0.63 counts against a source component, whatever its code — file
     (`reading_line_from_file` aside), journald, docker_logs (per container), and on the Windows
     agent `file` and `windows_event_log`; only the docker loop was reproduced end to end. *Not

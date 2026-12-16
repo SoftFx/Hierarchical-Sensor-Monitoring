@@ -1139,37 +1139,22 @@ defence is its input.
   the rounds are the shared crate's (`hsm_linux_probe_logs::shipper`), which the Windows agent runs
   too, and the helper tries the own files before any other product's: of two configurations that
   claim what Vector lets only one component have, the other product's is refused, never the own one.
-- **One container, read once** (#2118, 0.18.17; first listed, 0.18.18): a container two products'
-  `docker_logs` sources name is read once (`claims.rs`, in `additional::merge`), decided between
-  products first, each product taken whole. A product's containers convention (`src-containers`,
-  `<tag>-src-containers`) leaves out what another product's explicit containers source names, and
-  says nothing. Of two module sources (a source with `module`, server 3.46.21) the product that
-  listed the container first reads (the earlier `enteredAt`, then the lower product id; the agent's
-  own product has no priority); the other turns `error` with `read by product <name>, which listed it
-  first: …`. A module source reads before a non-module explicit source of another product (`read by
-  product <name>, whose module lists it: …`). Of two non-module explicit sources, the agent's own
-  product reads, then the other products by tag (the first 8 hex digits of the product's id); the
-  other turns `error` with `read by product <name>: containers '<prefix>*' are read there, not by this
-  source` (`read by the agent's own product: …` for the own one). Each is counted in `Not read`. A
-  module source names a container exactly or by a prefix; other sources' names are Vector's
-  prefixes. A prefix that yields goes to `excludeContainers`; an exact name to
-  `excludeContainerNames`, rendered as a guard at the top of the remap that reads the source, so a
-  longer name (`shop-api-admin` beside `shop-api`) is still read. A source narrowed by
-  `includeImages` or `includeLabels` takes none. A source whose own `excludeContainers` cuts into
-  those names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, convention
-  or not, and the other source reads all of them; when the other does not read them whole either,
-  both read them. Then, within each product, a source's `leaveOut` (the containers a
-  module source of the same product reads) is applied only while that module source is applied on
-  the host (not refused by the policy or by Vector). **A container is read twice rather than by
-  nobody**, and the sources then say `read twice` with the other product and the reason: two
-  conventions that name one container, a narrowed source, more than 256 exact names to leave out, a
-  source whose new file Vector refuses while it keeps the one before. The probe posts the state of
-  each other product's `docker_logs` source too (`Product logs/Sources/<tag>-src-*`), after the own
-  product's; at most 100 sources have a sensor, and the ones left out are named in the probe's log
-  and in the comment of `Product logs/Configuration`. A host with one product is unchanged but for
-  its `leaveOut`. Not covered: folders and journal units. The server and the agent may be upgraded in
-  either order; a server before 3.46.21 does not say when a container was listed, so a container of
-  two products may then be read twice, and says so.
+- **One container, read once** (#2118, 0.18.18): of the `docker_logs` sources that name one
+  container, one reads it and the others leave it out (`claims.rs`). Between products: the module
+  source that listed it first, then any other source, the agent's own product's before the rest; a
+  containers convention takes nothing, nor does a source narrowed by images, labels or excludes.
+  Within a product: what the server's `leaveOut` gives to a module source. **Only products whose
+  whole configuration will be in effect take part.** When a file of a product is refused, kept or
+  cannot be removed, its sources read what they were sent to read and nobody leaves a container to
+  them: read twice rather than by nobody. It is decided while the configuration is staged, before
+  Vector gets anything. Sources that read one container both say `read twice`; a source that leaves
+  one to another product turns `error` with `read by product <name>…`. A source is `ok` only when its
+  file and its product's pipeline are in effect as sent and Vector runs. The probe posts the state of
+  the other products' sources too (`Product logs/Sources/<tag>-src-*`), after the own product's; at
+  most 100 sources have a sensor, and the ones left out are named in the probe's log and in the
+  comment of `Product logs/Configuration`. Not covered: folders and journal units. Upgrade the server
+  first, then the agent. The full rule is in
+  [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md).
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
@@ -1203,7 +1188,7 @@ defence is its input.
   not confirmed in 30 s (a sink in retry never finishes reloading, direct.md Q1) is followed by a
   restart (such a Vector does not act on SIGTERM either: systemd's SIGKILL after
   `TimeoutStopSec=75s` ends it); a Vector that does not come back puts the last good configuration back and restarts
-  again. `applied.json` records the version and files in effect. An incomplete apply is retried
+  again. `applied.json` records the version and files in effect, with the spec of each. An incomplete apply is retried
   every 5 minutes.
 - **Deletion** (every 5 minutes; ADR-0026 points 11–13) follows the **delivery-bound retention**
   (ADR-0026 point 12, amendment 2026-12-07; since 0.18.0): a file on the host exists only to be

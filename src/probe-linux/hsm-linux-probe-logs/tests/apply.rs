@@ -279,7 +279,11 @@ impl Validator for FakeValidator {
 
 /// A fresh folder for one host's state.
 fn scratch_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    scratch_dir_in(&std::env::temp_dir())
+}
+
+fn scratch_dir_in(base: &Path) -> PathBuf {
+    let dir = base.join(format!(
         "hsm-apply-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
@@ -324,7 +328,10 @@ impl Host {
     }
 
     fn with_user(vector_user: Option<(u32, u32)>) -> Host {
-        let dir = scratch_dir();
+        Self::in_dir(scratch_dir(), vector_user)
+    }
+
+    fn in_dir(dir: PathBuf, vector_user: Option<(u32, u32)>) -> Host {
         let world = new_world();
         let validations = Rc::new(RefCell::new(0));
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -4021,6 +4028,44 @@ fn a_file_that_stays_though_it_should_go_is_still_counted() {
     assert_eq!(in_effect.claims.read_twice.len(), 2);
 }
 
+/// A file no longer sent that Vector cannot go without makes its product not clean too: its module
+/// takes nothing, though every file sent is in effect.
+#[test]
+fn a_file_that_cannot_be_removed_makes_its_product_not_clean() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let module = |sent: usize| {
+        let mut files = module_containers(".x = 1", &["app-api"]);
+        files.remove(0);
+        files[0].spec["transforms"]["stamp-container-api"]["source"] = json!(".x = \"needs_x\"");
+        files[1].spec = pipeline(&["stamp-container-api"]);
+        let other = json!({"type": "docker_logs", "includeContainers": ["app-other"]});
+        files.push(file("x.json", "r1", json!({"sources": {"src-x": other}})));
+        files.truncate(sent);
+        configuration(&format!("v{sent}"), files)
+    };
+    let shop = shop_containers(
+        "s1",
+        json!({"type": "docker_logs", "includeContainers": ["app-"]}),
+    );
+    host.step_with(&mut in_effect, &module(3), Some(&shop));
+    assert_eq!(left_out(&host), [format!("{SHOP}-source-ctr.json")]);
+
+    host.step_with(&mut in_effect, &module(2), Some(&shop));
+    let outcome = &in_effect.applied.as_ref().unwrap().2.files["x.json"];
+    assert!(
+        matches!(outcome, FileOutcome::RemovalRefused { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(left_out(&host), [""; 0]);
+    assert_eq!(
+        in_effect.claims.read_twice.len(),
+        4,
+        "app-api and app-other"
+    );
+}
+
 /// Findings 2 and 14: an apply that changes nothing (a broken `local` folder, a reload Vector
 /// refuses) leaves what is said as it is: it is said of what runs.
 #[test]
@@ -4283,4 +4328,456 @@ fn a_source_that_is_gone_has_no_state_though_its_container_is_held() {
         "{status:#?}"
     );
     assert!(status.not_read.is_empty());
+}
+
+/// A small deterministic generator (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn of<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+const PREFIXES: [&str; 6] = ["app-", "app-a", "app-api", "app-w", "app-web", "app-job"];
+const EXACT: [&str; 5] = ["app-api", "app-api-2", "app-web", "app-web-1", "app-job"];
+/// The containers of the host: a name, and whether its image is `blue`.
+const ALL: [&str; 6] = [
+    "app-api",
+    "app-api-2",
+    "app-web",
+    "app-web-1",
+    "app-job",
+    "app-",
+];
+/// What the stamp of a source drops that excludes the blue image.
+const DROPS_BLUE: &str = "if includes([\"blue\"], string(.image) ?? \"\") { abort }";
+
+/// A random configuration of one product as a server composes it: a convention, an administrator's
+/// source and modules, some refused by the policy or by Vector, some breaking the reload.
+fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> HostConfiguration {
+    let named = |name: String| tag.map_or(name.clone(), |tag| format!("{tag}-{name}"));
+    let mut sources: Vec<(String, Value, String)> = Vec::new();
+    let mut listed: Vec<(String, String, bool)> = Vec::new();
+    for module in 0..random.below(3) {
+        let key = format!("container-{module}");
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
+        for _ in 0..1 + random.below(2) {
+            let prefix = random.chance(40);
+            let name = random.of(if prefix { &PREFIXES } else { &EXACT });
+            names.insert(name.to_string(), prefix);
+        }
+        let containers: Vec<Value> = names
+            .iter()
+            .map(|(name, prefix)| {
+                let day = 1 + random.below(4);
+                json!({"name": name, "prefix": prefix,
+                       "enteredAt": format!("2026-12-0{day}T10:00:00.0000000Z")})
+            })
+            .collect();
+        for (name, prefix) in &names {
+            listed.push((named(format!("src-{key}")), name.clone(), *prefix));
+        }
+        let mut source = json!({
+            "type": "docker_logs",
+            "includeContainers": names.keys().collect::<Vec<_>>(),
+            "module": {"product": format!("{:08x}-0000-4000-8000-000000000000", random.below(3)),
+                       "containers": containers}
+        });
+        if random.chance(5) {
+            // A container held: its id.
+            source["excludeContainers"] = json!(["5d20c97e41ab84f6"]);
+        }
+        sources.push((key, source, ".x = 1".into()));
+    }
+    for (key, percent) in [("containers", 70), ("admin", 40)] {
+        if !random.chance(percent) {
+            continue;
+        }
+        let include = random.of(&PREFIXES);
+        let mut source = json!({"type": "docker_logs", "includeContainers": [include]});
+        let mut vrl = ".x = 1";
+        match random.below(12) {
+            0 => source["includeImages"] = json!(["blue"]),
+            1 => source["excludeContainers"] = json!([random.of(&PREFIXES)]),
+            2 => vrl = DROPS_BLUE,
+            _ => {}
+        }
+        let mut leave: BTreeMap<&String, Vec<Value>> = BTreeMap::new();
+        for (module, name, prefix) in &listed {
+            let meets =
+                name.starts_with(include) || (*prefix && include.starts_with(name.as_str()));
+            if meets || random.chance(3) {
+                let name = if random.chance(3) {
+                    random.of(&EXACT)
+                } else {
+                    name
+                };
+                let entry = json!({"name": name, "prefix": prefix});
+                leave.entry(module).or_default().push(entry);
+            }
+        }
+        if !leave.is_empty() {
+            source["leaveOut"] = leave
+                .iter()
+                .map(|(module, names)| json!({"source": module, "containers": names}))
+                .collect();
+        }
+        sources.push((key.into(), source, vrl.into()));
+    }
+    let mut files = Vec::new();
+    for (key, mut source, mut vrl) in sources.clone() {
+        match random.below(30) {
+            0 => vrl = "INVALID".into(),
+            1 => vrl = "BREAKS_VECTOR".into(),
+            2 => {
+                source["includeContainers"] = json!(["web-api"]);
+                source.as_object_mut().unwrap().remove("module");
+            }
+            _ => {}
+        }
+        let (id, stamp) = (named(format!("src-{key}")), named(format!("stamp-{key}")));
+        files.push(file(
+            &format!("{}.json", named(format!("source-{key}"))),
+            &format!("r{version}"),
+            json!({"sources": {&id: source},
+                   "transforms": {stamp: {"type": "remap", "inputs": [&id], "source": vrl}}}),
+        ));
+    }
+    if !files.is_empty() {
+        let stamps: Vec<String> = sources
+            .iter()
+            .map(|(key, _, _)| named(format!("stamp-{key}")))
+            .collect();
+        let vrl = if random.chance(8) { "INVALID" } else { "." };
+        files.push(file(
+            &format!("{}.json", named("pipeline".into())),
+            &format!("r{version}"),
+            json!({"transforms": {named("mask".into()): {
+                "type": "remap", "inputs": stamps, "source": vrl}}}),
+        ));
+    }
+    let mut product = configuration(&format!("v{version}"), files);
+    product.secrets = Secrets::default();
+    product
+}
+
+/// A container source in effect: its id, the spec it was sent with, what Vector was given of it,
+/// and whether the pipeline of its product reads it.
+struct InEffectSource {
+    id: String,
+    sent: Value,
+    excluded: Vec<String>,
+    stamp: String,
+    shipped: bool,
+}
+
+impl InEffectSource {
+    /// What it was sent to read of the container `name`.
+    fn wants(&self, name: &str, blue: bool) -> bool {
+        let strings = |field: &str| -> Vec<String> {
+            let list = self.sent[field].as_array().cloned().unwrap_or_default();
+            list.iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let listed = match self.sent["module"]["containers"].as_array() {
+            Some(containers) => containers.iter().any(|c| {
+                let entry = c["name"].as_str().unwrap();
+                name == entry || (c["prefix"] == true && name.starts_with(entry))
+            }),
+            None => strings("includeContainers")
+                .iter()
+                .any(|x| name.starts_with(x)),
+        };
+        listed
+            && !strings("excludeContainers")
+                .iter()
+                .any(|x| name.starts_with(x))
+            && (blue || strings("includeImages").is_empty())
+            && !(blue && self.stamp.contains(DROPS_BLUE))
+    }
+
+    /// What Vector reads of it.
+    fn reads(&self, name: &str, blue: bool) -> bool {
+        let guard = self
+            .stamp
+            .lines()
+            .find(|line| line.starts_with("if includes([\"app-"));
+        self.wants(name, blue)
+            && !self.excluded.iter().any(|x| name.starts_with(x.as_str()))
+            && !guard.is_some_and(|guard| guard.contains(&format!("\"{name}\"")))
+    }
+}
+
+/// The container sources of Vector's folder, with the spec each file's version was sent with.
+fn sources_in_effect(host: &Host, sent: &BTreeMap<(String, String), Value>) -> Vec<InEffectSource> {
+    let versions = AppliedState::read(&host.applier.layout.applied_file()).files;
+    let files: BTreeMap<String, Value> = host
+        .config_names()
+        .into_iter()
+        .filter(|name| name != "00-base.json")
+        .map(|name| {
+            (
+                name.clone(),
+                serde_json::from_str(&host.config(&name).unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    let shipped: Vec<String> = files
+        .iter()
+        .filter(|(name, _)| name.ends_with("pipeline.json"))
+        .flat_map(|(_, file)| file["transforms"].as_object().unwrap().values())
+        .flat_map(|mask| mask["inputs"].as_array().unwrap())
+        .map(|input| input.as_str().unwrap().to_string())
+        .collect();
+    let mut found = Vec::new();
+    for (name, file) in files
+        .iter()
+        .filter(|(name, _)| !name.ends_with("pipeline.json"))
+    {
+        let spec = &sent[&(name.clone(), versions[name].clone())];
+        for (id, source) in file["sources"].as_object().unwrap() {
+            let (stamp, remap) = file["transforms"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap();
+            let excluded = source["exclude_containers"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            found.push(InEffectSource {
+                id: id.clone(),
+                sent: spec["sources"][id].clone(),
+                excluded: excluded
+                    .iter()
+                    .map(|x| x.as_str().unwrap().to_string())
+                    .collect(),
+                stamp: remap["source"].as_str().unwrap().to_string(),
+                shipped: shipped.contains(stamp),
+            });
+        }
+    }
+    found
+}
+
+/// The rule itself, over the real apply: three products changing at random on one host, with files
+/// and pipelines refused by the policy and by Vector, reloads that fail, a broken `local` folder,
+/// a narrowed policy, products added and removed, and restarts of the helper. After every step, of
+/// the files Vector has:
+///
+/// * a container some source was sent to read and ships is read and shipped by one;
+/// * every source that reads a container another one reads too says `read twice`;
+/// * a source that says `ok` has its file and its product's pipeline in effect as sent last.
+#[test]
+fn no_container_goes_unread_every_double_read_is_said_and_every_ok_is_true() {
+    const STEPS: usize = 25;
+    let hosts = 10_000 / STEPS;
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let counts = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|worker| {
+                scope.spawn(move || {
+                    let mut counts = [0; 5];
+                    for host in (worker..hosts).step_by(threads) {
+                        random_host(host, STEPS, &mut counts);
+                    }
+                    counts
+                })
+            })
+            .collect();
+        let mut counts = [0; 5];
+        for worker in workers {
+            let of_worker = worker.join().expect("see the failed step above");
+            counts
+                .iter_mut()
+                .zip(of_worker)
+                .for_each(|(sum, count)| *sum += count);
+        }
+        counts
+    });
+    // The steps did what they are here for: containers read once that several sources name, read
+    // twice, files kept, sources not ok and ok.
+    eprintln!("{counts:?}");
+    assert!(counts.iter().all(|count| *count > 1000), "{counts:?}");
+}
+
+/// One host through `steps` random changes; what it saw is added to `counts`.
+fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
+    use hsm_linux_probe_logs::report::{mark, source_states};
+    use hsm_linux_probe_logs::status::SourceState;
+
+    let tags = [None, Some("p0000000a"), Some("p0000000b")];
+    let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ ((seed as u64 + 1) << 20));
+    let [shared, twice, kept, failed, ok] = counts;
+    {
+        // In memory where there is such a folder: every apply waits for the disk several times.
+        let memory = Path::new("/dev/shm");
+        let temp = std::env::temp_dir();
+        let base = if memory.is_dir() { memory } else { &temp };
+        let mut host = Host::in_dir(scratch_dir_in(base), None);
+        host.policy = containers_policy();
+        let dir = host.applier.layout.config_dir();
+        host.world.borrow_mut().breaker = Some((dir, BREAKS, 0));
+        host.applier.timeouts.poll = Duration::from_millis(1);
+        let local = host.applier.layout.local_dir().join("x.json");
+        let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+        let mut products: Vec<Option<HostConfiguration>> = vec![None; 3];
+        let mut sent: BTreeMap<(String, String), Value> = BTreeMap::new();
+        for step in 1..=steps {
+            for (index, tag) in tags.iter().enumerate() {
+                if products[index].is_none() || random.chance(35) {
+                    let product = random_product(&mut random, *tag, step);
+                    for file in &product.files {
+                        sent.insert((file.name.clone(), file.version.clone()), file.spec.clone());
+                    }
+                    products[index] = Some(product);
+                }
+                if index > 0 && random.chance(15) {
+                    products[index] = None;
+                }
+            }
+            if random.chance(10) {
+                in_effect = Default::default();
+            }
+            host.policy = if random.chance(4) {
+                Policy::parse(r#"{"containers": ["app-a"]}"#).unwrap()
+            } else {
+                containers_policy()
+            };
+            let _ = fs::remove_file(&local);
+            if random.chance(4) && local.parent().unwrap().exists() {
+                fs::write(&local, "\"INVALID\"").unwrap();
+            }
+            let handover = hsm_linux_probe_logs::additional::Handover {
+                products: (1..3)
+                    .filter_map(|index| {
+                        Some(hsm_linux_probe_logs::additional::Product {
+                            tag: tags[index]?.into(),
+                            product: format!("Product {index}"),
+                            configuration: products[index].clone()?,
+                        })
+                    })
+                    .collect(),
+                refused: vec![],
+            };
+            let policy = host.policy.clone();
+            let mut status = hsm_linux_probe_logs::status::Status::new(0, 0);
+            let inputs = hsm_linux_probe_logs::configure::Inputs {
+                policy: Some(&policy),
+                own: Ok(products[0].clone()),
+                additional: Ok(Some(handover)),
+                retry_period: Duration::from_secs(300),
+                mono: std::time::Instant::now(),
+            };
+            let for_host = |c: &HostConfiguration| c.clone();
+            in_effect.step(
+                &mut host.applier,
+                inputs,
+                &for_host,
+                &mut status,
+                &mut Vec::new(),
+            );
+
+            let running = host.world.borrow().active;
+            let report = &in_effect.applied.as_ref().unwrap().2;
+            let sources = sources_in_effect(&host, &sent);
+            let context = || {
+                let files: Vec<String> = host
+                    .config_names()
+                    .iter()
+                    .map(|name| format!("{name}: {}", host.config(name).unwrap()))
+                    .collect();
+                format!(
+                    "host {seed}, step {step}: {report:#?}\n{}",
+                    files.join("\n")
+                )
+            };
+            let said: BTreeSet<&str> = in_effect
+                .claims
+                .read_twice
+                .iter()
+                .map(|entry| entry.source.as_str())
+                .collect();
+            for name in ALL {
+                for blue in [false, true] {
+                    let readers: Vec<&InEffectSource> =
+                        sources.iter().filter(|s| s.reads(name, blue)).collect();
+                    let wanted = sources
+                        .iter()
+                        .filter(|s| s.shipped && s.wants(name, blue))
+                        .count();
+                    assert!(
+                        wanted == 0 || readers.iter().any(|reader| reader.shipped),
+                        "{name} (blue: {blue}) is read by nobody, {}",
+                        context()
+                    );
+                    *shared += usize::from(wanted > 1 && readers.len() == 1);
+                    if readers.len() > 1 {
+                        *twice += 1;
+                        for reader in &readers {
+                            assert!(
+                                said.contains(reader.id.as_str()),
+                                "{name}: {} does not say it, {}",
+                                reader.id,
+                                context()
+                            );
+                        }
+                    }
+                }
+            }
+            status.sources =
+                source_states(Some(report), running, &[], &[], &Default::default(), None);
+            mark(
+                &mut status,
+                in_effect.claims.not_read.clone(),
+                in_effect.claims.read_twice.clone(),
+            );
+            let versions = AppliedState::read(&host.applier.layout.applied_file()).files;
+            for (id, state) in &status.sources {
+                if state.state != Some(SourceState::Ok) {
+                    *failed += 1;
+                    continue;
+                }
+                *ok += 1;
+                let tag = tags
+                    .iter()
+                    .position(|tag| tag.is_some_and(|tag| id.starts_with(tag)));
+                let product = products[tag.unwrap_or(0)].as_ref().unwrap();
+                let source = product
+                    .files
+                    .iter()
+                    .find(|f| f.spec["sources"].get(id).is_some());
+                for file in [source, product.files.last()] {
+                    let file = file.unwrap_or_else(|| panic!("{id} is not sent, {}", context()));
+                    // After a rollback the version before it is in effect: ok when Vector is
+                    // given the same of both.
+                    let text = |spec: &Value| schema::render(spec, &policy).unwrap();
+                    let same = versions.get(&file.name).is_some_and(|version| {
+                        let before = &sent[&(file.name.clone(), version.clone())];
+                        *version == file.version || text(before) == text(&file.spec)
+                    });
+                    assert!(running && same, "{id} is not ok, {}", context());
+                }
+            }
+            *kept += report
+                .files
+                .values()
+                .filter(|outcome| matches!(outcome, FileOutcome::Refused { kept: Some(_), .. }))
+                .count();
+        }
+    }
 }

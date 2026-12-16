@@ -22,7 +22,7 @@ use crate::report::{
     ReadErrorTracker,
 };
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
-use crate::status::{Status, VectorStatus};
+use crate::status::{NotRead, Status, VectorStatus};
 use crate::topology::FileSource;
 
 /// What the helper is told at start.
@@ -277,16 +277,17 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         // for (#2101), the containers another product's source reads; and what is read twice
         // (#2118).
         let mut not_read = self.in_effect.claims.not_read.clone();
-        not_read.extend(self.containers.not_read(now_ms));
+        // A hold outlives its source: one that is gone says nothing, or it would keep its place
+        // among the sensors.
+        let sent = |entry: &NotRead| match &self.in_effect.applied {
+            Some((_, _, report, _)) => report.sources.contains_key(&entry.source),
+            None => true,
+        };
+        not_read.extend(self.containers.not_read(now_ms).into_iter().filter(sent));
         not_read.extend(
             self.not_read
                 .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
         );
-        // A source that is gone says nothing: a hold outlives it, and would keep its place among
-        // the sensors.
-        if let Some((_, _, report, _)) = &self.in_effect.applied {
-            not_read.retain(|entry| report.sources.contains_key(&entry.source));
-        }
         mark(status, not_read, self.in_effect.claims.read_twice.clone());
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
