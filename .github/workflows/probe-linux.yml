@@ -115,6 +115,11 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' \
             'Acquire::https::Timeout "30";' > "$RUNNER_TEMP/apt-timeouts.conf"
 
+      # The steps below run it.
+      - uses: ./.github/actions/pull-docker-hub-images
+        with:
+          images: debian:13
+
       # "~ci" sorts below the plain version, so a CI package can never shadow a release on a host.
       - name: Build the .deb in debian:13
         id: build

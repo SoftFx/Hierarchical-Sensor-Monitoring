@@ -3218,6 +3218,53 @@ impl Drop for ProductsHelper {
     }
 }
 
+/// A source another product is sent keeps its read positions though this host does not run it
+/// now: marked with a host while the host's names cannot be read, and switched on again while the
+/// own handover cannot be read (nothing is applied). One no longer sent nor known loses them.
+#[test]
+fn another_products_sent_source_keeps_its_read_positions_while_it_is_not_run() {
+    let mut world = ProductsHelper::new();
+    let own = own_without_sink("v1");
+    let product = |version: &str, sources: &[(&str, &str)], known: &[&str]| {
+        let mut sent = tagged_product("p0000000a", version, sources, Some(known));
+        sent.files[0].spec["sources"]["p0000000a-src-x"]["host"] = json!("web-1");
+        sent
+    };
+    let (x, y) = (("x", ".x = 1"), ("y", ".y = 1"));
+    world.hand_over_own(&own);
+    world.hand_over(&[("Billing", &product("a1", &[x, y], &[]))]);
+    world.pass();
+    let data = world.helper.applier.layout.data_dir();
+    let folder = |name: &str| data.join(format!("p0000000a-src-{name}"));
+    for name in ["x", "y"] {
+        fs::create_dir_all(folder(name)).unwrap();
+    }
+
+    world.helper.host_names = Some(Vec::new());
+    world.pass();
+    assert!(!world
+        .in_effect()
+        .contains(&"p0000000a-source-x.json".to_string()));
+    assert!(folder("x").exists(), "the host's names cannot be read");
+    world.helper.host_names = Some(vec!["web-1".into()]);
+
+    world.hand_over(&[("Billing", &product("a2", &[x], &["p0000000a-src-y"]))]);
+    world.pass();
+    assert!(folder("y").exists(), "switched off");
+    fs::write(world.dir.join("host-configuration.json"), "{").unwrap();
+    world.hand_over(&[("Billing", &product("a3", &[x, y], &[]))]);
+    world.pass();
+    assert!(
+        folder("y").exists(),
+        "on again, the own handover unreadable"
+    );
+
+    world.hand_over_own(&own);
+    world.hand_over(&[("Billing", &product("a4", &[x], &[]))]);
+    world.pass();
+    assert!(folder("x").exists() && !folder("y").exists(), "y is gone");
+}
+
 /// The own product's sources without a sink (the policy's defaults allow none).
 fn own_without_sink(version: &str) -> HostConfiguration {
     let mut shared = pipeline(&["stamp-a"]);

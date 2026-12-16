@@ -15,10 +15,12 @@ pub use hsm_linux_probe_logs::shipper::{ConfigurationFetch, LogLevel, ServedKey,
 
 use super::log_configuration;
 use crate::logging::Logger;
+use crate::probe::PROBE_VERSION;
 use crate::secret;
 
 /// The real fetch: a collector with the probe's options and the product's key, never started,
-/// one GET (as the key check, `product_keys::CollectorKeyCheck`).
+/// one GET (as the key check, `product_keys::CollectorKeyCheck`) that states the agent's version
+/// and platform as the own fetch does.
 pub struct CollectorConfigurationFetch {
     /// The probe's options; its `access_key` is replaced for each fetch.
     pub template: CollectorOptions,
@@ -33,6 +35,8 @@ impl ConfigurationFetch for CollectorConfigurationFetch {
         // The collector copied the key; wipe this copy now.
         secret::wipe(&mut options.access_key);
         let collector = collector.map_err(|error| error.to_string())?;
+        log_configuration::state_agent(&collector, PROBE_VERSION)
+            .map_err(|error| error.to_string())?;
         collector
             .server_get(PATH, log_configuration::MAX_BYTES, &self.should_cancel)
             .map(|answer| (answer.status, answer.body))
@@ -96,7 +100,9 @@ mod tests {
 
     /// The real fetch against a stub server (#2118 part 6c, "Seen when"): two keys, two
     /// configurations, each asked for with `as=additional` and its own key (never the probe's),
-    /// both handed over for the helper in a file only the probe may read.
+    /// both handed over for the helper in a file only the probe may read. Each request states the
+    /// agent's version and platform: without the version the server leaves out what only newer
+    /// agents take (a product's module containers, `knownSources`).
     #[test]
     fn two_keys_fetch_two_configurations_from_the_server_and_both_are_handed_over() {
         use std::io::{Read as _, Write as _};
@@ -161,6 +167,12 @@ mod tests {
         for head in &heads {
             assert!(head.starts_with(&format!("GET {PATH} ")), "{head}");
             assert!(!head.contains(OWN), "never the probe's own key: {head}");
+            let version = format!("X-Agent-Version: {PROBE_VERSION}");
+            assert!(head.lines().any(|l| l == version), "{head}");
+            assert!(
+                head.lines().any(|l| l == "X-Agent-Platform: linux"),
+                "{head}"
+            );
         }
         let file = dir.join("product-logs").join(FILE_NAME);
         assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);

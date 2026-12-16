@@ -229,6 +229,15 @@ pub fn register<'c>(
     }
 }
 
+/// State the agent on every request of `collector`: `X-Agent-Version` (the server leaves out of a
+/// configuration what an agent of that version does not take, and takes one that states none for
+/// an old one) and `X-Agent-Platform: linux`. For the own configuration and for the other
+/// products' ([`super::additional`]).
+pub fn state_agent(collector: &Collector, agent_version: &str) -> hsm_collector::Result<()> {
+    collector.set_extra_request_header("X-Agent-Version", agent_version)?;
+    collector.set_extra_request_header("X-Agent-Platform", "linux")
+}
+
 /// Before Start: state `X-Agent-Version` (the server sends directives only to a client that does)
 /// and `X-Agent-Platform: linux` on every request, record the server's `log-configuration`
 /// directives, and return the source that fetches into `dir` and the delivery the `Configuration`
@@ -240,8 +249,7 @@ pub fn listen<'c>(
     dir: PathBuf,
 ) -> hsm_collector::Result<(Fetcher<CollectorFetch<'c>>, SharedDelivery)> {
     let inbox = SharedInbox::default();
-    collector.set_extra_request_header("X-Agent-Version", agent_version)?;
-    collector.set_extra_request_header("X-Agent-Platform", "linux")?;
+    state_agent(collector, agent_version)?;
     let receiving = Arc::clone(&inbox);
     collector.set_directive_handler(move |verb, payload| {
         Inbox::receive(&receiving, verb, payload, Instant::now())
