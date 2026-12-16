@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
+use crate::claims::Said;
 use crate::files::{FileId, Survey, Undelivered};
 use crate::host_config::SourcePolicy;
 use crate::metrics::{ReadErrorKey, ReadErrors};
@@ -287,7 +288,7 @@ pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Ve
 }
 
 /// The most bytes the texts of one kind take in a source's detail: the collector cuts a comment at
-/// 1024 without saying so, and `read twice` stands first, the source's own reason last.
+/// 1024 without saying so, and the source's own reason stands last.
 const MAX_TEXTS_BYTES: usize = 400;
 
 /// Several texts of one source as one, as many as fit, then how many more there are (the status
@@ -313,11 +314,13 @@ fn joined(texts: &[&str]) -> String {
     text
 }
 
-/// Put what the sources do not read, and what they read twice, into the status: a source that does
-/// not read something (#2101) turns `error`, one that reads containers another source reads too
-/// (#2118, [`crate::claims::said`]) at least `read twice`. The detail says `read twice` first, then
-/// what is not read, then the reason of the state the source had, if any. Each is a problem.
-pub fn mark(status: &mut Status, not_read: Vec<NotRead>, read_twice: Vec<NotRead>) {
+/// Put what the container sources say of one another (`said`, #2118) and what else Vector does not
+/// read (`not_read`, #2101) into the status: a source that does not read something turns `error`,
+/// one that reads containers another source reads too at least `read twice`. The detail says what
+/// is read twice first, then what another product reads, in the claims' own words alone; then, on a
+/// new line, the rest and the reason of the state the source had. The server shows another product
+/// the first line only. Each is a problem.
+pub fn mark(status: &mut Status, said: Said, not_read: Vec<NotRead>) {
     let details = |entries: &[NotRead], source: &str| {
         let texts: Vec<&str> = entries
             .iter()
@@ -326,17 +329,25 @@ pub fn mark(status: &mut Status, not_read: Vec<NotRead>, read_twice: Vec<NotRead
             .collect();
         (!texts.is_empty()).then(|| joined(&texts))
     };
-    for named in not_read.iter().chain(&read_twice) {
+    for named in said
+        .read_twice
+        .iter()
+        .chain(&said.not_read)
+        .chain(&not_read)
+    {
         status.sources.entry(named.source.clone()).or_default();
     }
     for (source, entry) in &mut status.sources {
-        let twice = details(&read_twice, source);
+        let twice = details(&said.read_twice, source);
+        let elsewhere = details(&said.not_read, source);
         let missing = details(&not_read, source);
         let own = entry.state.unwrap_or(SourceState::Ok);
-        let state = match (&missing, &twice) {
-            (Some(_), _) => SourceState::Error,
-            (None, Some(_)) => own.max(SourceState::ReadTwice),
-            (None, None) => continue,
+        let state = if elsewhere.is_some() || missing.is_some() {
+            SourceState::Error
+        } else if twice.is_some() {
+            own.max(SourceState::ReadTwice)
+        } else {
+            continue;
         };
         let label = |label: SourceState, text: String| {
             if label == state {
@@ -345,17 +356,19 @@ pub fn mark(status: &mut Status, not_read: Vec<NotRead>, read_twice: Vec<NotRead
                 format!("{}: {text}", label.as_str())
             }
         };
-        let texts = [
-            twice.map(|text| label(SourceState::ReadTwice, text)),
-            missing,
-            entry.detail.take().map(|text| label(own, text)),
-        ];
+        let twice = twice.map(|text| label(SourceState::ReadTwice, text));
+        let own = entry.detail.take().map(|text| label(own, text));
+        let lines = [[twice, elsewhere], [missing, own]]
+            .map(|texts| texts.into_iter().flatten().collect::<Vec<_>>().join("; "))
+            .into_iter()
+            .filter(|line| !line.is_empty());
         *entry = SourceStatus {
             state: Some(state),
-            detail: Some(texts.into_iter().flatten().collect::<Vec<_>>().join("; ")),
+            detail: Some(lines.collect::<Vec<_>>().join(";\n")),
         };
     }
-    for (what, entries) in [("not read", &not_read), ("read twice", &read_twice)] {
+    let not_read = [said.not_read, not_read].concat();
+    for (what, entries) in [("not read", &not_read), ("read twice", &said.read_twice)] {
         let lines = entries
             .iter()
             .map(|entry| format!("{what}: {}", entry.line()));
@@ -531,16 +544,16 @@ mod tests {
             ("refused", SourceState::NotApplied, Some("x.json 1: bad")),
             ("both", SourceState::Ok, None),
         ]);
-        mark(
-            &mut status,
-            vec![entry("both", "d")],
-            vec![
+        let said = Said {
+            not_read: vec![entry("both", "d")],
+            read_twice: vec![
                 entry("conv", "a"),
                 entry("conv", "b"),
                 entry("refused", "c"),
                 entry("both", "e"),
             ],
-        );
+        };
+        mark(&mut status, said, vec![entry("both", "held")]);
         let shown: Vec<String> = status
             .sources
             .iter()
@@ -555,13 +568,13 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "both: Error read twice: e; d",
+                "both: Error read twice: e; d;\nheld",
                 "conv: ReadTwice a; b",
-                "refused: NotApplied read twice: c; x.json 1: bad",
+                "refused: NotApplied read twice: c;\nx.json 1: bad",
             ]
         );
-        assert_eq!(status.problems.len(), 5);
-        assert_eq!(status.problems[1], "read twice: conv: a");
+        assert_eq!(status.problems.len(), 6);
+        assert_eq!(status.problems[2], "read twice: conv: a");
     }
 
     /// A comment is cut at 1024 bytes on the way to the server: a long error never pushes
@@ -569,7 +582,7 @@ mod tests {
     #[test]
     fn a_long_error_never_hides_what_is_read_twice() {
         let mut status = with_sources(&[("conv", SourceState::NotApplied, Some("y"))]);
-        let twice = (0..44)
+        let read_twice = (0..44)
             .map(|i| {
                 entry(
                     "conv",
@@ -577,10 +590,14 @@ mod tests {
                 )
             })
             .collect();
+        let said = Said {
+            read_twice,
+            ..Said::default()
+        };
         mark(
             &mut status,
+            said,
             vec![entry("conv", &"\u{44f}".repeat(2000))],
-            twice,
         );
         let detail = status.sources["conv"].detail.clone().unwrap();
         assert!(
@@ -591,7 +608,7 @@ mod tests {
         assert!(detail.len() < 1024, "{}", detail.len());
         let named = detail.matches("container 'shop-").count();
         assert!(
-            detail.contains(&format!("; and {} more; ", 44 - named)),
+            detail.contains(&format!("; and {} more;\n", 44 - named)),
             "{detail}"
         );
         assert_eq!(status.problems.len(), 45, "each is a problem of its own");
@@ -992,7 +1009,7 @@ mod tests {
                 detail: None,
             },
         );
-        mark(&mut status, not_read.clone(), vec![]);
+        mark(&mut status, Said::default(), not_read.clone());
         assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
         assert_eq!(
             status.sources["src-app"].detail.as_deref(),
@@ -1022,7 +1039,7 @@ mod tests {
                 detail: Some("cannot open /var/log/hsm/app: permission denied".into()),
             },
         );
-        mark(&mut status, vec![not_read[0].clone()], vec![]);
+        mark(&mut status, Said::default(), vec![not_read[0].clone()]);
         assert_eq!(status.sources["src-app"].state, Some(SourceState::Error));
         assert_eq!(
             status.sources["src-app"].detail,

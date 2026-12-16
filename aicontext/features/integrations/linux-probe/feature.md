@@ -933,7 +933,9 @@ Modules:
   - *A source is `ok` only* when its file is in effect in the version sent, so are its product's
     other files that carry no source (the pipeline), and Vector runs with them (0.18.18). A source
     without an outcome, or of a product left out, is `not applied`. The worst state wins; the
-    detail names first what is read twice, then what is not read, then the reason of the state.
+    detail names first what is read twice, then what another product reads, in the words above
+    alone; the rest (what else is not read, the reason of the state) follows on a new line, which
+    the server never shows to another product.
   - *Per-source sensors (0.18.18).* The probe posts `Product logs/Sources/<id>` for the own
     product's sources, then for every source of the other products (the tagged ids), so the server
     shows each product what this host does with its sources. The Windows agent posts its own

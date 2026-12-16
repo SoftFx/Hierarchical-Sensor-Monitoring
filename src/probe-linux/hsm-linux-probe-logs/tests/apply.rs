@@ -4741,11 +4741,7 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
             }
             status.sources =
                 source_states(Some(report), running, &[], &[], &Default::default(), None);
-            mark(
-                &mut status,
-                in_effect.claims.not_read.clone(),
-                in_effect.claims.read_twice.clone(),
-            );
+            mark(&mut status, in_effect.claims.clone(), vec![]);
             let versions = AppliedState::read(&host.applier.layout.applied_file()).files;
             for (id, state) in &status.sources {
                 if state.state != Some(SourceState::Ok) {

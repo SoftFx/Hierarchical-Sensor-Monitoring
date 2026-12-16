@@ -274,21 +274,20 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         );
 
         // 6. What Vector does not read: the containers held, the sources it reported read errors
-        // for (#2101), the containers another product's source reads; and what is read twice
-        // (#2118).
-        let mut not_read = self.in_effect.claims.not_read.clone();
+        // for (#2101); and what the container sources say of one another (#2118).
         // A hold outlives its source: one that is gone says nothing, or it would keep its place
         // among the sensors.
         let sent = |entry: &NotRead| match &self.in_effect.applied {
             Some((_, _, report, _)) => report.sources.contains_key(&entry.source),
             None => true,
         };
-        not_read.extend(self.containers.not_read(now_ms).into_iter().filter(sent));
+        let mut not_read: Vec<NotRead> = self.containers.not_read(now_ms);
+        not_read.retain(sent);
         not_read.extend(
             self.not_read
                 .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
         );
-        mark(status, not_read, self.in_effect.claims.read_twice.clone());
+        mark(status, self.in_effect.claims.clone(), not_read);
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
         }
