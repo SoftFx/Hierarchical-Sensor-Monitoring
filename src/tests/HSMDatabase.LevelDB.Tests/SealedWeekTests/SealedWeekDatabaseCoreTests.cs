@@ -343,12 +343,27 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
         Assert.Equal(plainSize.dateCnt, sealedSize.dateCnt);
         Assert.True(sealedSize.keySize + sealedSize.valueSize < (plainSize.keySize + plainSize.valueSize) / 2);
 
-        var settings = (IDatabaseSettings)_sealedSettings;
-        var directories = Directory.GetDirectories(_sealedSettings.DatabaseFolder, "SensorValues*").Sum(DirectorySize);
-        var sealedDirectory = Directory.GetDirectories(_sealedSettings.DatabaseFolder, $"{SealedWeekMarker.DirectoryPrefix}_*").Single();
+        // Every directory of a week counts once, the sealed one too. LevelDB compacts in the background here (the reads above
+        // set it off) and deletes the tables it replaced, so two readings of the directories may differ: each directory gets
+        // a file of its own power of two instead, far above what the databases take, and the sum names those counted.
+        const long Unit = 16 * 1024 * 1024;
 
-        Assert.True(DirectorySize(sealedDirectory) > 0);
-        Assert.Equal(directories, _sealed.SensorHistoryDbSize);
+        var directories = Directory.GetDirectories(_sealedSettings.DatabaseFolder, "SensorValues*");
+        var sealedDirectory = Directory.GetDirectories(_sealedSettings.DatabaseFolder, $"{SealedWeekMarker.DirectoryPrefix}_*").Single();
+        var weights = directories.Select(directory => Path.Combine(directory, "weight.test")).ToList();
+
+        Assert.Equal(3, directories.Length); // two weeks of rows, one sealed
+        Assert.Contains(sealedDirectory, directories);
+
+        for (var i = 0; i < weights.Count; i++)
+            using (var file = File.Create(weights[i]))
+                file.SetLength(Unit << i);
+
+        var size = _sealed.SensorHistoryDbSize;
+        weights.ForEach(File.Delete);
+
+        Assert.Equal((1L << weights.Count) - 1, size / Unit);
+        Assert.NotEqual(0, size % Unit);
     }
 
     private void AssertSameExport(string weekName)
