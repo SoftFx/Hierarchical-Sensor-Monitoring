@@ -1667,7 +1667,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
         clear(declaredView);
         declaredView.setAttribute('data-pl-declared-card', kind.name);
-        declaredView.append(
+        // append() writes a null as the word "null".
+        declaredView.append(...[
             el('div', { className: 'd-flex align-items-baseline justify-content-between gap-2 mb-1' },
                 el('h6', { className: 'mb-0 pl-card-title' }, moduleName, el('span', { className: 'text-body-secondary fw-normal', text: ' / ' }), kind.name),
                 overridden || off ? null : countersPlaceholder()),
@@ -1690,7 +1691,8 @@ function initTypeTab(data: PageData): () => Promise<void> {
             !kind.first.startPattern && !kind.first.vrl ? el('div', { className: 'small text-body-secondary mb-2', text: 'No parsing: lines are stored as they are.' }) : null,
             ownerProduct
                 ? el('div', { className: 'small text-body-secondary', text: 'Override and Switch off are set on a type: make a type from this product first.' })
-                : applicationKindActions(overridden, off, () => override(moduleName, kind), () => toggleSwitchedOff(moduleName, kind.name)));
+                : applicationKindActions(overridden, off, () => override(moduleName, kind), () => toggleSwitchedOff(moduleName, kind.name)),
+        ].filter((node): node is HTMLElement => node !== null));
     }
 
     // The card of a typeless product's source: edited in the draft; Save writes it with the product's other sources.

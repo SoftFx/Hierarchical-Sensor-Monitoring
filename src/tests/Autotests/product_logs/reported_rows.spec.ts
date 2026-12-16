@@ -231,7 +231,9 @@ test.describe('Product logs page: removing a reported row', () => {
     // With the product chosen in "State of", the same kinds, with their hosts' state.
     await page.locator('#plKindStateOf').selectOption(productId);
     await counters.getByRole('button', { name: 'counters', exact: true }).click();
-    await expect(card).toContainText('hosts ok');
+    // A local server sends it to no host (it has no log store): the card says so and why, not "0/0 hosts ok".
+    await expect(card.locator('[data-pl-declared-hosts]')).toHaveText(/^Not sent: ./);
+    await expect(card).not.toContainText('null');
 
     // A report without kinds leaves the row none.
     await report();
