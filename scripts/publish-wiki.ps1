@@ -46,6 +46,7 @@ $CommitPrefix = "Publish $Source from "
 
 function Invoke-Git {
     # A plain function, so that git options such as -o and -C reach git instead of PowerShell.
+    # PowerShell drops a bare -- in such a call: write it as '--'.
     & git @args
     if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed with exit code $LASTEXITCODE" }
 }
@@ -173,7 +174,7 @@ try {
 
     # 4. Publish.
     foreach ($name in @($added + $updated + $taken)) {
-        if ($current.ContainsKey($name) -and $current[$name] -cne $name) { Invoke-Git -C $wiki mv -f -- $current[$name] $name }
+        if ($current.ContainsKey($name) -and $current[$name] -cne $name) { Invoke-Git -C $wiki mv -f '--' $current[$name] $name }
         Write-Text (Join-Path $wiki $name) (Read-Text (Join-Path $srcDir $name))
     }
     if ($Prune) { foreach ($name in $gone) { Remove-Item (Join-Path $wiki $name) } }
