@@ -541,10 +541,6 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string State { get; init; }
 
         public string Detail { get; init; }
-
-        // What the server says of the kind whatever its state (#2118, server 3.46.19): on a container category whose parsing
-        // has a start pattern, that the hosts do not apply it to containers yet. Null when nothing.
-        public string Note { get; init; }
     }
 
 

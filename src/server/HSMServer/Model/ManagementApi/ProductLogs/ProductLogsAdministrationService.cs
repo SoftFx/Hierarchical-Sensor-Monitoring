@@ -215,7 +215,6 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             ReadOnHost = k.ReadOnHost,
             State = ProductLogsDtoMapper.ModuleStateName(k.State),
             Detail = k.Detail,
-            Note = k.Note,
         };
 
         /// <summary>The transforms the product's rules make for its hosts, as step 3 puts them into a host configuration.</summary>

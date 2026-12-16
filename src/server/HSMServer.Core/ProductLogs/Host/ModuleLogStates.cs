@@ -42,11 +42,8 @@ namespace HSMServer.Core.ProductLogs.Host
     /// declared kind's, or a type's kind's where the module's reporting hosts read the folder,
     /// <see cref="ProductLogsService.HostsReading"/>); null when every host does, and on a collector's row (the row names its host).
     /// </summary>
-    /// <see cref="Note"/>: what the server says of the kind whatever its state, such as a container category's start pattern
-    /// that is not applied yet (#2118, server 3.46.19); null when nothing.
     public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts,
-        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null, string Note = null,
-        string ReadOnHost = null);
+        bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null, string ReadOnHost = null);
 
 
     /// <summary>

@@ -620,12 +620,9 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("container:api/out", apiKind.SourceId);
             Assert.Equal(api, apiKind.ComponentId);
             Assert.Equal("host-1", Assert.Single(apiKind.Hosts).Host);
-            // The start pattern is applied on containers (agent 0.18.18): no note.
-            Assert.Null(apiKind.Note);
 
             Assert.Equal(ModuleLogState.Problem, states[1].State);
             Assert.Contains("read by product Other", states[1].Detail);
-            Assert.Null(states[1].Kinds[0].Note);
 
             Assert.Equal(ModuleLogState.Waiting, states[2].State);
             Assert.Contains("no host reports it yet", states[2].Detail);
