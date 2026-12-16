@@ -4835,6 +4835,7 @@ fn a_product_goes_back_to_what_ran_last_not_to_what_the_agent_found_at_its_start
 /// Finding 18: a container held for its source's read errors is remembered for hours, its source
 /// may be gone meanwhile. The source then has no state, so it takes no place among the 100.
 #[test]
+#[ignore = "needs root: a root-owned policy; CI: the probe-linux job's root step"]
 fn a_source_that_is_gone_has_no_state_though_its_container_is_held() {
     let (dir, world, mut helper) = not_read_helper("gone-hold");
     let start = std::time::Instant::now();
