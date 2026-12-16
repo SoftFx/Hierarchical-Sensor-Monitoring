@@ -21,6 +21,8 @@ param(
 #   publish. Those pages are updated freely, unless the last commit on the page in the wiki is not one
 #   of this script: then somebody edited it there, and it is a conflict too. Bring the edit into
 #   docs/wiki first, then name the page in -Overwrite.
+# - An owned page that somebody deleted in the wiki is a conflict as well: remove it from docs/wiki, or
+#   name it in -Overwrite to publish it again.
 # - A page that exists in the wiki but is not owned (for example Home.md written by hand) is a
 #   conflict. A conflict is replaced only when named in -Overwrite; from then on the page is owned.
 # - GitHub treats page names that differ only in case (Access-keys, Access-Keys) as one page, and shows
@@ -92,7 +94,7 @@ try {
     }
 
     # 2. The wiki as it is now.
-    Invoke-Git -c core.autocrlf=false clone --quiet $WikiUrl $wiki
+    Invoke-Git clone --quiet --config core.autocrlf=false $WikiUrl $wiki
     $manifestPath = Join-Path $wiki $Manifest
     $owned = @()
     if (Test-Path $manifestPath) {
@@ -113,7 +115,13 @@ try {
         $current[$file.Name] = $path
     }
     foreach ($page in $pages) {
-        if (-not $current.ContainsKey($page.Name)) { $added += $page.Name; continue }
+        if (-not $current.ContainsKey($page.Name)) {
+            # Published before and gone: somebody deleted or renamed it in the wiki.
+            if ($owned -notcontains $page.Name) { $added += $page.Name }
+            elseif ($Overwrite -contains $page.Name) { $taken += $page.Name }
+            else { $conflicts += $page.Name }
+            continue
+        }
         $target = Join-Path $wiki $current[$page.Name]
         if ($current[$page.Name] -ceq $page.Name -and (Read-Text $target) -ceq (Read-Text $page.FullName)) { $unchanged += $page.Name; continue }
         if ($owned -contains $page.Name -and -not (Test-EditedByHand $current[$page.Name])) { $updated += $page.Name; continue }
@@ -141,23 +149,25 @@ try {
     if ($unknownOverwrite) { throw "-Overwrite names pages that are not in '$Source': $($unknownOverwrite -join ', ')" }
     if ($conflicts) {
         Write-Host ""
-        Write-Host "Conflicts: these wiki pages differ, and a person wrote them or edited them since the last publish:" -ForegroundColor Yellow
+        Write-Host "Conflicts: a person wrote these wiki pages, or edited or deleted them since the last publish:" -ForegroundColor Yellow
         foreach ($name in $conflicts) {
-            $last = (& git -C $wiki log -1 --format="%an, %ad" --date=short -- $current[$name]).Trim()
-            $now = if ($current[$name] -cne $name) { ", there as $($current[$name])" } else { '' }
+            $there = $current.ContainsKey($name)
+            $path = if ($there) { $current[$name] } else { $name }
+            $last = ([string](& git -C $wiki log -1 --format="%an, %ad" --date=short -- $path)).Trim()
+            $now = if (-not $there) { ", deleted there" } elseif ($path -cne $name) { ", there as $path" } else { '' }
             Write-Host "  $name$now (last changed by $last)" -ForegroundColor Yellow
         }
         Write-Host "Replace them only on purpose: add -Overwrite $($conflicts -join ',')" -ForegroundColor Yellow
         if ($Apply) { throw "Not published: unresolved conflicts." }
     }
 
-    if (-not ($added -or $updated -or $taken -or ($Prune -and $gone))) {
+    if (-not ($conflicts -or $added -or $updated -or $taken -or ($Prune -and $gone))) {
         Write-Host "Nothing to publish."
         return
     }
     if (-not $Apply) {
         Write-Host ""
-        Write-Host "Dry run: nothing was pushed. Add -Apply to publish."
+        Write-Host ("Dry run: nothing was pushed. " + $(if ($conflicts) { "Resolve the conflicts above first." } else { "Add -Apply to publish." }))
         return
     }
 

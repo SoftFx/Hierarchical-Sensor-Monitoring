@@ -247,8 +247,8 @@ merged pages) to the GitHub wiki. Without `-Apply` it only prints the plan.
 The wiki is also edited by hand, so the script keeps a list of the pages it published
 (`.docs-wiki-pages` in the wiki repository) and touches only those:
 
-- a page it owns is updated freely, unless somebody edited it in the wiki since the last publish: that is
-  a conflict too, and the edit goes into `docs/wiki/` first;
+- a page it owns is updated freely, unless somebody edited or deleted it in the wiki since the last
+  publish: that is a conflict too, and the change goes into `docs/wiki/` first;
 - a page that exists but is not owned, and differs, is a conflict: it is replaced only when named in
   `-Overwrite`, and owned from then on;
 - a page is deleted only with `-Prune`, and only when it is owned, not edited in the wiki since, and

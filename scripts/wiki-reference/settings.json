@@ -1,5 +1,22 @@
 {
-  "_comment": "Descriptions of the keys of Config/appsettings.json for docs/wiki/Reference-Server-Settings.md. scripts/wiki_reference.py fails when a key of the server's file has no entry here, or an entry has no key.",
+  "_comment": "Descriptions of the keys of Config/appsettings.json for docs/wiki/Reference-Server-Settings.md. scripts/wiki-reference.py fails when a key of the server's file has no entry here, or an entry has no key. 'private' lists the keys whose value is a secret or describes one installation: they are empty on a fresh server, and the script refuses a file where they are not. Add such a new key to both lists.",
+  "private": [
+    "ServerCertificate.Name",
+    "ServerCertificate.Key",
+    "BackupDatabase.SftpConnectionConfig.Address",
+    "BackupDatabase.SftpConnectionConfig.Port",
+    "BackupDatabase.SftpConnectionConfig.Username",
+    "BackupDatabase.SftpConnectionConfig.Password",
+    "BackupDatabase.SftpConnectionConfig.PrivateKeyFileName",
+    "BackupDatabase.SftpConnectionConfig.PrivateKey",
+    "BackupDatabase.SftpConnectionConfig.RootPath",
+    "Telegram.BotName",
+    "Telegram.BotToken",
+    "Agent.ExternalConnectionUrl",
+    "Oidc.Authority",
+    "Oidc.ClientId",
+    "Oidc.AdminGroup"
+  ],
   "sections": {
     "ServerCertificate": "The certificate HSM itself serves. Used when HSM is exposed directly (docker-compose.direct.yml); behind the bundled Caddy, clients see Caddy's certificate.",
     "BackupDatabase": "Backups of the server's settings databases (folders, products, sensors, users, keys, dashboards) into DatabasesBackups, optionally copied to SFTP.",

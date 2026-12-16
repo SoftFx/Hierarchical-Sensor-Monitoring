@@ -417,6 +417,19 @@ def flatten(node, prefix=""):
             yield name, value
 
 
+def check_fresh(settings):
+    """The page shows the values of this file as defaults and is public: refuse the file of a configured server."""
+    private = json.loads(SETTINGS.read_text(encoding="utf-8"))["private"]
+    keys = dict(flatten(settings))
+    unknown = [k for k in private if k not in keys]
+    if unknown:
+        sys.exit(f"'private' in scripts/wiki-reference/settings.json names keys the server does not have: {', '.join(unknown)}")
+    filled = [k for k in private if keys[k] not in ("", None)]
+    if filled:  # name the keys, never their values
+        sys.exit("This appsettings.json is from a configured server: its values must not reach a public page. "
+                 f"Use the file of a fresh server. Keys with a value: {', '.join(filled)}")
+
+
 def page_server_settings(settings):
     known = json.loads(SETTINGS.read_text(encoding="utf-8"))
     keys = dict(flatten(settings))
@@ -463,6 +476,7 @@ def main():
         spec, tools, settings = load_from_server(args.server.rstrip("/"), args.insecure, os.environ.get("HSM_API_TOKEN"), args.appsettings)
     else:
         ap.error("pass --server or --input-dir")
+    check_fresh(settings)
     if args.dump_dir:
         dump(args.dump_dir, spec, tools, settings)
 
