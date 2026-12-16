@@ -226,10 +226,10 @@ At its disk limit a class drops its oldest days, for every product in it.
 **Files on the host.** HSM never deletes the files of a module's folder: the application, or you, must clean
 them up. One folder is different: `/var/log/hsm/<module>/<kind>/` on Linux and
 `%ProgramData%\HSM\logs\<module>\<kind>\` on Windows. Files there are read without steps 2 and 3, but
-only for the product whose own key the probe or agent uses. A file there is deleted when the store has all
-of it and nothing has written to it for an hour. A file that could not be delivered is deleted too, once it
-is older than its class keeps lines. To keep such files, set `"deleteUndelivered": false` in the host's
-`logs-policy.json`.
+only for the product whose own key the probe or agent uses, and that key needs `canSendLogs` too. A file
+there is deleted when the store has all of it and nothing has written to it for an hour. A file that could
+not be delivered is deleted too, once it is older than its class keeps lines. To keep such files, set
+`"deleteUndelivered": false` in the host's `logs-policy.json`.
 
 ## If it fails
 
