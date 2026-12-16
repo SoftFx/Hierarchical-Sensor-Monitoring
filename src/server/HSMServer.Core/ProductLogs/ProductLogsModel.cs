@@ -48,8 +48,8 @@ namespace HSMServer.Core.ProductLogs
         // A name the product had before a rename: its stored lines still carry it.
         FormerName = 1,
 
-        // Found in the name field of an existing store, equal to the product's name (attached by itself) or attached by
-        // an administrator from the list of unattached names.
+        // Found in the name field of an existing store, equal to the product's name: attached by the server itself. One an
+        // administrator attaches from the list of unattached names is an administrator's.
         Store = 2,
 
         // The product's own name in a tenant it no longer writes to (its folder moved to another tenant).
@@ -416,8 +416,20 @@ namespace HSMServer.Core.ProductLogs
         /// module containers need not count (#2118, server 3.46.19): they are read only through a container category of the
         /// product's type, and a product with a type has its logs in use already; a product without a type reads none of
         /// them, so with containers alone it has no host configuration, as before them.
+        /// It says that lines of the product exist or may come (its names, tenant, orphans, sensors and links go by it), not
+        /// that its hosts collect anything: <see cref="CollectsLogs"/>.
         /// </summary>
         public bool HasLogs => ProductType is not null || Names.Count > 0 || Sources.Count > 0 || ModuleFolders.Count > 0;
+
+        /// <summary>
+        /// Whether someone set up the collection of the product's logs: a type, a source, a module folder, or a log name an
+        /// administrator added. Only then do its hosts get a configuration, the implicit conventional root included. A name
+        /// the server added itself (found in a store, the name before a rename, the tenant before a move) says that lines
+        /// exist, so <see cref="HasLogs"/> holds, and starts nothing: without this, the old lines of a product whose type and
+        /// sources were removed would start its agents again.
+        /// </summary>
+        public bool CollectsLogs => ProductType is not null || Sources.Count > 0 || ModuleFolders.Count > 0 ||
+            Names.Any(n => n.Origin == LogNameOrigin.Administrator);
     }
 
 

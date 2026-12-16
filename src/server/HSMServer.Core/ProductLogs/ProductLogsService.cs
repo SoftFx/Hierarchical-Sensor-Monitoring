@@ -1657,8 +1657,9 @@ namespace HSMServer.Core.ProductLogs
         /// sources in effect and rules. A conflict while a stored row it needs cannot be read (the masking rules of all
         /// types, the product's own row, its type, its folder's tenant): a configuration without the masking rules would let
         /// the credentials they mask leave the host, and one in the default tenant would write the product's lines where
-        /// they can never be moved from. NotFound for an unknown product; Ok with a null value when the product's logs are
-        /// not in use (nothing is composed for it).
+        /// they can never be moved from. NotFound for an unknown product; Ok with a null value when nobody set up the
+        /// collection of the product's logs (<see cref="ProductLogs.CollectsLogs"/>: nothing is composed for it, though its
+        /// old lines may be in the store).
         /// </summary>
         public ProductLogsResult<Host.HostLogInput> GetHostInput(Guid productId)
         {
@@ -1679,7 +1680,7 @@ namespace HSMServer.Core.ProductLogs
                 if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
                     return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
-                if (!model.HasLogs)
+                if (!model.CollectsLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
 
                 // The type's sources the product switched off (#2102) and the sources of the declared kinds the type switched
@@ -1868,8 +1869,12 @@ namespace HSMServer.Core.ProductLogs
             if (oldName != product.DisplayName)
             {
                 // The new name is the own name again: an entry of it in the product's tenant says nothing more. One kept for
-                // another tenant stays, since the lines written under it are there.
-                names.RemoveAll(n => n.Name == product.DisplayName && (n.Tenant is null || n.Tenant == newTenant));
+                // another tenant stays, since the lines written under it are there; so does one an administrator added that
+                // alone sets up the collection of the product's logs (CollectsLogs): a rename must not stop its agents.
+                var others = names.Where(n => n.Name != product.DisplayName || n.Tenant is not null && n.Tenant != newTenant).ToList();
+
+                if ((current with { Names = others }).CollectsLogs == current.CollectsLogs)
+                    names = others;
 
                 // Only a product with logs in use has lines under the old name; any other product leaves it free, so it can
                 // be created again once the product is gone.
