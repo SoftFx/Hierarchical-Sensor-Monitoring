@@ -12,8 +12,8 @@ access from Grafana to `https://<HSM_DOMAIN>`.
 1. **Choose the sensors.** In the tree, open the context menu of a product, node or sensor and choose
    **Enable Grafana**. Only these can be read. The ready-made sensors of the agent and the collectors
    have it on from the start.
-2. **Create an access key** for Grafana in that product, with the permission to read sensor data
-   (**Configuration → Access keys**). One key serves one product; add one data source per product.
+2. **Create an access key** for Grafana in that product, with the permission to read sensor data,
+   see [Access Keys](Access-Keys#make-a-key). One key serves one product; add one data source per product.
 3. **In Grafana add a data source** of the type **JSON**:
    - **URL:** `https://<HSM_DOMAIN>/grafana/JsonDatasource`
    - **Custom HTTP headers:** name `Key`, value `<ACCESS_KEY>`

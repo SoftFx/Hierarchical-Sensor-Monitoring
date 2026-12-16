@@ -65,7 +65,6 @@ deleting data included.
 | `.env` | DNS provider tokens and the SSO client secret |
 | `Databases`, `DatabasesBackups` | All data and settings |
 | `Config` | Server settings and the keys of web sessions |
-
 | `LargeFiles` | Crash dumps, which can contain passwords and customer data |
 
 Restrict them to the account that runs Docker, and include them in your host backups, see

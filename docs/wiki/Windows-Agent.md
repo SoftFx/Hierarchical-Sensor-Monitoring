@@ -63,7 +63,8 @@ a restart.
 
 The agent does not update itself. Two ways to update a machine:
 
-- **From the machine**, in a prompt started as Administrator. The first command only shows the versions:
+- **From the machine**, from agent 0.6.8 on, in a prompt started as Administrator. The first command only
+  shows the versions:
 
   ```bat
   "%ProgramFiles%\HSM Agent\hsm-agent.exe" --check-update
@@ -74,8 +75,8 @@ The agent does not update itself. Two ways to update a machine:
   server certificate add `--allow-untrusted`.
 - **With a new bundle:** download it and run its install script. It keeps the existing `config.json`.
 
-Agents before 0.6.8 do not know `--update`. Version 0.6.7 updates itself one last time; older ones need a
-new bundle.
+An older agent needs a new bundle, except 0.6.7: it still updates itself one last time, when the server
+offers a newer version. The version of the agent is shown by its sensor `Version` under `.module`.
 
 ## Remove
 

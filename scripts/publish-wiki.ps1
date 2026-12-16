@@ -78,7 +78,7 @@ try {
     }
 
     # 2. The wiki as it is now.
-    Invoke-Git -c core.autocrlf=false clone --quiet --depth 1 $WikiUrl $wiki
+    Invoke-Git -c core.autocrlf=false clone --quiet $WikiUrl $wiki
     $manifestPath = Join-Path $wiki $Manifest
     $owned = @()
     if (Test-Path $manifestPath) {

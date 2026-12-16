@@ -20,7 +20,7 @@ Some data has only one way in: rows with several numbers go through a collector,
 ## What they have in common
 
 - Every source sends with an **access key** of one product. Create one key per source, so that one
-  source can be blocked on its own (**Configuration → Access keys**).
+  source can be blocked on its own, see [Access Keys](Access-Keys).
 - A source pushes values to HSM. HSM does not poll or scrape anything.
 - The first value sent to a new path creates the sensor.
 

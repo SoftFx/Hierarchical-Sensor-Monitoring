@@ -1,6 +1,6 @@
 # Initiative: Rebuild the HSM wiki for external users and AI agents
 
-> Owner: shared | Last reviewed: 2026-12-15 | Status: every planned page is written; to be proposed as one PR (the per-wave PRs #1992, #1995, #1996, #1997 were closed in its favour); not published | Canonical: yes
+> Owner: shared | Last reviewed: 2026-12-16 | Status: every planned page is written; to be proposed as one PR (the per-wave PRs #1992, #1995, #1996, #1997 were closed in its favour); not published | Canonical: yes
 
 ## Problem
 
