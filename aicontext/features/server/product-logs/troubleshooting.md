@@ -76,8 +76,8 @@ The sensor `Product logs/Sources/<source>` (both agents; `SourceState` in `statu
 | `deletion off` | The agent cannot tell its delivered files (or cannot delete at all). Its files go only after their retention, or never. The comment says why (for the hidden-name case, which source and the remedy above). |
 | `line too long` | A file has a line over the limit, which Vector discarded. The file goes after its retention. |
 | `undelivered deleted` | The last deletion pass deleted an undelivered file. Until the next pass. |
-| `read twice` | Linux, since 0.18.18: the source reads containers another source (of this or of another product on the host) reads too, so their lines are stored twice. The comment names the container, the other product and why it could not be left out. Usual remedy: name the container in one of the two products only. |
-| `not applied` | The server's configuration for it was refused; the last good one runs. A double read is named after the reason (`…; read twice: …`), also for `error`. |
+| `read twice` | Linux, since 0.18.18: the source reads containers another source (of this or of another product on the host) reads too, so their lines are stored twice. The comment names the container and the other source or product. Usual remedy: look for a source in another state than `ok` in either product (a product shares containers only while all of its configuration is in effect), else name the container in one of them only. |
+| `not applied` | The server's configuration for it was refused; the last good one runs. A double read is named first (`read twice: …`, then the reason on the next line), also for `error`. |
 | `error` | The agent could not look at its files. |
 
 ## What the hosts write to their logs

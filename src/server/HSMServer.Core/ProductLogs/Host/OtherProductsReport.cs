@@ -31,7 +31,26 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <see cref="Said"/>: the agent's own words, read by <see cref="ProductLogHosts"/> only: on an agent that ships several
     /// products they may name the others' components, files and folders, so they are never shown.
     /// </summary>
-    public sealed record AgentLogReport(AgentLogReportKind Kind, string Version = null, string Said = "");
+    public sealed partial record AgentLogReport(AgentLogReportKind Kind, string Version = null, string Said = "")
+    {
+        // "<version> stays in effect" (shipper.rs), "<version> is in effect", "<version> is partly in effect" (sensors.rs).
+        [GeneratedRegex("([0-9a-f]{16}) (?:stays|is|is partly) in effect", RegexOptions.RightToLeft)]
+        internal static partial Regex StaysInEffect();
+
+        // The version named is not in effect: not fetched, not taken by the part of the agent that applies it, or not yet.
+        [GeneratedRegex("^not fetched: |not handed over to the helper|not fully applied: (?:not fetched: |not applied yet$|[^:]{1,60} (?:did not take it: |has not taken it ))|; nothing is in effect$")]
+        private static partial Regex IsNotInEffect();
+
+
+        /// <summary>The version the host runs, in whole or in part, by what the agent says; null when it does not say it.</summary>
+        public string InEffect => Kind switch
+        {
+            AgentLogReportKind.Applied => Version,
+            AgentLogReportKind.NotApplied when StaysInEffect().Match(Said) is { Success: true } kept => kept.Groups[1].Value,
+            AgentLogReportKind.NotApplied when !IsNotInEffect().IsMatch(Said) => Version,
+            _ => null,
+        };
+    }
 
 
     /// <summary>

@@ -358,7 +358,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         // The helper's checks of what a docker_logs source carries for the claims (schema::check_docker_extras), mirrored:
         // the cases of the helper's what_a_module_container_source_carries_is_refused_when_it_is_not_well_formed, and
-        // excludeContainerNames, which only the helper writes.
+        // leftOut, which only the helper writes.
         [Fact]
         public void WhatAModuleContainerSourceCarries_IsRefusedWhenItIsNotWellFormed()
         {
@@ -388,11 +388,12 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ("prefix not a boolean", s => s["sources"]!["ctr"]!["module"]!["containers"]![0]!["prefix"] = "yes"),
                 ("a name that is not a container's", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["containers"]![0]!["name"] = "a\"b"),
                 ("a source id that is not one", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["source"] = "Other"),
+                ("a source id with a line feed", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["source"] = "other\n"),
                 ("leaving out nothing", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["containers"] = new JsonArray()),
                 ("leaving out too many", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["containers"] = new JsonArray(
                     [.. Enumerable.Range(0, HostConfigurationSchema.MaxListedContainers + 1).Select(i => (JsonNode)new JsonObject { ["name"] = $"app-{i:D3}" })])),
                 ("a start pattern with a control character", s => s["sources"]!["ctr"]!["startPattern"] = "^a\tb"),
-                ("exact names only the helper writes", s => s["sources"]!["ctr"]!["excludeContainerNames"] = new JsonArray("app-api")),
+                ("what only the helper writes", s => s["sources"]!["ctr"]!["leftOut"] = new JsonArray()),
                 // As the helper's serde refuses them (review of 5f0d60b4f, point 8).
                 ("leaving out for its own source", s => s["sources"]!["ctr"]!["leaveOut"]![0]!["source"] = "ctr"),
                 ("leaveOut null", s => s["sources"]!["ctr"]!["leaveOut"] = null),
@@ -713,8 +714,9 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         // An agent of another product that runs this product's configuration with module containers (agent 0.18.18) posts
         // this source's state in its own product's tree: read, or a problem with the reason when another product that listed
-        // the container first reads it; not reported yet: waited for. One that runs the configuration without them is older.
-        // Finding 5 of the review: such an agent refusing a folder of the product says nothing of the containers' source.
+        // the container first reads it; not reported yet: waited for, whatever it says of the whole configuration. An older
+        // agent posts none: whether it reads the containers is not known, and (finding 5 of the review of server 3.46.19) its
+        // refusal of a folder says nothing of them.
         [Fact]
         public void AnAgentOfAnotherProduct_SaysPerSourceWhetherItReadsTheContainers()
         {
@@ -743,9 +745,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ModuleLogState.Read, notYet[1].State);
 
             var older = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Applied, null)]);
-            Assert.Equal(ModuleLogState.Problem, older[0].State);
-            Assert.Equal($"host-2: out: {ModuleLogStates.NeedsAgent}", older[0].Detail);
-            Assert.Equal("needs agent", Assert.Single(older[0].Kinds[0].Hosts).State);
+            Assert.Equal(ModuleLogState.Waiting, older[0].State);
+            Assert.Contains(ModuleLogStates.SharedHostNotKnown, older[0].Detail);
+            Assert.Equal("not known", Assert.Single(older[0].Kinds[0].Hosts).State);
+
+            var none = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused, [])]);
+            Assert.Equal((ModuleLogState.Waiting, $"host-2: out: {ModuleLogStates.SharedHostNotReported}"), (none[0].State, none[0].Detail));
 
             var folderRefused = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused, null, "/srv/shop/api/logs")]);
             Assert.Equal(ModuleLogState.Waiting, folderRefused[0].State);
@@ -767,30 +772,59 @@ namespace HSMServer.Core.Tests.ProductLogs
             var product = Product();
             var composition = Gated(type, product);
             var api = Entry(composition.ModuleContainers, "container:api/out").ComponentId;
-            const string twice = "container 'shop-api' is read here and by product Shop too: this source leaves out 256 exact names already";
+            const string twice = "container 'shop-api' is read here and by product Shop too";
 
             var own = ModuleLogStates.OfContainers(product, type, States(composition, null, ("host-1", api, "read twice", twice, HostPlatform.Linux)))[0];
             Assert.Equal((ModuleLogState.Problem, $"host-1: out: read twice ({twice})"), (own.State, own.Detail));
             Assert.Equal(("host-1", "read twice", twice), own.Kinds[0].Hosts.Single() is var host ? (host.Host, host.State, host.Detail) : default);
 
-            ProductLogHost Shared(ProductLogHostState state, string said, string detail) =>
-                new("host-2", state, "text of the host", DateTime.UtcNow, false, HostPlatform.Linux, true, [],
-                    [new("p2038a1d4-src-container-x", "container:api/out", said, detail, DateTime.UtcNow)]);
-
-            var shared = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Applied, "read twice", twice)])[0];
+            var shared = OnASharedHost(type, product, composition, "read twice", twice);
             Assert.Equal((ModuleLogState.Problem, $"host-2: out: read twice ({twice})"), (shared.State, shared.Detail));
+        }
 
-            // Beside a refused file: both are said, Vector's words are not.
-            var refused = ModuleLogStates.OfContainers(product, type, States(composition),
-                [Shared(ProductLogHostState.Refused, "not applied", $"x.json 1: component p0000000a-src-other; read twice: {twice}")])[0];
-            Assert.Equal((ModuleLogState.Problem, $"host-2: out: not applied (text of the host; read twice: {twice})"), (refused.State, refused.Detail));
-            refused = ModuleLogStates.OfContainers(product, type, States(composition),
-                [Shared(ProductLogHostState.Refused, "error", $"container 'shop-api': not read; not applied: x.json 1: component p0000000a-src-other")])[0];
-            Assert.Equal($"host-2: out: error (container 'shop-api': not read; not applied: text of the host)", refused.Detail);
+        private static ModuleContainersState OnASharedHost(LogProductType type, LogModel product, HostComposition composition, string state, string detail, bool isCurrent = true) =>
+            ModuleLogStates.OfContainers(product, type, States(composition),
+            [
+                new("host-2", ProductLogHostState.Refused, "text of the host", DateTime.UtcNow, false, HostPlatform.Linux, true, [],
+                    [new("p2038a1d4-src-container-x", "container:api/out", state, detail, DateTime.UtcNow, isCurrent)]),
+            ])[0];
 
-            // "ok" on a host that refuses the whole configuration is of what it keeps: the problem stays.
-            var kept = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused, "ok", null)])[0];
-            Assert.Equal((ModuleLogState.Problem, "host-2: out: text of the host"), (kept.State, kept.Detail));
+        // The agent of another product (agent 0.18.18) says of a source what may name that product's files, folders and
+        // components: only the claims' own words, its first line, are shown, else the state and a fixed sentence.
+        [Theory]
+        [InlineData("not applied", "x.json 1: component p0000000a-src-other: /srv/other", "not applied (the agent's log on that host says why)")]
+        [InlineData("error", "container 'other-db': not read: read twice: no", "error (the agent's log on that host says why)")]
+        [InlineData("error", null, "error (the agent's log on that host says why)")]
+        [InlineData("not applied", "read twice: container 'shop-api' is read here and by product Shop too;\nx.json 1: /srv/other",
+            "not applied (read twice: container 'shop-api' is read here and by product Shop too; the agent's log on that host says why)")]
+        [InlineData("read twice", "container 'shop-api' is read here and by product Shop too;\ncontainer 'other-db': not read",
+            "read twice (container 'shop-api' is read here and by product Shop too; the agent's log on that host says why)")]
+        [InlineData("error", "read by product Shop, which listed it first: container 'shop-api' is read there, not by this source",
+            "error (read by product Shop, which listed it first: container 'shop-api' is read there, not by this source)")]
+        public void AnAgentOfAnotherProduct_IsNeverQuoted_ButForWhatItsClaimsSay(string state, string detail, string shown)
+        {
+            var type = Type();
+            var product = Product();
+            var api = OnASharedHost(type, product, Gated(type, product), state, detail);
+
+            Assert.Equal((ModuleLogState.Problem, $"host-2: out: {shown}"), (api.State, api.Detail));
+            Assert.Equal(shown, api.Kinds[0].Hosts.Single() is var host ? $"{host.State} ({host.Detail})" : null);
+        }
+
+        // An "ok" counts for the current configuration only; a state that is not ok is shown whatever it is of.
+        [Fact]
+        public void AnOkOfAnEarlierConfiguration_IsWaitedFor_AndAnyOtherStateIsShown()
+        {
+            var type = Type();
+            var product = Product();
+            var composition = Gated(type, product);
+
+            var ok = OnASharedHost(type, product, composition, "ok", null, isCurrent: false);
+            Assert.Equal(ModuleLogState.Waiting, ok.State);
+            Assert.StartsWith("host-2: out: the host does not run the current configuration yet", ok.Detail);
+
+            Assert.Equal(ModuleLogState.Problem, OnASharedHost(type, product, composition, "error", null, isCurrent: false).State);
+            Assert.Equal(ModuleLogState.Read, OnASharedHost(type, product, composition, "ok", null).State);
         }
 
         // Finding 6: a host whose platform is not known is not a Windows host.

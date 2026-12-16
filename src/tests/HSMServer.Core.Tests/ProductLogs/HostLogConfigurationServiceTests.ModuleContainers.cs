@@ -1,3 +1,4 @@
+using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Model;
 using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.ProductLogs;
@@ -191,12 +192,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.StartsWith(HostNaming.TagOf(product.Id) + "-src-container-", api);
 
             const string lost = "read by product Shop, which listed it first: container 'shop-api' is read there, not by this source";
-            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{api}", "error", lost);
-            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{worker}", "ok");
-            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Sources/src-own", "ok");
             await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Configuration", "00000000000000b1 applied");
             await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
                 $"serves also: {product.DisplayName}; {product.DisplayName}: applied {newer.Configuration.VersionFor(knownSources: true)}");
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{api}", "error", lost);
+            await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{worker}", "ok");
+            await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Sources/src-own", "ok");
 
             var states = hosts.GetStates(product.Id);
             var row = Assert.Single(hosts.GetProductHosts(states, []));
@@ -215,17 +216,19 @@ namespace HSMServer.Core.Tests.ProductLogs
             var own = hosts.GetStates(infra.Id).Hosts.Single();
             Assert.Equal(["src-own"], own.Sources.Select(s => s.ComponentId));
 
-            // On the configuration without module containers the agent is older: none taken.
+            // An older agent runs the configuration without module containers and posts no states (its sensors of a newer
+            // one's are left in the tree): none taken, not even an empty list.
+            var old = DateTime.UtcNow.AddMinutes(30);
             await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
-                $"serves also: {product.DisplayName}; {product.DisplayName}: applied {additional.Configuration.VersionFor(knownSources: true)}");
+                $"serves also: {product.DisplayName}; {product.DisplayName}: applied {additional.Configuration.VersionFor(knownSources: true)}", time: old);
             Assert.Null(Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).Sources);
         }
 
-        // Finding 6 of the review of 5f0d60b4f: each source is a file of its own and the agent refuses it alone, so each module of
-        // a product another product's agent ships shows its own state: one refused container or folder leaves the others as
-        // they are. A report that does not say which part is refused still speaks for all of them.
+        // The review of 1b2f9278e: a module's state on a host of another product's agent is what that agent posts of its source
+        // and nothing else. What it says of the whole configuration holds folder names, Vector's errors and cut texts, and is
+        // the same here whichever module's file it speaks of.
         [Fact]
-        public async Task ASharedAgentThatRefusesOneModule_LeavesTheOthersWithTheirOwnState()
+        public async Task ASharedAgent_IsJudgedPerSourceByItsStatesAlone_WhateverItSaysOfTheWhole()
         {
             var (logs, hosts) = CreateServices();
             var (type, product) = await ProductWithModuleFoldersAsync(logs);
@@ -235,16 +238,15 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var newer = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional).ModuleContainers;
             var version = newer.Configuration.VersionFor(knownSources: true);
-            var tag = HostNaming.TagOf(product.Id);
             HostSourceEntry Entry(string id) => newer.Sources.Single(s => s.SourceId == id);
 
-            Task SourceAsync(string id, string state, string detail = null) =>
-                AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{Entry(id).ComponentId}", state, detail);
-
-            async Task<(Dictionary<string, ModuleContainersState> Containers, List<ModuleFolderState> Folders, ProductLogHost Host)> SaysAsync(string problem)
+            async Task<(Dictionary<string, ModuleContainersState> Containers, List<ModuleFolderState> Folders, ProductLogHost Host)> SaysAsync(string report,
+                params (string Id, string State, string Detail)[] sources)
             {
-                await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
-                    $"serves also: {product.DisplayName}; {product.DisplayName}: {version} not fully applied: {problem}");
+                await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products", $"serves also: {product.DisplayName}; {product.DisplayName}: {report}");
+
+                foreach (var (id, state, detail) in sources)
+                    await AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{Entry(id).ComponentId}", state, detail);
 
                 var model = logs.GetProduct(product.Id).Value.Model;
                 var states = hosts.GetStates(product.Id);
@@ -254,48 +256,174 @@ namespace HSMServer.Core.Tests.ProductLogs
                 return (ModuleLogStates.OfContainers(model, of, states, rows).ToDictionary(m => m.Module), [.. ModuleLogStates.Of(model, of, states, rows)], Assert.Single(rows));
             }
 
-            const string lost = "read by product Shop, which listed it first: container 'shop-db' is read there, not by this source";
-            await SourceAsync("container:api/out", "not applied", "Vector says: component p0000000b-src-x");
-            await SourceAsync("container:worker/audit", "ok");
-            await SourceAsync("container:db/out", "error", lost);
+            var folders = newer.Sources.Where(s => s.ModuleFolder && s.Included && !s.SourceId.Contains('@')).Select(s => s.SourceId).ToList();
+            Assert.Equal(2, folders.Count);
+            ModuleKindState Kind(List<ModuleFolderState> rows, string id) => rows.SelectMany(f => f.Kinds).Single(k => k.SourceId == id);
 
-            // One module's containers refused (by Vector, after the pipeline's note on it): the others keep their own state.
-            var refused = $"{tag}-pipeline.json: '{tag}-mask' no longer reads '{tag}-stamp-x' (not in effect)";
-            var one = await SaysAsync($"{Entry("container:api/out").FileName} r2 refused: Transform \"{tag}-stamp-x\": error[E203]; {refused}");
-            Assert.Equal(ProductLogHostState.Refused, one.Host.State);
-            Assert.Equal(["container:api/out"], one.Host.RefusedSources.Keys);
-            Assert.Equal((ModuleLogState.Problem, "shared-1: out: not applied (The host refused the parsing code of a kind of this product.)"), (one.Containers["api"].State, one.Containers["api"].Detail));
-            Assert.Equal(ModuleLogState.Read, one.Containers["worker"].State);
-            Assert.Equal((ModuleLogState.Problem, $"shared-1: out: error ({lost})"), (one.Containers["db"].State, one.Containers["db"].Detail));
+            const string vector = "x.json 1: component p0000000b-src-x: '/srv/other' is not under";
 
-            var linux = one.Folders.SelectMany(f => f.Kinds.Select(k => (Row: f, Kind: k))).Where(k => k.Kind.Hosts.Any(h => h.Host == "shared-1")).ToList();
-            Assert.NotEmpty(linux);
-            Assert.All(linux, k => Assert.Equal((ModuleLogState.Read, "ok"), (k.Kind.State, k.Kind.Hosts.Single(h => h.Host == "shared-1").State)));
+            // One of each: the aggregate text names none of them and Vector's words are not shown.
+            foreach (var report in new[] { $"{version} not fully applied: x.json 1 refused: {vector}; rolled back: {vector}", $"applied {version}" })
+            {
+                var said = await SaysAsync(report,
+                [
+                    (folders[0], "not applied", $"{vector} readRoots of /etc/p.json"), (folders[1], "not applied", vector),
+                    ("container:api/out", "not applied", vector), ("container:worker/audit", "ok", null),
+                ]);
 
-            // One folder refused: its own kind asks for the folder, the module containers and the other folders do not wait.
-            var (row, kind) = linux[0];
-            var folder = await SaysAsync($"{Entry(kind.SourceId).FileName} r2 refused: source '{kind.ComponentId}': '{row.Row.Folder}' is not under readRoots of /etc/p.json");
-            Assert.Equal([row.Row.Folder], folder.Host.RefusedFolders);
-            Assert.Equal(ModuleLogState.Read, folder.Containers["worker"].State);
-            Assert.Equal($"shared-1: out: error ({lost})", folder.Containers["db"].Detail);
+                Assert.Equal((ModuleLogState.Problem, "shared-1: out: not applied (the agent's log on that host says why)"), (said.Containers["api"].State, said.Containers["api"].Detail));
+                Assert.Equal(ModuleLogState.Read, said.Containers["worker"].State);
+                // Not posted: waited for, not "read" (finding 5, and a source past the agent's 100 sensors).
+                Assert.Equal((ModuleLogState.Waiting, $"shared-1: out: {ModuleLogStates.SharedHostNotReported}"), (said.Containers["db"].State, said.Containers["db"].Detail));
 
-            foreach (var other in folder.Folders.SelectMany(f => f.Kinds).Where(k => linux.Any(l => l.Kind.SourceId == k.SourceId)))
-                Assert.Equal(other.SourceId == kind.SourceId ? ModuleLogState.NotAllowed : ModuleLogState.Read, other.State);
+                var notAllowed = Kind(said.Folders, folders[0]);
+                Assert.Equal((ModuleLogState.NotAllowed, "not applied", "its folder is not allowed on this host"),
+                    (notAllowed.State, notAllowed.Hosts.Single().State, notAllowed.Hosts.Single().Detail));
+                Assert.Contains("To allow the folder, run this", notAllowed.Detail);
+                Assert.DoesNotContain("/srv/other", notAllowed.Detail);
+                Assert.Equal((ModuleLogState.Problem, "the agent's log on that host says why"), (Kind(said.Folders, folders[1]).State, Kind(said.Folders, folders[1]).Hosts.Single().Detail));
+            }
 
-            // Which part is refused is not known: a file of no source (every source goes through it), Vector's own outcome, a
-            // cut text.
-            foreach (var whole in new[]
+            // Vector does not run: the agent says so of every source (rule 7 of its states), the report may still say applied.
+            var stopped = await SaysAsync($"applied {version}", ("container:worker/audit", "not applied", "Vector does not run"));
+            Assert.Equal(ModuleLogState.Problem, stopped.Containers["worker"].State);
+
+            // A file that could not be removed, and a fetch that failed while the current version is in effect: "ok" is "ok".
+            foreach (var report in new[] { $"{version} not fully applied: x.json not removed: {vector}", $"not fetched: GET failed; {version} stays in effect" })
+            {
+                var healthy = await SaysAsync(report, (folders[0], "ok", null), ("container:worker/audit", "ok", null), ("container:api/out", "read twice", "container 'shop-api' is read here and by product Shop too"));
+                Assert.Equal(ModuleLogState.Read, healthy.Containers["worker"].State);
+                Assert.Equal(ModuleLogState.Read, Kind(healthy.Folders, folders[0]).State);
+                Assert.Equal("shared-1: out: read twice (container 'shop-api' is read here and by product Shop too)", healthy.Containers["api"].Detail);
+            }
+
+            // Not the current version: an "ok" is waited for, any other state is shown.
+            foreach (var report in new[]
                      {
-                         $"{tag}-pipeline.json r2 refused: x",
-                         $"{tag}-pipeline.json r2 refused: x; {Entry("container:api/out").FileName} r2 refused: x",
-                         $"rolled back: {Entry("container:api/out").FileName}: x",
-                         $"{Entry("container:api/out").FileName} r2 refused: x…",
+                         "applied 00000000000000b1", $"{version} not fully applied: not fetched: timeout; 00000000000000b1 stays in effect", $"{version} not fully applied: not applied yet",
                      })
             {
-                var all = await SaysAsync(whole);
-                Assert.Null(all.Host.RefusedSources);
-                Assert.Equal(ModuleLogState.Problem, all.Containers["worker"].State);
+                var before = await SaysAsync(report,
+                    ("container:worker/audit", "ok", null), ("container:api/out", "error", vector));
+                Assert.Equal(ModuleLogState.Waiting, before.Containers["worker"].State);
+                Assert.Equal(ModuleLogState.Problem, before.Containers["api"].State);
             }
+        }
+
+        // An "ok" posted before the agent said it runs the current configuration is of the one before: the source's id stays
+        // while what it reads changes. The agents post both every minute and an unchanged report keeps its first time.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AnOkPostedBeforeTheReportOfTheCurrentConfiguration_IsWaitedFor(bool shared)
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var agent = shared ? await AddProductAsync(logs, type) : product;
+            var key = AddKey(agent, LogKey);
+
+            var newer = hosts.Get(product.Id, HostPlatform.Linux, shared ? HostConfigurationVariant.Additional : HostConfigurationVariant.Own).ModuleContainers;
+            var version = newer.Configuration.VersionFor(knownSources: true);
+            var start = DateTime.UtcNow.AddMinutes(-4);
+
+            Task ReportAsync(string state, int minute) => shared
+                ? AddValueAsync(key, agent, "web-1/.module/Product logs/Other products", $"serves also: {product.DisplayName}; {product.DisplayName}: {state}", time: start.AddMinutes(minute))
+                : AddValueAsync(key, agent, "web-1/.module/Product logs/Configuration", state.StartsWith("applied ") ? $"{state[8..]} applied" : state, time: start.AddMinutes(minute));
+
+            Task OkAsync(int minute) => AddValueAsync(key, agent,
+                $"web-1/.module/Product logs/Sources/{newer.Sources.Single(s => s.SourceId == "container:api/out").ComponentId}", "ok", time: start.AddMinutes(minute));
+
+            ModuleLogState State()
+            {
+                var model = logs.GetProduct(product.Id).Value.Model;
+                var states = hosts.GetStates(product.Id);
+
+                return ModuleLogStates.OfContainers(model, logs.GetProductType(type).Value, states, hosts.GetProductHosts(states, [])).Single(m => m.Module == "api").State;
+            }
+
+            await ReportAsync($"{version} not fully applied: not fetched: timeout; 00000000000000b1 stays in effect", 0);
+            await OkAsync(0);
+            Assert.Equal(ModuleLogState.Waiting, State());
+
+            await ReportAsync($"applied {version}", 1);
+            Assert.Equal(ModuleLogState.Waiting, State());
+
+            await OkAsync(1);
+            Assert.Equal(ModuleLogState.Read, State());
+
+            // As the agents create it: an unchanged report keeps its first time.
+            var sensor = _valuesCache.GetSensors().Single(s => s.Root.Id == agent.Id && s.DisplayName == (shared ? "Other products" : "Configuration"));
+            await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = sensor.Id, AggregateValues = true, Initiator = InitiatorInfo.System });
+
+            await ReportAsync($"applied {version}", 2);
+            Assert.Equal(ModuleLogState.Read, State());
+        }
+
+        // A source the agent no longer posts is gone by the time of its live sensors (Host and others, every minute), not by
+        // its report, which an agent may post once an hour while it does not change.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ASourceIsStaleByTheAgentsLastSignOfLife_NotByItsUnchangedReport(bool shared)
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var agent = shared ? await AddProductAsync(logs, type) : product;
+            var key = AddKey(agent, LogKey);
+
+            var newer = hosts.Get(product.Id, HostPlatform.Linux, shared ? HostConfigurationVariant.Additional : HostConfigurationVariant.Own).ModuleContainers;
+            var version = newer.Configuration.VersionFor(knownSources: true);
+            var hourAgo = DateTime.UtcNow.AddMinutes(-50);
+
+            await AddValueAsync(key, agent, $"web-1/.module/Product logs/{(shared ? "Other products" : "Configuration")}",
+                shared ? $"serves also: {product.DisplayName}; {product.DisplayName}: applied {version}" : $"{version} applied", time: hourAgo);
+
+            foreach (var id in new[] { "container:api/out", "container:worker/audit" })
+                await AddValueAsync(key, agent, $"web-1/.module/Product logs/Sources/{newer.Sources.Single(s => s.SourceId == id).ComponentId}", "ok",
+                    time: id == "container:api/out" ? DateTime.UtcNow : hourAgo.AddMinutes(1));
+
+            List<string> Sources() => [.. (shared ? Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).Sources
+                : Assert.Single(hosts.GetStates(product.Id).Hosts).Sources).Select(s => s.SourceId)];
+
+            Assert.Equal(["container:api/out"], Sources());
+
+            // Its sources are all gone and the agent lives.
+            await AddValueAsync(key, agent, "web-1/.module/Product logs/Host", "web-1", time: DateTime.UtcNow.AddMinutes(20));
+            Assert.Empty(Sources());
+        }
+
+        // Two agents of other products on one host ship the same product: one row for the host, the states of both, the worst
+        // counts.
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public async Task TwoAgentsOnOneHost_BothSayTheirSources_TheWorstCounts(int failing)
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+
+            var newer = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional).ModuleContainers;
+            var api = newer.Sources.Single(s => s.SourceId == "container:api/out").ComponentId;
+
+            for (var i = 0; i < 2; i++)
+            {
+                var agent = await AddProductAsync(logs, type);
+                var key = AddKey(agent, LogKey);
+                await AddValueAsync(key, agent, "shared-1/.probe/Product logs/Other products",
+                    $"serves also: {product.DisplayName}; {product.DisplayName}: applied {newer.Configuration.VersionFor(knownSources: true)}");
+                await AddValueAsync(key, agent, $"shared-1/.probe/Product logs/Sources/{api}", i == failing ? "error" : "ok");
+            }
+
+            var states = hosts.GetStates(product.Id);
+            var row = Assert.Single(hosts.GetProductHosts(states, []));
+            Assert.Single(row.Others);
+
+            var module = ModuleLogStates.OfContainers(logs.GetProduct(product.Id).Value.Model, logs.GetProductType(type).Value, states, [row]).Single(m => m.Module == "api");
+            Assert.Equal(ModuleLogState.Problem, module.State);
+            Assert.Equal(["error", "ok"], module.Kinds[0].Hosts.Select(h => h.State).Order());
         }
 
         // Review of 5f0d60b4f, point 3: an agent that ships other products only posts no configuration of its own; its row

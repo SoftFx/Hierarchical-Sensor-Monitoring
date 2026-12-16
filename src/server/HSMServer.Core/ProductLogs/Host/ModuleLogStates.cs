@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 
 namespace HSMServer.Core.ProductLogs.Host
 {
@@ -68,7 +67,7 @@ namespace HSMServer.Core.ProductLogs.Host
     /// Windows agents, any other by Linux agents) and the state each host reports per source (<c>Product logs/Sources/&lt;id&gt;</c>).
     /// A pure function.
     /// </summary>
-    public static partial class ModuleLogStates
+    public static class ModuleLogStates
     {
         // The text the agents' refusal of a folder outside the host's list holds (policy.rs: "'<folder>' is not under readRoots of <file>").
         private const string ReadRootsRefusal = "readRoots";
@@ -76,12 +75,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // The state a host reports for a source it reads.
         private const string HostOk = "ok";
 
-        // The state a host reports for a source whose file it refuses.
-        private const string HostNotApplied = "not applied";
-
-        // Why a source's file is refused, in its detail or after a worse state's (report.rs, mark_not_read and mark_read_twice).
-        [GeneratedRegex("(?<=^|; )not applied: .*?(?=; read twice: |$)", RegexOptions.Singleline)]
-        private static partial Regex RefusalWords();
+        private const string NotConfirmed = "the host does not run the current configuration yet, or has not reported this source since.";
 
 
         /// <summary>
@@ -125,8 +119,8 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <param name="productHosts">The hosts that ship the product (#2118 part 6d). An agent of another product
         /// (<see cref="ProductLogHost.Shared"/>) reports no state per source, so its whole configuration speaks for each kind:
         /// applied means every file of the product is in effect and Vector runs with it, as an own source's "ok" does; not
-        /// that the folder exists or that a line was read. One that refuses some sources alone
-        /// (<see cref="ProductLogHost.RefusedSources"/>) refuses those kinds and has the others in effect.</param>
+        /// that the folder exists or that a line was read. One that posts a state per source (the Linux agent from 0.18.18,
+        /// <see cref="ProductLogHost.Sources"/>) is judged by that alone (<see cref="OfShared"/>).</param>
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
         {
             var result = new List<ModuleFolderState>();
@@ -217,27 +211,18 @@ namespace HSMServer.Core.ProductLogs.Host
                     else if (entry.Skipped is not null)
                         Note(ModuleLogState.NotSent, $"{kind.Name}: {entry.Skipped}");
 
-                    void NoteRefusal(string host, string text, bool notAllowed)
+                    void NoteHost(string host, (ModuleLogState State, string Text) said)
                     {
-                        text = $"{(string.IsNullOrEmpty(host) ? "" : $"{host}: ")}{kind.Name}: {text}";
+                        var text = $"{(string.IsNullOrEmpty(host) ? "" : $"{host}: ")}{kind.Name}: {said.Text}";
 
-                        if (notAllowed)
-                            Note(ModuleLogState.NotAllowed,
-                                $"{text.TrimEnd('.')}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host) ? "the host" : host)}: {AllowFolderCommand(platform, row.Folder)}");
-                        else
-                            Note(ModuleLogState.Problem, text);
+                        Note(said.State, said.State != ModuleLogState.NotAllowed ? text
+                            : $"{text.TrimEnd('.')}. To allow the folder, run this {AllowFolderWhere(platform)} on {(string.IsNullOrEmpty(host) ? "the host" : host)}: {AllowFolderCommand(platform, row.Folder)}");
                     }
 
                     if (entry?.ComponentId is { } component)
                         foreach (var host in hosts.Hosts)
                             foreach (var source in host.Sources.Where(s => s.ComponentId == component))
-                            {
-                                reports.Add(new ModuleKindHostState(host.Label, source.State, source.Detail));
-
-                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
-                                    NoteRefusal(host.Label, $"{source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}",
-                                        source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true);
-                            }
+                                NoteHost(host.Label, OfSource(host.Label, source, false, reports));
 
                     // Past the cap only in the configuration with the module containers (#2118): the agents on it do not read
                     // the source, those on the older configuration do (and report it above).
@@ -250,22 +235,18 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     // A row of one host is spoken for by that host's agent only; a row of every host by each agent of its platform.
                     if (entry is { Included: true })
-                        foreach (var host in (productHosts ?? []).Where(h => h.Shared && h.State != ProductLogHostState.Waiting &&
+                        foreach (var host in AgentsOf(productHosts).Where(h => h.Shared && (h.Sources is not null || h.State != ProductLogHostState.Waiting) &&
                                      (row.Host is null ? h.Platform == platform : IsHost(row.Host, h.Host, platform) && (h.Platform ?? platform) == platform)))
                         {
-                            var applied = host.State == ProductLogHostState.Applied;
-
-                            // Each source is refused alone (finding 6 of the review of 5f0d60b4f): its own kind's state, the others are in effect.
-                            if (host.RefusedSources is { } refusals)
+                            if (host.Sources is not null)
                             {
-                                var refusal = refusals.GetValueOrDefault(sourceId);
-                                reports.Add(new ModuleKindHostState(host.Host, refusal is null ? HostOk : HostNotApplied, refusal?.Text));
-
-                                if (refusal is not null)
-                                    NoteRefusal(host.Host, refusal.Text, refusal.IsFolder);
+                                foreach (var said in OfShared(host, sourceId, reports))
+                                    NoteHost(host.Host, said);
 
                                 continue;
                             }
+
+                            var applied = host.State == ProductLogHostState.Applied;
 
                             // The refusal is of another row's folder: each file is refused alone, so it says nothing of this one.
                             if (!applied && host.RefusedFolders.Count > 0 && !host.RefusedFolders.Contains(row.Folder))
@@ -277,7 +258,7 @@ namespace HSMServer.Core.ProductLogs.Host
                             reports.Add(new ModuleKindHostState(host.Host, applied ? HostOk : "not applied", applied ? null : host.Text));
 
                             if (!applied)
-                                NoteRefusal(host.Host, host.Text, host.RefusedFolders.Contains(row.Folder));
+                                NoteHost(host.Host, (host.RefusedFolders.Contains(row.Folder) ? ModuleLogState.NotAllowed : ModuleLogState.Problem, host.Text));
                         }
 
                     if (entry is { Included: true } && reports.Count == 0)
@@ -310,11 +291,19 @@ namespace HSMServer.Core.ProductLogs.Host
             $"Sent only to Linux agents {HostConfiguration.ModuleContainersSinceLinux} or later; no host of the product has applied it yet.";
 
         /// <summary>
-        /// Why a module's containers are not read yet on a host of another product's agent that runs this product's
-        /// configuration with them (#2118, Linux agent 0.18.18): it posts this source's state in its own product's tree
-        /// (<see cref="ProductLogHost.Sources"/>) with its next report.
+        /// Why the state of a module's containers on a host of another product's agent is not known (#2118, server 3.46.19):
+        /// an agent before 0.18.18 reports its whole configuration only.
+        /// </summary>
+        public const string SharedHostNotKnown = "shipped by the agent of another product, which does not report this source on its own: whether it reads the containers is not known.";
+
+        /// <summary>
+        /// Why a source is not known to be read on a host of another product's agent that posts a state per source
+        /// (<see cref="ProductLogHost.Sources"/>): not posted yet, or past the sensors the agent has (100).
         /// </summary>
         public const string SharedHostNotReported = "shipped by the agent of another product, which has not reported this source yet.";
+
+        /// <summary>What is said of a source's trouble on a host of another product's agent, whose words may name that product's files.</summary>
+        public const string SharedHostLog = "the agent's log on that host says why";
 
         /// <summary>
         /// The state of each module that reads containers (#2118, server 3.46.19): each module of the product's type with a
@@ -424,12 +413,8 @@ namespace HSMServer.Core.ProductLogs.Host
                             judged++;
 
                             foreach (var source in said)
-                            {
-                                reports.Add(new ModuleKindHostState(host.Label, source.State, source.Detail));
-
-                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
-                                    Note(ModuleLogState.Problem, $"{host.Label}: {kind.Name}: {source.State}{(string.IsNullOrEmpty(source.Detail) ? "" : $" ({source.Detail})")}");
-                            }
+                                if (OfSource(host.Label, source, false, reports) is var (state, text))
+                                    Note(state, $"{host.Label}: {kind.Name}: {text}");
                         }
                         else if (onNewer)
                         {
@@ -438,52 +423,27 @@ namespace HSMServer.Core.ProductLogs.Host
                         }
                     }
 
-                    // An agent of another product that runs this product's configuration with module containers (the Linux agent
-                    // 0.18.18) posts this source's state in its own product's tree: read, or its containers read by another
-                    // product (its claims, first listed first). One that runs the configuration without them is older.
-                    foreach (var host in (productHosts ?? []).Where(h => h.Shared && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
+                    // An agent of another product that posts a state per source is judged by it; an older one reports its whole
+                    // configuration only (part 6d): what it does with this source is not known, whatever it says of the whole.
+                    foreach (var host in AgentsOf(productHosts).Where(h => h.Shared && (h.Platform ?? HostPlatform.Linux) == HostPlatform.Linux))
                     {
                         var label = host.Host is null ? "" : $"{host.Host}: ";
                         judged++;
 
-                        // Waiting: what the agent posts is of the configuration before.
-                        var said = host.State == ProductLogHostState.Waiting ? [] : (host.Sources ?? []).Where(s => s.SourceId == sourceId).ToList();
-                        // A host that refuses some sources alone has the others in effect, as one that applied everything.
-                        var inEffect = host.State == ProductLogHostState.Applied || host.RefusedSources is { } refusals && !refusals.ContainsKey(sourceId);
-
-                        if (host.State == ProductLogHostState.Waiting)
+                        if (host.Sources is not null)
+                        {
+                            foreach (var (state, text) in OfShared(host, sourceId, reports))
+                                Note(state, $"{label}{kind.Name}: {text}");
+                        }
+                        else if (host.State == ProductLogHostState.Applied)
+                        {
+                            reports.Add(new ModuleKindHostState(host.Host, "not known", SharedHostNotKnown));
+                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotKnown}");
+                        }
+                        else if (host.State == ProductLogHostState.Waiting)
                             Note(ModuleLogState.Waiting, $"{label}{kind.Name}: the agent of another product has not applied this product's configuration yet.");
-                        else if (inEffect && host.Sources is null)
-                        {
-                            reports.Add(new ModuleKindHostState(host.Host, "needs agent", NeedsAgent));
-                            Note(ModuleLogState.Problem, $"{label}{kind.Name}: {NeedsAgent}");
-                        }
-                        // What the agent says of this source itself. "ok" counts only while the source is known to be in effect:
-                        // a host that keeps what worked before reads it as it was. Why a file is refused is Vector's words, which
-                        // may name the agent's other products: a fixed sentence in their place.
-                        else if (said.Count > 0 && (inEffect || said.Any(s => !string.Equals(s.State, HostOk, StringComparison.Ordinal))))
-                        {
-                            foreach (var source in said)
-                            {
-                                var words = WithoutRefusal(source, host.RefusedSources?.GetValueOrDefault(sourceId)?.Text ?? host.Text);
-                                reports.Add(new ModuleKindHostState(host.Host, source.State, words));
-
-                                if (!string.Equals(source.State, HostOk, StringComparison.Ordinal))
-                                    Note(ModuleLogState.Problem, $"{label}{kind.Name}: {source.State}{(string.IsNullOrEmpty(words) ? "" : $" ({words})")}");
-                            }
-                        }
-                        else if (inEffect)
-                        {
-                            reports.Add(new ModuleKindHostState(host.Host, "not reported", SharedHostNotReported));
-                            Note(ModuleLogState.Waiting, $"{label}{kind.Name}: {SharedHostNotReported}");
-                        }
-                        else if (host.RefusedSources?.GetValueOrDefault(sourceId) is { } refusal)
-                        {
-                            reports.Add(new ModuleKindHostState(host.Host, "not applied", refusal.Text));
-                            Note(ModuleLogState.Problem, $"{label}{kind.Name}: {refusal.Text}");
-                        }
                         else if (host.RefusedFolders.Count > 0)
-                            // A folder is refused and the report does not say whether the rest is in effect.
+                            // The refusal is of a folder: each file is refused alone, so it says nothing of the containers' source.
                             Note(ModuleLogState.Waiting, $"{label}{kind.Name}: a folder of this product is not allowed there; this source is not confirmed yet.");
                         else
                         {
@@ -513,15 +473,41 @@ namespace HSMServer.Core.ProductLogs.Host
             return result;
         }
 
-        // The detail of a source with <sentence> in place of the host's reason for refusing its file.
-        private static string WithoutRefusal(HostReportedSource source, string sentence)
-        {
-            const string refused = $"{HostNotApplied}: ";
-            var detail = source.Detail ?? string.Empty;
+        private static IEnumerable<ProductLogHost> AgentsOf(IReadOnlyList<ProductLogHost> hosts) => (hosts ?? []).SelectMany(h => h.Others.Prepend(h));
 
-            return source.State == HostNotApplied
-                ? RefusalWords().Replace(refused + detail, _ => sentence, 1)
-                : RefusalWords().Replace(detail, _ => refused + sentence) is { Length: > 0 } words ? words : null;
+        /// <summary>
+        /// What an agent posts of a source. An "ok" of a configuration before the current one is not known to be of what is read
+        /// now; any other state is worth showing whatever it is of. <paramref name="shared"/>: the agent of another product,
+        /// whose words may name that product's files: the claims' own are shown, else the state and a fixed sentence.
+        /// </summary>
+        private static (ModuleLogState State, string Text) OfSource(string host, HostReportedSource source, bool shared, List<ModuleKindHostState> reports)
+        {
+            var isOk = string.Equals(source.State, HostOk, StringComparison.Ordinal);
+
+            if (isOk && !source.IsCurrent)
+                return (ModuleLogState.Waiting, NotConfirmed);
+
+            var isFolder = source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true;
+            var words = !shared ? source.Detail : isOk ? null : ClaimsOf(source) ?? (isFolder ? "its folder is not allowed on this host" : SharedHostLog);
+
+            reports.Add(new ModuleKindHostState(host, source.State, words));
+
+            return (isOk ? ModuleLogState.Read : isFolder ? ModuleLogState.NotAllowed : ModuleLogState.Problem,
+                $"{source.State}{(string.IsNullOrEmpty(words) ? "" : $" ({words})")}");
+        }
+
+        // The states of a source on a host of another product's agent that posts them (ProductLogHost.Sources).
+        private static IEnumerable<(ModuleLogState State, string Text)> OfShared(ProductLogHost host, string sourceId, List<ModuleKindHostState> reports) =>
+            host.Sources.Where(s => s.SourceId == sourceId).Select(s => OfSource(host.Host, s, true, reports)).DefaultIfEmpty((ModuleLogState.Waiting, SharedHostNotReported));
+
+        // What the Linux agent's claims say of the source: their own words alone, up to the end of the line (report.rs, mark;
+        // claims.rs, said). Null when the detail does not begin with them.
+        private static string ClaimsOf(HostReportedSource source)
+        {
+            var lines = (source.Detail ?? "").Split('\n', 2);
+
+            return source.State != "read twice" && !lines[0].StartsWith("read twice: ", StringComparison.Ordinal) && !lines[0].StartsWith("read by ", StringComparison.Ordinal) ? null
+                : lines.Length == 1 ? lines[0] : $"{lines[0]} {SharedHostLog}";
         }
 
         // The agents' own comparison (host_config.rs): a Linux host is also its name's first label, which is what a .NET

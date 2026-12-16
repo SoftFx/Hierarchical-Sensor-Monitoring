@@ -83,7 +83,8 @@ namespace HSMServer.Core.ProductLogs.Host
             ["host", "authorization", "proxy-authorization", "connection", "content-length", "content-type", "content-encoding", "transfer-encoding"];
 
 
-        [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$")]
+        // \z, not $: $ also matches before a final line feed, which the helper refuses.
+        [GeneratedRegex(@"^[a-z0-9][a-z0-9_-]{0,63}\z")]
         private static partial Regex IdRegex();
 
         [GeneratedRegex(@"^(?<scheme>https|http)://(?<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(?::(?<port>[0-9]{1,5}))?(?<rest>/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*)?$")]
