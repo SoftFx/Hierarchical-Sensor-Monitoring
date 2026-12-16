@@ -6,12 +6,16 @@ Pick by what you want to watch: a whole machine, your own application, or a scri
 |---|---|---|---|
 | CPU, memory, disks and network of a Windows machine | HSM Agent | Administrator rights on the machine | [Windows Agent](Windows-Agent) |
 | The same on a Debian host, plus its Docker containers | HSM Linux probe | root on a Debian 13 amd64 host | [Linux Probe](Linux-Probe) |
-| Your .NET application's own numbers: queue length, last error, connection state | HSMDataCollector | .NET 6 or .NET Framework 4.7.2 | [.NET Collector Quick Start](DotNet-Collector-Quick-Start) |
-| Your C++ application's own numbers | Native collector | C++17, the `hsm-collector` vcpkg port | [`src/native/collector`](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/tree/master/src/native/collector) |
+| Your .NET application's own numbers: queue length, last error, connection state | HSMDataCollector | .NET 8 or .NET Framework 4.7.2 | [.NET Collector Quick Start](DotNet-Collector-Quick-Start) |
+| Your C++ application's own numbers | Native collector | C++17, the `hsm-collector` vcpkg port | [C++ Collector](Cpp-Collector) |
 | Anything else: a script, a cron job, another language | Sensor API | Any HTTPS client | below |
 
 You can combine them: an agent for the machine and a collector inside the application, sending to
 the same product or to separate ones.
+
+Some data has only one way in: rows with several numbers go through a collector, see
+[Table Sensors](Table-Sensors), and so do crash dumps, see
+[Large Files and Dumps](Large-Files-and-Dumps).
 
 ## What they have in common
 

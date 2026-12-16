@@ -230,15 +230,25 @@ Answers: `200`, `400`, `401`, `403`.
 
 ### `POST /api/v1/chats`
 
-Create a notification chat — ADMIN tokens only: a chat created with an attacker-supplied webhook URL would exfiltrate every alert sent to it. Optionally with a Slack and/or Mattermost webhook and folder bindings; a Telegram binding is added afterwards by a person's /start against an invitation. The 201 echo is the stored chat — never a webhook URL, only its presence flag. A client-sent id is ignored: the id is the server's.
+Create a notification chat — ADMIN tokens only: a chat created with an attacker-supplied webhook URL would exfiltrate every alert sent to it. Optionally with a Slack and/or Mattermost webhook and folder bindings; a Telegram binding is added afterwards by a person's /start against an invitation. The 201 echo is the stored chat — never a webhook URL, only its presence flag — and its nextSteps name what the setup does next (the test message of each webhook carried, a Telegram invitation). A client-sent id is ignored: the id is the server's.
 
 Body: `CreateChatRequestDto`.
 
 Answers: `201`, `400`, `401`, `403`, `409`, `422`.
 
+### `GET /api/v1/chats/setup-guide`
+
+The chat setup guide of one channel: the steps a person performs inside the messenger, as text, and the calls that do HSM's part of the channel. Answered from the same source as the web UI's help modals. The server never acts inside the messengers (ADR docs/adr/0002): a client relays the steps or performs them with its own tools. Requires the caller-wide gate.
+
+| Parameter | In | Meaning |
+|---|---|---|
+| `channel` | query | The channel: telegram-bot, telegram-chat, slack or mattermost. |
+
+Answers: `200`, `400`, `401`, `403`.
+
 ### `DELETE /api/v1/chats/{id}`
 
-Remove a notification chat: the same removal the web UI's list runs. Its id is pruned from every folder it was bound to, and through them from the alert policies of those folders' products; references elsewhere are left in place. Every write leaves a journal record. Admin, or the manager of a folder the chat is bound to. With the `X-HSM-Dry-Run: true` header nothing is removed and the 200 body is the preview: how many sensors' alerts reference the chat, and the folder bindings the deletion would take with it.
+Remove a notification chat: the same removal the web UI's list runs. Its id is pruned from every folder it was bound to, and through them from the alert policies of those folders' products; it is also taken out of the default chats of every folder that lists it. References elsewhere are left in place. Every write leaves a journal record. Admin, or the manager of a folder the chat is bound to. With the `X-HSM-Dry-Run: true` header nothing is removed and the 200 body is the preview: how many sensors' alerts reference the chat, the folder bindings the deletion would take with it, and the folders whose default chats list it. Alerts that referenced the chat outside the folders it was bound to keep their reference and deliver nothing from now on — point them at another chat.
 
 | Parameter | In | Meaning |
 |---|---|---|
@@ -259,7 +269,7 @@ Answers: `200`, `401`, `403`, `404`.
 
 ### `PATCH /api/v1/chats/{id}`
 
-Change a notification chat — a partial update: an omitted field does not change. A webhook or the Telegram binding is removed only by its clear flag; an empty webhook value never clears one. `folders` is the complete list of bindings among the folders the token's owner manages (omitted: unchanged). Admin, or the manager of a folder the chat is bound to — a global chat is admin-only. The 200 echo is the stored chat, never a webhook URL.
+Change a notification chat — a partial update: an omitted field does not change. A webhook or the Telegram binding is removed only by its clear flag; an empty webhook value never clears one. `folders` is the complete list of bindings among the folders the token's owner manages (omitted: unchanged). Admin, or the manager of a folder the chat is bound to — a global chat is admin-only. The 200 echo is the stored chat, never a webhook URL; its nextSteps name the test message of each webhook the request set, and the invitation when the Telegram binding was cleared.
 
 | Parameter | In | Meaning |
 |---|---|---|
@@ -271,7 +281,7 @@ Answers: `200`, `400`, `401`, `403`, `404`, `409`, `422`.
 
 ### `POST /api/v1/chats/{id}/telegram-invitations`
 
-Issue a ONE-SHOT Telegram invitation for the chat: the link (direct) or the group command, its expiry (+10 minutes — the relay through an orchestrator is slower than the web UI's issue-at-the-moment-of-use) and the human steps. The binding lands when a person completes /start in Telegram; read the chat's telegramChatId afterwards.
+Issue a ONE-SHOT Telegram invitation for the chat: the link (direct) or the group command, its expiry (+10 minutes — the relay through an orchestrator is slower than the web UI's issue-at-the-moment-of-use) and the person's steps — the chat setup guide's own words, with this invitation in place. The binding lands when a person completes /start in Telegram; read the chat's telegramChatId afterwards.
 
 | Parameter | In | Meaning |
 |---|---|---|
@@ -283,7 +293,7 @@ Answers: `200`, `400`, `401`, `403`, `404`, `422`.
 
 ### `POST /api/v1/chats/{id}/test-message`
 
-Send a test message to one of the chat's channels and answer the delivery outcome — the web test actions answer OK regardless; here the caller learns whether the message arrived. Same gate as the web editor: the chat's detail rule.
+Send a test message to one of the chat's channels and answer the delivery outcome — the web test actions answer OK regardless; here the caller learns whether the message arrived, and nextSteps says what to do with the outcome. Same gate as the web editor: the chat's detail rule.
 
 | Parameter | In | Meaning |
 |---|---|---|
@@ -778,7 +788,7 @@ Answers: `200`, `401`, `403`.
 
 ### `PATCH /api/v1/telegram-bot`
 
-Change the Telegram bot credential — a partial update: an omitted field does not change. A new botToken is checked with Telegram BEFORE anything is saved (a rejected token changes nothing and the running bot keeps running); a passed botName must be the bot Telegram reports for the effective token; only a token change restarts the bot. The 200 body is the resulting status — read its isRunning after a token change. The token is write-only and never echoed. Administrators only.
+Change the Telegram bot credential — a partial update: an omitted field does not change. A new botToken is checked with Telegram BEFORE anything is saved (a rejected token changes nothing and the running bot keeps running); a passed botName must be the bot Telegram reports for the effective token; only a token change restarts the bot. The 200 body is the resulting status — read its isRunning after a token change — and its nextSteps name the channel to set up next: the guide of binding a chat to the bot. The token is write-only and never echoed. Administrators only.
 
 Body: `UpdateTelegramBotRequestDto`.
 

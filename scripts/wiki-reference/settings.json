@@ -40,7 +40,6 @@
     "Agent.ExternalConnectionUrl": "Agent connection URL: the address written into downloaded bundles. Empty: the address the bundle was downloaded from.",
     "Agent.AllowUntrustedCertificate": "Write allowUntrustedCertificate into new bundles, so agents accept a self-signed server certificate.",
     "Agent.EnableTopCpuProcesses": "New bundles report the top processes by CPU once a minute.",
-    "Agent.AutoUpdateEnabled": "Let installed agents update themselves to the version this server offers.",
     "ApiTokens.Disabled": "Emergency switch: no API token can be created, renamed or rotated. Revoking still works.",
     "ApiTokens.MaxTokensPerUser": "Live tokens one user may hold.",
     "ApiTokens.TokenRecordRetention": "How long records of revoked tokens are kept (d.hh:mm:ss).",

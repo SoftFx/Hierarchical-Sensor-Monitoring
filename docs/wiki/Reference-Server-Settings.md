@@ -85,7 +85,6 @@ Windows agent and Linux probe bundles downloaded from this server. Also on the A
 | `ExternalConnectionUrl` | empty | Agent connection URL: the address written into downloaded bundles. Empty: the address the bundle was downloaded from. |
 | `AllowUntrustedCertificate` | `false` | Write allowUntrustedCertificate into new bundles, so agents accept a self-signed server certificate. |
 | `EnableTopCpuProcesses` | `false` | New bundles report the top processes by CPU once a minute. |
-| `AutoUpdateEnabled` | `false` | Let installed agents update themselves to the version this server offers. |
 
 ## ApiTokens
 

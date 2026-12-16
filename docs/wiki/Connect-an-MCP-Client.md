@@ -68,7 +68,7 @@ You should see: your products, or an empty list on a new server.
 | Alerts on a sensor | `list_sensor_policies`, `create_sensor_policy`, `update_sensor_policy`, `delete_sensor_policy`, and the same for `sensor_ttl_policy` |
 | Alert templates and schedules | `list_`, `get_`, `create_`, `update_`, `delete_alert_template` and `..._alert_schedule` |
 | Mute | `mute_sensor`, `unmute_sensor` |
-| Chats and the Telegram bot | `list_chats`, `get_chat`, `create_chat`, `update_chat`, `delete_chat`, `send_chat_test_message`, `create_chat_telegram_invitation`, `get_telegram_bot`, `update_telegram_bot` |
+| Chats and the Telegram bot | `list_chats`, `get_chat`, `create_chat`, `update_chat`, `delete_chat`, `send_chat_test_message`, `create_chat_telegram_invitation`, `get_chat_setup_guide`, `get_telegram_bot`, `update_telegram_bot` |
 | Tree upkeep | `move_sensors`, `remove_sensor_alias`, `delete_sensor` |
 | Journal | `list_journal_records`, `get_journal_record`, `rollback_journal_record` |
 

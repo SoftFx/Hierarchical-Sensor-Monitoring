@@ -1,8 +1,8 @@
 # Alert Schedules
 
-An alert schedule is a set of working hours. A rule with a schedule fires only inside them, so a
-service that is switched off at night does not wake anyone. Schedules are made by an administrator
-and can be used by any rule.
+An alert schedule is a set of working hours. It is not part of an alert: an administrator makes a
+schedule once, and any number of rules can use it. A rule with a schedule fires only inside its hours,
+so a service that is switched off at night does not wake anyone.
 
 ## Make a schedule
 

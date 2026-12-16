@@ -12,12 +12,12 @@ A sensor holds values of one type. The first value sent to a path sets it.
 | `3` | String | `/api/sensors/string` | Text. |
 | `4` | IntegerBar | `/api/sensors/intBar` | Whole numbers summarised over a period: minimum, maximum, mean, count, first and last value. |
 | `5` | DoubleBar | `/api/sensors/doubleBar` | The same for numbers with a fraction. |
-| `6` | File | `/api/sensors/file` | A file, such as a report. Large files such as crash dumps are uploaded by collectors. |
+| `6` | File | `/api/sensors/file` | A file, such as a report. For crash dumps see [Large Files and Dumps](Large-Files-and-Dumps). |
 | `7` | TimeSpan | `/api/sensors/timespan` | A duration. |
 | `8` | Version | `/api/sensors/version` | A version number such as 1.2.3. |
 | `9` | Rate | `/api/sensors/rate` | Events per second over a period. |
 | `10` | Enum | `/api/sensors/enum` | One of a fixed set of named values. |
-| `11` | Table | — | Rows with a fixed set of columns, sent in blocks by collectors over their session; not sent as values. |
+| `11` | Table | — | Rows with a fixed set of columns, sent by collectors only, see [Table Sensors](Table-Sensors). |
 
 The number is the `type` of an item in `/api/sensors/list`.
 

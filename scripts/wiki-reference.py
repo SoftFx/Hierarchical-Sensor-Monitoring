@@ -179,12 +179,12 @@ TYPE_INFO = {
     "StringSensor": ("String", "string", "Text."),
     "IntegerBarSensor": ("IntegerBar", "intBar", "Whole numbers summarised over a period: minimum, maximum, mean, count, first and last value."),
     "DoubleBarSensor": ("DoubleBar", "doubleBar", "The same for numbers with a fraction."),
-    "FileSensor": ("File", "file", "A file, such as a report. Large files such as crash dumps are uploaded by collectors."),
+    "FileSensor": ("File", "file", "A file, such as a report. For crash dumps see [Large Files and Dumps](Large-Files-and-Dumps)."),
     "TimeSpanSensor": ("TimeSpan", "timespan", "A duration."),
     "VersionSensor": ("Version", "version", "A version number such as 1.2.3."),
     "RateSensor": ("Rate", "rate", "Events per second over a period."),
     "EnumSensor": ("Enum", "enum", "One of a fixed set of named values."),
-    "TableSensor": ("Table", None, "Rows with a fixed set of columns, sent in blocks by collectors over their session; not sent as values."),
+    "TableSensor": ("Table", None, "Rows with a fixed set of columns, sent by collectors only, see [Table Sensors](Table-Sensors)."),
 }
 STATUS_INFO = {
     "OffTime": "The sensor is switched off by schedule, or was silent; also the marker of a silent period in the history.",
@@ -207,9 +207,11 @@ def page_sensor_api(spec, types, statuses):
            "`https://<HSM_DOMAIN>/api/sensors/<endpoint>` with the access key of a product in the `Key` header; "
            "`ClientName` is an optional header that names the source in the server's logs. Bodies are JSON.", "",
            "| Answer | Meaning |", "|---|---|",
-           "| `200` | Accepted. |",
+           "| `200` | Accepted. From `/list` also when some values were refused: the answer then names them, as an object "
+           "with the path and the reason. An empty object means that all were accepted. |",
            "| `400` | The body is not valid. |",
-           "| `406` | The key is wrong or blocked, belongs to another product, or lacks a permission; the answer names the reason. |",
+           "| `406` | Refused; the answer names the reason. The key is wrong, blocked or lacks a permission, or the path "
+           "holds a sensor of another type. |",
            "", "See [Choose a Source](Choose-a-Source) for examples.", "",
            "## Fields of a value", "",
            "| Field | Type | Meaning |", "|---|---|---|",

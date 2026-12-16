@@ -6,7 +6,9 @@ batches in the background; a failure to send never throws into your code.
 
 **Before you start:**
 
-- a .NET 6+ or .NET Framework 4.7.2+ application (the coming 5.0 needs .NET 8+);
+- an application on .NET 8 or later, or .NET Framework 4.7.2 or later. On .NET 6 or 7 see
+  [Version Compatibility](Reference-Version-Compatibility#the-net-collector);
+- a server from version 3.43.0;
 - a product and its access key (**Configuration → Access keys**);
 - the application's machine can reach `https://<HSM_DOMAIN>` on port 443.
 
@@ -26,11 +28,11 @@ batches in the background; a failure to send never throws into your code.
    ```csharp
    using HSMDataCollector.Core;
 
-   var collector = new DataCollector(new CollectorOptions
+   IDataCollector collector = new DataCollector(new CollectorOptions
    {
        ServerAddress = "https://<HSM_DOMAIN>",
-       Port = 443,
        AccessKey = "<ACCESS_KEY>",
+       Module = "orders",
    });
 
    // Optional: the machine's and the process's own sensors.
@@ -38,14 +40,13 @@ batches in the background; a failure to send never throws into your code.
                     .AddProcessMonitoringSensors()
                     .AddCollectorMonitoringSensors();
 
-   var queueLength = collector.CreateIntSensor("orders/queue_length");
-   var lastError = collector.CreateStringSensor("orders/last_error");
+   var queueLength = collector.CreateIntSensor("queue_length");
+   var lastError = collector.CreateStringSensor("last_error");
 
    await collector.Start();
    ```
 
-   Set `Port = 443` explicitly: the stable package 3.5 defaults to port 44330, which current servers
-   no longer serve. From 4.0 the default is 443.
+   `Module` is the name of your application. It becomes the node that holds its sensors.
 
 3. **Send values wherever your code knows them.** Every sensor method may be called from any thread.
 
@@ -66,38 +67,22 @@ batches in the background; a failure to send never throws into your code.
 Run the application and send a value.
 
 You should see: within about 15 seconds the sensors `orders/queue_length` and `orders/last_error`
-appear in the product, and the default sensors under `.computer` (the machine) and `.module`
-(the collector and the process).
+appear in the product, the machine's sensors under `.computer`, and those of the process and the
+collector under `orders/.module`. One of them, `Service alive`, raises an alert when the application is
+silent for 5 minutes.
 
-## Choosing a sensor
+## Next
 
-| You have | Create |
-|---|---|
-| A reading at a moment: a count, a size, a flag, a text | `CreateIntSensor`, `CreateDoubleSensor`, `CreateBoolSensor`, `CreateStringSensor` |
-| Many readings, and the minimum, maximum and mean per period are enough | `CreateIntBarSensor`, `CreateDoubleBarSensor` |
-| Events, and you want how many per second | `CreateRateSensor` |
-| A value you can compute on a timer | `CreateNoParamsFuncSensor` |
-| A file to attach, such as a report | `CreateFileSensor` |
-
-Each `Create...Sensor` takes the path as its first argument. Creating a sensor of the same kind on
-the same path again returns the existing one.
-
-## Useful options
-
-| Option | Default | Use it to |
-|---|---|---|
-| `ClientName` | none | Name the client in the server's logs |
-| `AllowUntrustedServerCertificate` | `false` | Accept a self-signed server certificate |
-| `PackageCollectPeriod` | 15 s | Send more or less often |
-| `MaxQueueSize` | 20000 | Bound the memory used while the server is unreachable |
-
-Values that do not fit into a full queue are dropped and counted by the collector's own sensors.
+- Which sensor for which value, units, alerts in code, and the ready-made sensors:
+  [.NET Collector Sensors](DotNet-Collector-Sensors).
+- What happens when the server is unreachable, and all options:
+  [.NET Collector Lifecycle and Diagnostics](DotNet-Collector-Lifecycle-and-Diagnostics).
 
 ## If it fails
 
 | Symptom | What to do |
 |---|---|
-| Nothing arrives | Call `await collector.TestConnection()` and read its `Error`. Check the port (443) and the key. Turn on the collector's log with `collector.AddNLog(...)`. |
+| Nothing arrives | Call `await collector.TestConnection()` and read its `Error`. Check the address and the key. If the test is fine, a proxy may block WebSockets: set `Transport = CollectorTransport.Http`. Turn on the collector's log with `collector.AddNLog(...)`. |
 | A certificate error | Trust the server's certificate on the machine, or set `AllowUntrustedServerCertificate = true` for a self-signed server. |
 | Some values are missing | The queue was full while the server was unreachable. Raise `MaxQueueSize`, or add the queue overflow sensor with `AddQueueOverflow()` to see when it happens. |
 

@@ -24,7 +24,8 @@ Administrator, and the machine appears in the product's tree. It needs no .NET.
    key, `install-hsmagent-service.cmd`, `uninstall-hsmagent-service.cmd` and a `README.txt`.
 3. **Copy it to the machine and extract it** into one folder.
 4. **Install.** Right-click `install-hsmagent-service.cmd` and choose **Run as administrator**.
-   It copies the exe to `%ProgramFiles%\HSM Agent`, copies `config.json` to
+   It copies the exe to `%ProgramFiles%\HSM Agent` (an agent installed long ago may be in
+   `%ProgramFiles(x86)%\HSM Agent`), copies `config.json` to
    `%ProgramData%\HSM Agent` if none is there yet, registers the service `HSMAgent` with automatic
    start, and starts it.
 5. **Delete the bundle.** It contains the access key.
@@ -53,14 +54,28 @@ Administrators and SYSTEM only, so edit it as Administrator, then restart the se
 | `sensors.computer` | `true` | CPU, memory, disks, network, OS |
 | `sensors.module` | `true` | The agent's own state |
 | `sensors.process` | `false` | Per-process sensors |
-| `update.enabled` | `true` | Allow self-update on this machine |
 
-## Updates
+Groups of sensors can also be switched off from the server, for all agents of a product at once: open
+the product's settings, section **Agent sensor groups**. The agents follow with their next data, without
+a restart.
 
-The agent checks the server once a day and updates itself when the server has a newer version and
-its administrator has switched agent auto-update on (`Agent.AutoUpdateEnabled` in
-`Config/appsettings.json`, off by default). To update by hand, run a new bundle's install script: it
-keeps the existing `config.json`.
+## Update
+
+The agent does not update itself. Two ways to update a machine:
+
+- **From the machine**, in a prompt started as Administrator. The first command only shows the versions:
+
+  ```bat
+  "%ProgramFiles%\HSM Agent\hsm-agent.exe" --check-update
+  "%ProgramFiles%\HSM Agent\hsm-agent.exe" --update
+  ```
+
+  `--update` installs the version your server offers and restarts the service. With a self-signed
+  server certificate add `--allow-untrusted`.
+- **With a new bundle:** download it and run its install script. It keeps the existing `config.json`.
+
+Agents before 0.6.8 do not know `--update`. Version 0.6.7 updates itself one last time; older ones need a
+new bundle.
 
 ## Remove
 
@@ -79,4 +94,5 @@ Administrator if you no longer need it. The history on the server stays.
 ## See also
 
 - [Choose a Source](Choose-a-Source)
+- [Version Compatibility](Reference-Version-Compatibility)
 - [Troubleshooting](Troubleshooting)

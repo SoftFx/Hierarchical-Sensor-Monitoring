@@ -4,15 +4,14 @@ The management API at `https://<HSM_DOMAIN>/api/v1` does what the web UI does fo
 sensors, alerts, chats and the journal, for scripts and AI agents. This page explains how it
 behaves; every endpoint is listed in [Management API](Reference-Management-API).
 
-**Before you start:** an [API token](API-Tokens), kept in a header file for curl:
+**Before you start:** an [API token](API-Tokens) in the file `hsm-auth.header`, see
+[Put the token into a header file](API-Tokens#put-the-token-into-a-header-file). Try it:
 
 ```bash
-(umask 077; printf 'Authorization: Bearer %s\n' "$HSM_API_TOKEN" > hsm-auth.header)
 curl -s -H @hsm-auth.header https://<HSM_DOMAIN>/api/v1/products
 ```
 
-You should see: a JSON page of products. The file can be read only by you; delete it when you are
-done.
+You should see: a JSON page of products.
 
 ## Requests
 
@@ -60,7 +59,8 @@ when the request carries:
 X-HSM-Dry-Run: true
 ```
 
-The preview lists what would be removed or changed. Many writes of alerts take the same header.
+The preview lists what would be removed or changed. Many writes of alerts take the same header. It must
+be the header: a field `dryRun` in the body is ignored, and the change is made.
 
 ## Undo
 

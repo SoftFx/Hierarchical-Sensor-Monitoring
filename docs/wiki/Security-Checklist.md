@@ -24,14 +24,19 @@ Create a user per person under **Configuration → Users**, and give roles per p
 | Manager | Change the product, its access keys and its alerts |
 | Administrator | Everything on the server |
 
-Keep the number of administrators small. Single sign-on with OpenID Connect is available.
+Keep the number of administrators small. For single sign-on see
+[Users, Roles and SSO](Users-Roles-and-SSO).
+
+**Keep the web UI inside your network or behind single sign-on.** While single sign-on is off, anyone who
+can open the web UI can register an account. It has no roles and sees no products, but every signed-in
+account can open and change the [dashboards](Dashboards).
 
 ## 3. Hand out access keys per source
 
 - One key per source, so that one can be blocked without stopping the others.
 - Give a key only the permissions the source needs. An agent or a collector needs to send data and
   to create nodes and sensors; it does not need to read.
-- A key that leaks: block or delete it under **Configuration → Access keys**.
+- A key that leaks: block or delete it under **Configuration → Access keys**, see [Access Keys](Access-Keys).
 
 ## 4. Treat API tokens as passwords
 
@@ -61,9 +66,17 @@ deleting data included.
 | `Databases`, `DatabasesBackups` | All data and settings |
 | `Config` | Server settings and the keys of web sessions |
 
-Restrict them to the account that runs Docker, and include them in your host backups.
+| `LargeFiles` | Crash dumps, which can contain passwords and customer data |
 
-## 7. Agent and probe bundles carry a key
+Restrict them to the account that runs Docker, and include them in your host backups, see
+[Backups and Restore](Backups-and-Restore).
+
+## 7. Set a password for crash dumps
+
+When applications send [crash dumps](Large-Files-and-Dumps), set the **dump password** of the product.
+Dumps are then given out only as encrypted archives.
+
+## 8. Agent and probe bundles carry a key
 
 A Windows agent or Linux probe bundle contains the product's access key. Download it only to the
 machine it is for, and delete the bundle after the installation.

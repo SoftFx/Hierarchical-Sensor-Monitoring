@@ -11,7 +11,7 @@ The numbers you are most likely to meet. Limits marked *setting* can be changed 
 | History read through the management API | Up to 10,000 points per request, 1,000 by default; 100 for file sensors |
 | History read through MCP | Up to 2,000 points per call, 200 by default |
 | Large file value | Up to 64 GiB (*setting*); 4 uploads at once (*setting*) |
-| Table sensor | Up to 64 columns (*setting*, at most 255); one read returns up to 1,000,000 rows, or 100,000 as CSV or JSON (*setting*) |
+| Table sensor | Up to 64 columns with the time (*setting*, at most 255); one read returns up to 1,000,000 rows, or 100,000 as CSV or JSON (*setting*) |
 
 ## Alerts and chats
 
@@ -33,6 +33,7 @@ The numbers you are most likely to meet. Limits marked *setting* can be changed 
 
 | What | Limit or default |
 |---|---|
+| Dump password | 16 characters or more |
 | API tokens per user | 10 live tokens (*setting*) |
 | API token lifetime | No expiry: revoke tokens you do not use |
 | Installer link | One download, within about 10 minutes |

@@ -20,7 +20,9 @@ Words HSM uses, in alphabetical order. The main ones are explained with examples
 | Collector session | One WebSocket connection between a collector and the server, instead of separate HTTP requests. |
 | Confirmation period | How long an alert's conditions must stay true before it fires. |
 | Destination | The chats an alert sends its message to. |
+| Dashboard | A page with charts of several sensors. |
 | Dry run | A preview of a delete or a move that changes nothing. |
+| Dump password | The password of a product under which its secure large files are given out. |
 | EMA | Exponential moving average: a smoothed value an alert can watch instead of the raw one. |
 | Folder | A group of products, with its chats, users and default settings. Not part of a path. |
 | History | All stored values of a sensor. |

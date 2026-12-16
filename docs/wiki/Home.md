@@ -13,14 +13,20 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 |---|---|
 | Understand the words HSM uses | [Concepts](Concepts) |
 | Install HSM and try its main features step by step | [Tutorial: Getting Started](Tutorial-Getting-Started) |
-| Let an AI agent set HSM up | [AGENT-SETUP.md](https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/AGENT-SETUP.md) |
+| Let an AI agent set HSM up | [Set Up With an AI Agent](Set-Up-With-an-AI-Agent) |
 
 **Run the server** (administrator)
 
 | You want to | Page |
 |---|---|
 | Install the server | [Install](Install) |
+| Find out what is in the **Configuration** menu | [Configuration](Configuration) |
 | Make it safe before others can reach it | [Security Checklist](Security-Checklist) |
+| Give people access, connect single sign-on | [Users, Roles and SSO](Users-Roles-and-SSO) |
+| Move to a new version, or back | [Upgrade and Roll Back](Upgrade-and-Roll-Back) |
+| Back up and restore | [Backups and Restore](Backups-and-Restore) |
+| Decide how long history is kept, free disk space | [Storage and Retention](Storage-and-Retention) |
+| Watch the HSM server itself | [Self-Monitoring](Self-Monitoring) |
 | Find out why something does not work | [Troubleshooting](Troubleshooting) |
 
 **Send data** (developer, integrator)
@@ -28,11 +34,26 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | You want to | Page |
 |---|---|
 | Pick the right way to send data | [Choose a Source](Choose-a-Source) |
+| Make a key for a source, or block one | [Access Keys](Access-Keys) |
 | Watch a Windows machine | [Windows Agent](Windows-Agent) |
 | Watch a Debian host | [Linux Probe](Linux-Probe) |
-| Send values from a .NET application | [.NET Collector Quick Start](DotNet-Collector-Quick-Start) |
+| Send values from a .NET application | [.NET Collector Quick Start](DotNet-Collector-Quick-Start), [Sensors](DotNet-Collector-Sensors), [Lifecycle and Diagnostics](DotNet-Collector-Lifecycle-and-Diagnostics) |
+| Send values from a C++ application | [C++ Collector](Cpp-Collector) |
+| Send rows with several numbers, such as quotes | [Table Sensors](Table-Sensors) |
+| Collect crash dumps | [Large Files and Dumps](Large-Files-and-Dumps) |
+| Name sensors well, or rename one and keep its history | [Sensor Paths, Moves and Aliases](Sensor-Paths-Moves-and-Aliases) |
 
-**Get alerts**
+**Look at data**
+
+| You want to | Page |
+|---|---|
+| Find your way in the web UI | [Web UI Tour](Web-UI-Tour) |
+| Set up folders and products, move or remove them | [Folders and Products](Folders-and-Products) |
+| Put several sensors on one page | [Dashboards](Dashboards) |
+| Show sensors in Grafana | [Grafana](Grafana) |
+| Take values out as CSV or JSON | [Export History](Export-History) |
+
+**Alerts and notifications**
 
 | You want to | Page |
 |---|---|
@@ -40,8 +61,9 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | Copy a ready rule for a common case | [Alert Cookbook](Alert-Cookbook) |
 | Alert on a value, or on a sensor that went silent | [Value Rules](Value-Rules), [Silence Rules](Silence-Rules) |
 | Put the same rule on many sensors | [Alert Templates](Alert-Templates) |
-| Keep alerts quiet at night or while you work | [Alert Schedules](Alert-Schedules), [Mute](Mute) |
-| Receive alerts in Telegram, Slack or Mattermost | [Chats](Chats) |
+| Silence one sensor while you work on it | [Mute](Mute) |
+| Connect Telegram, Slack or Mattermost for the messages | [Chats](Chats) |
+| Define working hours, so that alerts stay quiet at night | [Alert Schedules](Alert-Schedules) |
 
 **Automate**
 
@@ -66,3 +88,5 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | Ports and addresses | [Ports and Endpoints](Reference-Ports-and-Endpoints) |
 | Which versions work together | [Version Compatibility](Reference-Version-Compatibility) |
 | A word you do not know | [Glossary](Reference-Glossary) |
+
+**For contributors:** how to build HSM, test it and change this wiki is in [Contributing](Contributing).

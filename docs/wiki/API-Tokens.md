@@ -21,9 +21,38 @@ Send it in a header with every request:
 Authorization: Bearer <API_TOKEN>
 ```
 
-Keep it out of command lines and URLs: a header file works with curl
-(`curl -H @hsm-auth.header ...`), and an environment variable with most MCP clients. See
-[Connect an MCP Client](Connect-an-MCP-Client).
+Keep it out of command lines, URLs and chats. For most MCP clients use an environment variable, see
+[Connect an MCP Client](Connect-an-MCP-Client). For curl and scripts use a header file.
+
+## Put the token into a header file
+
+The helper `ask-secret` asks for the token without showing it, checks it with your server, and saves
+it in a file that only you can read. All examples in this wiki use that file.
+
+Linux, macOS:
+
+```bash
+curl -fsSO https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.sh
+bash ask-secret.sh token --server https://<HSM_DOMAIN> --out-file hsm-auth.header
+```
+
+Windows PowerShell:
+
+```powershell
+curl.exe -fsSO https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/scripts/ask-secret.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File ask-secret.ps1 -Kind token -Server https://<HSM_DOMAIN> -OutFile hsm-auth.header
+```
+
+Check:
+
+```bash
+curl -s -H @hsm-auth.header https://<HSM_DOMAIN>/api/v1/products
+```
+
+You should see: a JSON page of products. The helper does not save into a Git repository, so that the
+token cannot be committed. For a server with a self-signed certificate add `--skip-certificate-check`
+(`-SkipCertificateCheck` in PowerShell), and `-k` to curl. Delete the file when you are done. Without the
+helper, write one line into the file yourself: `Authorization: Bearer <API_TOKEN>`.
 
 ## What a token can do
 

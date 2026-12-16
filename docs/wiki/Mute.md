@@ -32,7 +32,7 @@ after the unmute.
 | No messages from one rule, ever | Disable the rule (`isDisabled`) |
 | No messages at night or on weekends | An [alert schedule](Alert-Schedules) |
 | Fewer repeated messages | The rule's repeat setting, see [Value Rules](Value-Rules) |
-| Fewer messages in a chat | The chat's aggregation time, see [Chats](Chats) |
+| Fewer messages in a chat | The chat's **Messages delay**, see [Chats](Chats) |
 
 ## See also
 

@@ -24,13 +24,13 @@ All under `https://<HSM_DOMAIN>`.
 | `/` | sign-in | Web UI | |
 | `/api/sensors/...` | access key, header `Key` | Sending values, reading history with a key that may read | [Sensor API](Reference-Sensor-API) |
 | `/api/sensors/testConnection` | none | Is the server reachable: answers `200` | |
-| `/api/sensors/session` | access key | Collector session: one WebSocket per collector, used by the Windows agent, the Linux probe and collectors set to it | |
+| `/api/sensors/session` | access key | Collector session: one WebSocket per collector, used by the Windows agent, the Linux probe and current collectors | |
 | `/api/v1/...` | API token, header `Authorization: Bearer` | Management API | [Management API](Reference-Management-API) |
 | `/mcp` | read/write API token | MCP server, Streamable HTTP | [MCP Tools](Reference-MCP-Tools) |
 | `/api/swagger` | none | Browsable description of the APIs | |
 | `/swagger/<server version>/swagger.json` | none | The same as an OpenAPI document; its path is listed in `/api/swagger/index.js` | |
-| `/grafana/JsonDatasource/...` | access key that may read | Grafana JSON data source | |
-| `/api/agent/version` | none | The agent version this server offers; agents poll it to update themselves | [Windows Agent](Windows-Agent) |
+| `/grafana/JsonDatasource/...` | access key that may read | Grafana data source | [Grafana](Grafana) |
+| `/api/agent/version` | none | The agent version this server offers, read by `hsm-agent.exe --check-update` | [Windows Agent](Windows-Agent) |
 | `/api/agent/...` (other) | access key, or a one-time link | Agent and probe downloads | [Windows Agent](Windows-Agent), [Linux Probe](Linux-Probe) |
 
 A proxy in front of HSM must pass WebSockets on `/api/sensors/session`: the Windows agent, the Linux

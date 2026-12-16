@@ -1,6 +1,6 @@
 # MCP tools reference
 
-HSM's MCP server at `https://<HSM_DOMAIN>/mcp` offers 49 tools. They act with the rights of the API token's owner; a read-only token cannot connect. How to connect a client: [Connect an MCP Client](Connect-an-MCP-Client). Each tool has a management API twin: [Management API](Reference-Management-API).
+HSM's MCP server at `https://<HSM_DOMAIN>/mcp` offers 50 tools. They act with the rights of the API token's owner; a read-only token cannot connect. How to connect a client: [Connect an MCP Client](Connect-an-MCP-Client). Each tool has a management API twin: [Management API](Reference-Management-API).
 
 The list your client receives from the server is authoritative; it may be newer than this page.
 
@@ -13,7 +13,7 @@ The list your client receives from the server is authoritative; it may be newer 
 - [Alert templates](#alert-templates): `create_alert_template`, `delete_alert_template`, `get_alert_template`, `list_alert_templates`, `update_alert_template`
 - [Alert schedules](#alert-schedules): `create_alert_schedule`, `delete_alert_schedule`, `get_alert_schedule`, `list_alert_schedules`, `update_alert_schedule`
 - [Mute](#mute): `mute_sensor`, `unmute_sensor`
-- [Chats and the Telegram bot](#chats-and-the-telegram-bot): `create_chat`, `create_chat_telegram_invitation`, `delete_chat`, `get_chat`, `get_telegram_bot`, `list_chats`, `send_chat_test_message`, `update_chat`, `update_telegram_bot`
+- [Chats and the Telegram bot](#chats-and-the-telegram-bot): `create_chat`, `create_chat_telegram_invitation`, `delete_chat`, `get_chat`, `get_chat_setup_guide`, `get_telegram_bot`, `list_chats`, `send_chat_test_message`, `update_chat`, `update_telegram_bot`
 - [Tree upkeep](#tree-upkeep): `delete_sensor`, `move_sensors`, `remove_sensor_alias`
 - [Journal](#journal): `get_journal_record`, `list_journal_records`, `rollback_journal_record`
 
@@ -358,7 +358,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `create_chat`
 
-*Changes data.* Creates a notification chat — ADMIN tokens only: a chat created with an attacker-supplied webhook would exfiltrate every alert sent to it. Optionally with a Slack and/or Mattermost webhook and folder bindings; a Telegram binding is added afterwards by a person's /start against an invitation (create_chat_telegram_invitation). Webhook URLs are write-only: the response answers hasSlackWebhook/hasMattermostWebhook, never the URL. The response echoes the created chat.
+*Changes data.* Creates a notification chat — ADMIN tokens only: a chat created with an attacker-supplied webhook would exfiltrate every alert sent to it. Optionally with a Slack and/or Mattermost webhook and folder bindings; a Telegram binding is added afterwards by a person's /start against an invitation (create_chat_telegram_invitation). Webhook URLs are write-only: the response answers hasSlackWebhook/hasMattermostWebhook, never the URL. The response echoes the created chat, and its `nextSteps` name what the setup does next. The steps inside Slack or Mattermost that produce a webhook URL: get_chat_setup_guide(channel: "slack" or "mattermost").
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
@@ -372,7 +372,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `create_chat_telegram_invitation`
 
-*Changes data.* Issues a ONE-SHOT Telegram invitation for a chat, valid 10 minutes: the link for a direct chat or the /start@bot command for a group, plus the steps a PERSON performs inside Telegram — the orchestrator cannot press Start itself. The binding lands when that person completes it; read get_chat's telegramChatId afterwards. Requires the Telegram bot to be running — update_telegram_bot with the bot token starts it; a bot whose token is stored but which is not running needs the web Configuration page's Restart.
+*Changes data.* Issues a ONE-SHOT Telegram invitation for a chat, valid 10 minutes: the link for a direct chat or the /start@bot command for a group, plus the steps a PERSON performs inside Telegram — the orchestrator cannot press Start itself. The binding lands when that person completes it; read get_chat's telegramChatId afterwards. Requires the Telegram bot to be running — update_telegram_bot with the bot token starts it; a bot whose token is stored but which is not running needs the web Configuration page's Restart. The steps beforehand: get_chat_setup_guide(channel: "telegram-chat").
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
@@ -381,12 +381,12 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `delete_chat`
 
-*Changes data.* Removes a notification chat — the same removal the web UI's list runs. Its id is pruned from every folder it was bound to, and through them from the alert policies of those folders' products; references elsewhere are left in place (senders skip a chat that no longer exists). The write leaves a journal record. Needs an admin token, or the manager of a folder the chat is bound to. Use dryRun first to learn how many sensors' alerts reference the chat and which folder bindings the deletion would take with it.
+*Changes data.* Removes a notification chat — the same removal the web UI's list runs. Its id is pruned from every folder it was bound to, and through them from the alert policies of those folders' products; it is also taken out of the default chats of every folder that lists it. References elsewhere are left in place (senders skip a chat that no longer exists). The write leaves a journal record. Needs an admin token, or the manager of a folder the chat is bound to. Use dryRun first to learn how many sensors' alerts reference the chat and which folder bindings and default-chat references the deletion would take with it.
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
 | `chatId` | uuid | yes | Chat id. |
-| `dryRun` | boolean |  | Preview the deletion — how many sensors' alerts reference the chat and which folder bindings it would take with it — WITHOUT removing anything; the answer carries `preview` instead of `value`. |
+| `dryRun` | boolean |  | Preview the deletion — how many sensors' alerts reference the chat and which folder bindings and default-chat references it would take with it — WITHOUT removing anything; the answer carries `preview` instead of `value`. |
 
 ### `get_chat`
 
@@ -396,9 +396,17 @@ The list your client receives from the server is authoritative; it may be newer 
 |---|---|---|---|
 | `chatId` | uuid | yes | Chat id. |
 
+### `get_chat_setup_guide`
+
+*Reads only.* Answers the chat setup guide of one channel: the steps a PERSON performs inside the messenger, with this server's bot name filled in, and the calls that do HSM's part. The web UI's help modals' own text for Slack, Mattermost and Telegram chats; the server never acts inside the messengers, so relay `steps` to the person or do them with your own tools. "telegram-bot" creates the bot in BotFather, "telegram-chat" binds a direct chat or a group, "slack" and "mattermost" create an incoming webhook. Read it before update_telegram_bot, create_chat, update_chat or create_chat_telegram_invitation.
+
+| Parameter | Type | Required | Meaning |
+|---|---|---|---|
+| `channel` | string | yes | The channel the guide answers for: "telegram-bot", "telegram-chat", "slack" or "mattermost". |
+
 ### `get_telegram_bot`
 
-*Reads only.* Gets the status of the Telegram bot — the first server-settings tool: the bot's username (invitation links are built from it), whether Telegram delivery is enabled, whether a bot token is stored and whether the bot is running. ADMIN tokens only. The bot token itself is a secret and never returned: `hasBotToken` says whether one is stored. `isRunning: false` with a token stored means the bot is stopped — the web Configuration page's Restart button starts it; here only a token change does.
+*Reads only.* Gets the status of the Telegram bot — the first server-settings tool: the bot's username (invitation links are built from it), whether Telegram delivery is enabled, whether a bot token is stored and whether the bot is running. ADMIN tokens only. The bot token itself is a secret and never returned: `hasBotToken` says whether one is stored. `isRunning: false` with a token stored means the bot is stopped — the web Configuration page's Restart button starts it; here only a token change does. The steps of creating a bot and handing over its token: get_chat_setup_guide(channel: "telegram-bot").
 
 ### `list_chats`
 
@@ -411,7 +419,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `send_chat_test_message`
 
-*Changes data.* Sends a test message to one of a chat's channels and answers the delivery outcome: `delivered`, or the error text the channel reported (never a response body) — the proof that a webhook or a Telegram binding works. The channel must be one the chat carries (see get_chat's flags).
+*Changes data.* Sends a test message to one of a chat's channels and answers the delivery outcome: `delivered`, or the error text the channel reported (never a response body) — the proof that a webhook or a Telegram binding works. The channel must be one the chat carries (see get_chat's flags). The answer's `nextSteps` names what to do with the outcome. The steps to make a webhook anew: get_chat_setup_guide(channel: "slack" or "mattermost").
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
@@ -420,7 +428,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `update_chat`
 
-*Changes data, safe to repeat.* Changes a notification chat — every argument is optional, an omitted one stays unchanged. A webhook or the Telegram binding is removed only by its clear flag; an empty webhook value changes nothing. `folders` is the complete list of bindings among the folders the token's owner manages: a managed binding not listed is removed, a binding to a folder the owner cannot manage stays, a new binding needs a folder the owner manages; omitted: the bindings stay as they are. Only an administrator can make a chat global (leave it with no folders). Needs an admin token, or the manager of a folder the chat is bound to. Webhook URLs are write-only. The response echoes the stored chat.
+*Changes data, safe to repeat.* Changes a notification chat — every argument is optional, an omitted one stays unchanged. A webhook or the Telegram binding is removed only by its clear flag; an empty webhook value changes nothing. `folders` is the complete list of bindings among the folders the token's owner manages: a managed binding not listed is removed, a binding to a folder the owner cannot manage stays, a new binding needs a folder the owner manages; omitted: the bindings stay as they are. Only an administrator can make a chat global (leave it with no folders). Needs an admin token, or the manager of a folder the chat is bound to. Webhook URLs are write-only. The response echoes the stored chat, and its `nextSteps` name the test to send. The steps that produce a new webhook URL: get_chat_setup_guide(channel: "slack" or "mattermost").
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
@@ -438,7 +446,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `update_telegram_bot`
 
-*Changes data, safe to repeat.* Saves and applies a change of the Telegram bot credential in one call — ADMIN tokens only; every argument optional, an omitted one stays unchanged. A new `botToken` is checked with Telegram BEFORE anything is saved: a rejected token changes nothing and the running bot keeps running. A token change is the only update that restarts the bot (`botName` and `isEnabled` are read live). The token is write-only: never returned, never logged. Read `isRunning` of the answer after a token change: false there means the token was saved but the bot did not start — a stored token that does not start the bot needs the web Configuration page's Restart, for nothing here restarts without a token change.
+*Changes data, safe to repeat.* Saves and applies a change of the Telegram bot credential in one call — ADMIN tokens only; every argument optional, an omitted one stays unchanged. A new `botToken` is checked with Telegram BEFORE anything is saved: a rejected token changes nothing and the running bot keeps running. A token change is the only update that restarts the bot (`botName` and `isEnabled` are read live). The token is write-only: never returned, never logged. Read `isRunning` of the answer after a token change: false there means the token was saved but the bot did not start — a stored token that does not start the bot needs the web Configuration page's Restart, for nothing here restarts without a token change. The answer's `nextSteps` name the channel to set up next; the steps of creating the bot and its token are get_chat_setup_guide(channel: "telegram-bot").
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|

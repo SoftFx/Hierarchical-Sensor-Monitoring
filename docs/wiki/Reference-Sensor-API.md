@@ -4,9 +4,9 @@ Sources send values to HSM through the Sensor API. Every request goes to `https:
 
 | Answer | Meaning |
 |---|---|
-| `200` | Accepted. |
+| `200` | Accepted. From `/list` also when some values were refused: the answer then names them, as an object with the path and the reason. An empty object means that all were accepted. |
 | `400` | The body is not valid. |
-| `406` | The key is wrong or blocked, belongs to another product, or lacks a permission; the answer names the reason. |
+| `406` | Refused; the answer names the reason. The key is wrong, blocked or lacks a permission, or the path holds a sensor of another type. |
 
 See [Choose a Source](Choose-a-Source) for examples.
 

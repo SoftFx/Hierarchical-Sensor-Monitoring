@@ -59,6 +59,16 @@ The settings are in `/etc/hsm-linux-probe/config.json`. After a change:
 `sudo systemctl restart hsm-linux-probe`. Running `install.sh` of a new bundle keeps an existing
 config; `install.sh --force-config` replaces it.
 
+## Update
+
+The probe does not update itself. Download a new bundle from the server and run its `install.sh`: it
+keeps the config.
+
+## Docker containers
+
+The probe reports the state of the containers on the host. It also warns about containers whose log has no
+size limit (`.probe/Docker/Containers without log size limit`), since such a log can fill the disk.
+
 ## Logs
 
 - `journalctl -u hsm-linux-probe`

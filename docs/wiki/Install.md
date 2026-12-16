@@ -90,7 +90,7 @@ Stop the stack with `docker compose down`; the data stays in these folders.
 | Symptom | What to do |
 |---|---|
 | `docker compose up` says `Set HSM_DOMAIN` or `Set HSM_CERTIFICATE` | Set both in `.env` next to `docker-compose.yml`. |
-| `hsm-caddy` is not created, "dependency failed to start" | The server did not become healthy. Run `docker logs hsm-server`; an old database may still be converting: wait until `docker ps` shows `healthy`, then run `docker compose up -d` again. |
+| `hsm-caddy` is not created, "dependency failed to start" | The server did not become healthy. Read `Logs/HSM-all-log.txt`; an old database may still be converting: wait until `docker ps` shows `healthy`, then run `docker compose up -d` again. |
 | `testConnection` fails, the browser shows no certificate | Run `docker logs hsm-caddy`. For `letsencrypt-http`, DNS must point at the host and ports 80 and 443 must be reachable from the internet. There is no automatic fallback to another mode. |
 | Clients refuse the certificate | In `self-signed` mode clients must trust Caddy's CA (`CaddyData/caddy/pki/authorities/local/root.crt`) or allow untrusted certificates. |
 
@@ -98,6 +98,8 @@ More in [Troubleshooting](Troubleshooting).
 
 ## See also
 
+- [Upgrade and Roll Back](Upgrade-and-Roll-Back)
+- [Backups and Restore](Backups-and-Restore)
 - [Security Checklist](Security-Checklist)
 - [Choose a Source](Choose-a-Source)
 - [Tutorial: Getting Started](Tutorial-Getting-Started)
