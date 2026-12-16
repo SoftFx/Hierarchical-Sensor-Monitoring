@@ -921,7 +921,7 @@ Modules:
        written before that ends, so Vector never runs with a container left out whose reader is not
        in effect.
     2. *Between products* the strongest source that names a container reads it: a module source
-       (`module`, server 3.46.21) before any other, of two the one that listed it first (the
+       (`module`, server 3.46.22) before any other, of two the one that listed it first (the
        earlier `enteredAt`, then the lower product id); then the other sources, the agent's own
        product's first, then by tag. A containers convention (`src-containers`,
        `<tag>-src-containers`) takes nothing, and neither does a source that does not read all of
@@ -970,7 +970,7 @@ Modules:
     folder's line: `N of this host's log sources have no state sensor (at most 100, the agent's own
     product first): <five ids> and M more.`
   - *Upgrade to 0.18.18.* Server first, then the agent: no step on the host, no file to migrate.
-    Server 3.46.21 sends an agent up to 0.18.17 the configuration without module containers, byte
+    Server 3.46.22 sends an agent up to 0.18.17 the configuration without module containers, byte
     for byte the one before, and the modules say `needs agent`. Agent 0.18.18 with a server 3.46.19
     or 3.46.20 gets module container sources without `module`: they take nothing, and containers
     they share with another source are read twice and said. A file an agent before 0.18.18 applied

@@ -163,7 +163,9 @@ namespace HSMServer.Controllers
 
         /// <summary>
         /// Replaces the product's module table (#2118): rows of a module name and its log folder (an absolute Linux or
-        /// Windows folder). A module is read through the kinds its product type names for it. containers (server 3.46.18):
+        /// Windows folder). A module is read through the kinds its product type names for it. A row added for a module that
+        /// reports from named hosts is read by those hosts (readOnHosts of the answer of GET, server 3.46.21), any other on
+        /// every host; the server decides it when the row is added. containers (server 3.46.18):
         /// the containers of the product's modules, each a module, a container name and prefix (every container whose name
         /// starts with it; default: that name only); one container is read for one module (the same name twice, or a prefix
         /// covering another entry's name, is refused, 422); enteredAt is the server's; left out, they are kept; an empty list

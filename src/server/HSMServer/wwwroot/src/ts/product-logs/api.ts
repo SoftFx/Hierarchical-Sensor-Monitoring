@@ -106,13 +106,46 @@ export interface TypeKind {
     // Null on a container category.
     mask: string;
     parsing: string | null;
-    // 'files' or 'container' (server 3.46.18); not edited on this page yet, only kept through a save.
+    // 'files' (also when left out) or 'container' (server 3.46.18): the module's containers, named on each product.
     readsFrom?: string;
 }
 
 export interface TypeModule {
     name: string;
     kinds: TypeKind[];
+    // The container a product of the type reads for the module when it lists none of its own (server 3.46.20); only
+    // beside a container category. Left out of a write: the stored one stays; {} removes it.
+    defaultContainer?: DefaultContainer | null;
+}
+
+// A type module's default container (LogDefaultContainerDto).
+export interface DefaultContainer {
+    name: string | null;
+    // True: every container whose name starts with name.
+    prefix?: boolean | null;
+    enteredAt?: string | null;
+}
+
+// A container of a product's module (LogModuleContainerDto, server 3.46.18).
+export interface ModuleContainer {
+    module: string;
+    name: string;
+    // True: every container whose name starts with name.
+    prefix?: boolean | null;
+    enteredAt?: string | null;
+}
+
+// A module that reads containers, with its state (ProductModuleContainersDto, server 3.46.19 and 3.46.20).
+export interface ProductModuleContainers {
+    module: string;
+    // The effective entries: the product's own, else the type's default.
+    containers: ModuleContainer[];
+    // 'product', 'type' (the type's default) or null (no containers).
+    setBy: string | null;
+    default: DefaultContainer | null;
+    state: string;
+    detail: string | null;
+    kinds: ModuleKindState[];
 }
 
 export interface Parsing {
@@ -143,9 +176,15 @@ export interface ModuleKindState {
     hosts: ModuleKindHost[];
     // 'type': a kind of the type's tree; 'application': a kind the module declared through its collector (#2118 part 5c).
     origin?: string | null;
+    // On an administrator's row, the host that alone reads the kind: the one an 'application' kind was declared from, or one
+    // of the row's readOnHosts (a 'type' kind is then listed once per host); null: every host.
+    readOnHost?: string | null;
     // The kind's own state (the row's state values) and detail.
     state?: string | null;
     detail?: string | null;
+    // What the server says of the kind whatever its state (server 3.46.19): on a container category whose parsing has a
+    // start pattern, that the hosts do not apply it to containers yet.
+    note?: string | null;
 }
 
 export interface ModuleLog {
@@ -153,11 +192,15 @@ export interface ModuleLog {
     folder: string;
     origin: string;
     host: string | null;
+    // On an administrator's row, the hosts that alone read its folder: those that report the module, when it reported from
+    // named hosts as the row was added (the server decides it then, server 3.46.21); null: every host.
+    readOnHosts?: string[] | null;
     state: string;
     detail: string | null;
     kinds: ModuleKindState[];
     // The kinds the module declared through its collector with this reported row (#2118 part 5a), read from part 5c: each
-    // one the type does not override or switch off is also in kinds, with origin 'application'.
+    // one the type does not override or switch off is also in kinds, with origin 'application': of this row, or of the
+    // administrator's row of the module when there is one (readOnHost: this row's host), in whose folder it is read.
     declaredKinds?: DeclaredKind[] | null;
 }
 
@@ -179,6 +222,10 @@ export interface ProductModuleLogs {
     productType: string | null;
     revision: number;
     modules: ModuleLog[];
+    // The containers of the product's modules, as stored (server 3.46.18).
+    containers?: ModuleContainer[];
+    // Each module that reads containers, with its state (server 3.46.19).
+    containerModules?: ProductModuleContainers[];
 }
 
 // A step of a parsing rule (LogRuleStepDto): the kind decides which members apply. Members the page does not know are kept

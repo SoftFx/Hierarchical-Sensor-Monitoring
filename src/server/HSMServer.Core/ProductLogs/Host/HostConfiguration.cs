@@ -151,7 +151,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // The store is off: no host configuration exists (the agents are told nothing).
         StoreOff = 1,
 
-        // Nothing to send: the product's logs are not in use (no type, log name or source of its own).
+        // Nothing to send: nobody set up the collection of the product's logs (ProductLogs.CollectsLogs).
         NothingToSend = 2,
 
         // A row or a login it needs cannot be read, or the result would be refused by the agent: the agents keep what they

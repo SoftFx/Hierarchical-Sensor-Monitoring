@@ -24,7 +24,7 @@ namespace HSMServer.Core.ProductLogs.Host
         // The key may not receive logs: blocked, expired, or without canSendLogs.
         Forbidden = 2,
 
-        // Nothing to send: the store is off or the product's logs are not in use.
+        // Nothing to send: the store is off or nobody set up the collection of the product's logs.
         NotFound = 3,
 
         // The configuration is refused now (a row or login cannot be read); the agent keeps the one it has.
@@ -643,7 +643,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return input.Outcome switch
             {
-                ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The product's logs are not in use: it has no product type, log name or source of its own."),
+                ProductLogsOutcome.Ok when input.Value is null => HostComposition.Nothing("The collection of the product's logs is not set up: it has no product type, source, module folder or log name added by an administrator."),
                 ProductLogsOutcome.Ok => ComposeForEveryAgent(input.Value, platform, HostNaming.For(variant, productId)),
                 ProductLogsOutcome.NotFound => HostComposition.Nothing("The product is unknown."),
                 _ => HostComposition.Refuse(input.Message),

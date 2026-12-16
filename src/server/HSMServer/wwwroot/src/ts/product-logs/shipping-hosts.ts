@@ -90,9 +90,8 @@ function details(hosts: ProductHosts): HTMLElement[] {
     return [...platforms, table];
 }
 
-// Reads and draws the card of the product; `isShown` says whether it is still the one on the page when the answer comes.
-// Gives the answer (null when it failed) for the states of the product's sources.
-export async function loadShippingHosts(productId: string, isShown: () => boolean): Promise<ProductHosts | null> {
+// Reads and draws the card of the product. Gives the answer (null when it failed) for the states of the product's sources.
+export async function loadShippingHosts(productId: string): Promise<ProductHosts | null> {
     const body = byId('plModHosts');
     const none = byId('plModNoHosts');
     const table = byId('plModHostsTable');
@@ -107,9 +106,6 @@ export async function loadShippingHosts(productId: string, isShown: () => boolea
     body.appendChild(noteRow('Loading…', 4));
 
     const result = await get<ProductHosts>('Hosts', { productId });
-
-    if (!isShown())
-        return failed(result) ? null : result.data;
 
     clear(body);
 

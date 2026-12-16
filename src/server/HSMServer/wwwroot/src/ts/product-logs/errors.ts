@@ -3,7 +3,7 @@
 // Messages are text: they can quote a name the administrator typed or the store holds.
 
 import { ApiFail } from './api';
-import { clear, el, setText, show } from './dom';
+import { button, clear, el, setText, show } from './dom';
 
 // One element, or several when the fields of one write are in more than one place (a type's rules and its masking).
 export type Scope = HTMLElement | HTMLElement[];
@@ -77,6 +77,13 @@ export function showSummary(summary: HTMLElement, title: string, lines: string[]
         summary.appendChild(el('ul', { className: 'mb-0' }, ...lines.map(line => el('li', { text: line }))));
 
     show(summary, true);
+}
+
+// What could not be read, with Retry, in the place of what would be shown.
+export function showRetry(box: HTMLElement, message: string, retry: () => void): void {
+    clear(box);
+    box.append(el('span', { className: 'me-2', text: message }), button('Retry', 'btn btn-sm btn-outline-danger', retry));
+    show(box, true);
 }
 
 export function showBanner(banner: HTMLElement, text: string | null): void {

@@ -99,14 +99,14 @@ export function sourceState(source: LogSource, hosts: ProductHosts | null): Sour
 
     if (entries.some(e => !e.skipped)) {
         // A host that ships several products (#2118 part 6c): another product's agent applies this product's configuration,
-        // but reports a state per source for its own product only. Its row says it applied; that is all that is known.
+        // and the answer carries no state per source of it. Its row says it applied; that is all that is said here.
         const own = new Set((hosts.hosts ?? []).map(host => host.name ?? host.host));
         const through = (hosts.shippingHosts ?? []).filter(host => host.state === 'applied' && !own.has(host.host ?? ''));
 
         if (through.length > 0)
             return {
                 state: 'applied',
-                detail: `Applied on ${through.map(host => host.host ?? 'an unnamed host').join(', ')} by another product's agent, which reports no state per source for this product.`,
+                detail: `Applied on ${through.map(host => host.host ?? 'an unnamed host').join(', ')} by another product's agent; its state of this source alone is not shown here.`,
                 hosts: [],
             };
 
@@ -161,7 +161,7 @@ export function setByText(row: SourceRow): string {
 export function setByTitle(row: SourceRow, productType: string | null): string {
     switch (row.from) {
         case 'convention':
-            return 'Read by HSM convention, without a setting.';
+            return "An HSM convention: read without a setting once the collection of the product's logs is set up.";
         case 'type':
             return `A source of the product type ${productType ?? ''}, set on the server (Logs of a type).`;
         default:

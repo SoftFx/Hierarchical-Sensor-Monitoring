@@ -101,6 +101,8 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
                     new LogModuleFolderEntity { Module = "Api", Folder = @"D:\Logs\Billing\Api" },
                     // A folder a collector reported from one host (#2118, part 4).
                     new LogModuleFolderEntity { Module = "Api", Folder = "/var/log/api", Origin = 2, Host = "host-a" },
+                    // A folder entered for a module that named hosts reported (server 3.46.21).
+                    new LogModuleFolderEntity { Module = "Web", Folder = "/opt/web", OfReportingHosts = true },
                 ],
             });
             _worker.PutLogProductType(new LogProductTypeEntity
@@ -113,13 +115,19 @@ namespace HSMDatabase.LevelDB.Tests.EnvironmentDBTests
             });
 
             var folders = Assert.Single(_worker.ReadAllProductLogs().Rows).ModuleFolders;
-            Assert.Equal([(@"D:\Logs\Billing\Api", (byte)0, null), ("/var/log/api", (byte)2, "host-a")], folders.Select(f => (f.Folder, f.Origin, f.Host)));
+            Assert.Equal([(@"D:\Logs\Billing\Api", (byte)0, null, false), ("/var/log/api", (byte)2, "host-a", false), ("/opt/web", (byte)0, null, true)],
+                folders.Select(f => (f.Folder, f.Origin, f.Host, f.OfReportingHosts)));
+
+            // A row without the mark is stored as before it: the field is not written.
+            Assert.DoesNotContain("OfReportingHosts", System.Text.Json.JsonSerializer.Serialize(folders[0]));
+            Assert.Contains("\"OfReportingHosts\":true", System.Text.Json.JsonSerializer.Serialize(folders[2]));
 
             // A module row an older server wrote has no host.
             var olderId = Guid.NewGuid();
             _adapter.Put(Encoding.UTF8.GetBytes($"ProductLogs_{olderId}"), Encoding.UTF8.GetBytes(
                 $$"""{"ProductId":"{{olderId}}","ModuleFolders":[{"Module":"Api","Folder":"/var/log/api","Origin":0}]}"""));
-            Assert.Contains(_worker.ReadAllProductLogs().Rows, r => r.ModuleFolders?.Count == 1 && r.ModuleFolders[0].Folder == "/var/log/api" && r.ModuleFolders[0].Host is null);
+            Assert.Contains(_worker.ReadAllProductLogs().Rows, r => r.ModuleFolders?.Count == 1 && r.ModuleFolders[0].Folder == "/var/log/api" && r.ModuleFolders[0].Host is null &&
+                !r.ModuleFolders[0].OfReportingHosts);
 
             var type = Assert.Single(_worker.ReadAllLogProductTypes().Rows);
             Assert.Equal(("info", "* Info.log", "p"), (type.Modules[0].Kinds[0].Name, type.Modules[0].Kinds[0].Mask, type.Modules[0].Kinds[0].Parsing));
