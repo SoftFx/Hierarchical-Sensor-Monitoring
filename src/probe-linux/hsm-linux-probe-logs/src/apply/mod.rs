@@ -726,7 +726,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             self.stage_secrets(&logins)?;
         }
         let mut refused_by_vector: BTreeSet<String> = BTreeSet::new();
-        let mut pending: BTreeSet<String> = BTreeSet::new();
         let mut emptied: BTreeMap<String, String> = BTreeMap::new();
         for _round in 0..=originals.len() {
             let mut aim = BTreeMap::new();
@@ -764,7 +763,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 };
                 rendered.insert(name.clone(), text);
             }
-            pending = rendered
+            let mut pending: BTreeSet<String> = rendered
                 .iter()
                 .filter(|(name, _)| !refused_by_vector.contains(*name))
                 .filter_map(|(name, text)| {
