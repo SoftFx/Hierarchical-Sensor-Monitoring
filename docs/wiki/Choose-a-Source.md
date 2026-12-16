@@ -15,7 +15,8 @@ the same product or to separate ones.
 
 Some data has only one way in: rows with several numbers go through a collector, see
 [Table Sensors](Table-Sensors), and so do crash dumps, see
-[Large Files and Dumps](Large-Files-and-Dumps).
+[Large Files and Dumps](Large-Files-and-Dumps). Log files of applications are collected by the agent or
+the probe, see [Product Logs](Product-Logs) (not released yet).
 
 ## What they have in common
 

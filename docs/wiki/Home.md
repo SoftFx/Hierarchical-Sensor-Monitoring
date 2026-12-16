@@ -41,6 +41,7 @@ New here? Read [Concepts](Concepts), then follow [Tutorial: Getting Started](Tut
 | Send values from a C++ application | [C++ Collector](Cpp-Collector) |
 | Send rows with several numbers, such as quotes | [Table Sensors](Table-Sensors) |
 | Collect crash dumps | [Large Files and Dumps](Large-Files-and-Dumps) |
+| Search the log files of your applications in one place (not released yet) | [Product Logs](Product-Logs) |
 | Name sensors well, or rename one and keep its history | [Sensor Paths, Moves and Aliases](Sensor-Paths-Moves-and-Aliases) |
 
 **Look at data**

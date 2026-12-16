@@ -31,6 +31,7 @@
     "Cpp-Collector": ["aicontext/features/integrations/native-collector", "src/native/collector/include", "src/native/collector/examples", "ports/hsm-collector", "docs/releasing-hsm-collector.md"],
     "Table-Sensors": ["aicontext/features/collector/table-sensors", "aicontext/features/server/table-sensors", "aicontext/features/server/table-sensors-ui", "aicontext/features/server/table-feed-sensors"],
     "Large-Files-and-Dumps": ["aicontext/features/collector/large-files", "aicontext/features/server/file-sensor-page", "aicontext/features/server/large-file-download", "aicontext/features/server/dump-password"],
+    "Product-Logs": ["docker-compose.yml", ".env.example", "docs/hsm-agent.md", "aicontext/features/integrations/linux-probe", "src/server/HSMServer/Views/Shared/_Layout.cshtml"],
     "Sensor-Paths-Moves-and-Aliases": ["aicontext/features/server/sensor-move", "src/server/HSMServer/Views/Tree/_MoveSensorsModal.cshtml"]
   },
   "look at data": {
