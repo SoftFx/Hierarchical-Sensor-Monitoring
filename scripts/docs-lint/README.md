@@ -32,4 +32,5 @@ Each script exits `0` on success and `1` when it finds problems.
 - Add new feature areas to `check-feature-folders.sh`.
 - Add deprecated terminology rules to `check-deprecated-terms.sh` when `glossary.md` grows.
 - Keep checks structural. Behavioral correctness belongs in code review and tests.
-- Public wiki drafts may use GitHub wiki-style extensionless links; check them separately before publishing.
+- Extensionless GitHub wiki links are resolved in `docs/wiki/` (`Page-Name` is `Page-Name.md`). Other wiki folders are not
+  checked. Links inside inline code are examples and are skipped.

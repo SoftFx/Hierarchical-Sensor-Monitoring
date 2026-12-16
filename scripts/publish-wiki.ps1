@@ -21,8 +21,9 @@ param(
 #   publish. Those pages are updated freely.
 # - A page that exists in the wiki but is not owned (for example Home.md written by hand) is a
 #   conflict. It is replaced only when named in -Overwrite; from then on it is owned.
-# - GitHub treats page names that differ only in case (Access-keys, Access-Keys) as one page, so such
-#   a page counts as the same one and is renamed when it is replaced.
+# - GitHub treats page names that differ only in case (Access-keys, Access-Keys) as one page, and shows
+#   a page in a subfolder under its file name alone (sub/Concepts.md is Concepts). Such a page counts
+#   as the same one and is renamed when it is replaced.
 # - A page is deleted only with -Prune, and only when it is owned and no longer in docs/wiki.
 #
 # Pages are taken from a git ref, not from the working tree, so only committed (by default: merged)
@@ -89,9 +90,17 @@ try {
 
     # 3. The plan.
     $added = @(); $updated = @(); $unchanged = @(); $conflicts = @(); $taken = @()
-    # Keys of a PowerShell hashtable ignore case: the value is the name the wiki has now.
+    $pageNames = @($pages | ForEach-Object { $_.Name })
+    $wikiPages = @(Get-ChildItem -Path $wiki -Recurse -File | Where-Object { $_.Name -like "*.md" })
+    # Keys of a PowerShell hashtable ignore case: the value is the path the page has in the wiki now.
     $current = @{}
-    foreach ($file in @(Get-ChildItem -Path $wiki -File)) { $current[$file.Name] = $file.Name }
+    foreach ($file in $wikiPages) {
+        $path = $file.FullName.Substring($wiki.Length + 1) -replace '\\', '/'
+        if ($current.ContainsKey($file.Name) -and $pageNames -contains $file.Name) {
+            throw "The wiki has two pages named $($file.Name): $($current[$file.Name]) and $path. Remove one of them first."
+        }
+        $current[$file.Name] = $path
+    }
     foreach ($page in $pages) {
         if (-not $current.ContainsKey($page.Name)) { $added += $page.Name; continue }
         $target = Join-Path $wiki $current[$page.Name]
@@ -100,7 +109,6 @@ try {
         if ($Overwrite -contains $page.Name) { $taken += $page.Name; continue }
         $conflicts += $page.Name
     }
-    $pageNames = @($pages | ForEach-Object { $_.Name })
     $gone = @($owned | Where-Object { $pageNames -notcontains $_ -and (Test-Path (Join-Path $wiki $_)) })
     $unknownOverwrite = @($Overwrite | Where-Object { $pageNames -notcontains $_ })
 
@@ -113,7 +121,7 @@ try {
         $verb = if ($Prune) { "deleted (-Prune):     " } else { "no longer in source:  " }
         Write-Host ("  " + $verb + "  " + ($gone -join ', ') + $(if ($Prune) { '' } else { ' (kept; -Prune deletes them)' }))
     }
-    $notOwned = @(Get-ChildItem -Path $wiki -File | Where-Object { $_.Name -like "*.md" -and $pageNames -notcontains $_.Name -and $owned -notcontains $_.Name })
+    $notOwned = @($wikiPages | Where-Object { $pageNames -notcontains $_.Name -and $owned -notcontains $_.Name })
     Write-Host "  other wiki pages, never touched: $($notOwned.Count)"
 
     if ($unknownOverwrite) { throw "-Overwrite names pages that are not in '$Source': $($unknownOverwrite -join ', ')" }
