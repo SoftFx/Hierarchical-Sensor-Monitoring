@@ -3,6 +3,7 @@ using HSMServer.Core.LogStore;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
+using HSMServer.Core.TableOfChanges;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -89,9 +90,12 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var named = await AddUnusedProductAsync();
             AssertNothingToSend(hosts, named.Id);
-            Assert.True(logs.AddLogName(named.Id, Unique("legacy"), null, Admin).Success);
-            _time.Advance(HostLogConfigurationService.MaxAge);
+            var legacy = Unique("legacy");
+            // At once, not when the composed configuration is old: the clock stands still.
+            Assert.True(logs.AddLogName(named.Id, legacy, null, Admin).Success);
             Assert.Contains(Composed(hosts, named).Files, f => f.Name.Contains("root"));
+            Assert.True(logs.RemoveLogName(named.Id, legacy, null, Admin).Success);
+            AssertNothingToSend(hosts, named.Id);
 
             var withFolder = await AddUnusedProductAsync();
             Assert.True(logs.SetModuleFolders(withFolder.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }], Admin).Success);
@@ -100,6 +104,45 @@ namespace HSMServer.Core.Tests.ProductLogs
             var withSource = await AddUnusedProductAsync();
             Assert.True(logs.SetProductSources(withSource.Id, [new LogSource { Id = "srv", Kind = LogSourceKind.Folder, Path = "/srv/app", Include = ["*.log"], Module = "api", LogKind = "main" }], null, Admin).Success);
             Composed(hosts, withSource);
+        }
+
+        // A name the server found in the store starts nothing; the same name added by hand is the administrator's from then on.
+        [Fact]
+        public async Task ANameTheServerAdded_AddedByHand_IsTheAdministrators_AndStartsTheCollection()
+        {
+            var (logs, hosts) = CreateServices();
+            var product = await AddUnusedProductAsync();
+            var name = Unique("legacy");
+            Assert.True(logs.AddLogName(product.Id, name, null, Admin, LogNameOrigin.Store).Success);
+            AssertNothingToSend(hosts, product.Id);
+
+            Assert.True(logs.AddLogName(product.Id, name, null, Admin).Success);
+            Assert.Equal(LogNameOrigin.Administrator, logs.GetProduct(product.Id).Value.Model.Names.Single().Origin);
+            Composed(hosts, product);
+
+            // Never the other way round.
+            Assert.True(logs.AddLogName(product.Id, name, null, Admin, LogNameOrigin.Store).Success);
+            Assert.Equal(LogNameOrigin.Administrator, logs.GetProduct(product.Id).Value.Model.Names.Single().Origin);
+        }
+
+        // The sources a host reads under its short name only are still the product's: its agent keeps their read positions.
+        [Fact]
+        public async Task SourcesReadUnderTheShortHostName_StayKnown()
+        {
+            var (logs, hosts) = CreateServices();
+            var product = await AddUnusedProductAsync();
+
+            foreach (var host in new[] { "web", "web.example" })
+                Assert.Null(logs.ReportModuleFolder(product.Id, host, "Api", "/var/log/api", InitiatorInfo.AsCollector("api-key", false),
+                    [new LogDeclaredKind { Name = "main", Mask = "*.log" }]));
+
+            string[] Ids() => [.. hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Own).Sources.Where(s => s.ModuleFolder).Select(s => s.SourceId)];
+            Assert.Equal(["module:Api@web/main", "module:Api@web.example/main"], Ids());
+            var position = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Own).Sources.Single(s => s.SourceId == "module:Api@web.example/main").ComponentId;
+
+            Assert.True(logs.SetModuleFolders(product.Id, [new LogModuleFolder { Module = "Api", Folder = "/opt/api" }], Admin).Success);
+            Assert.Equal(["module:Api@web/main"], Ids());
+            Assert.Contains(position, Composed(hosts, product).KnownSources);
         }
 
         // A rename to the product's only administrator's name makes that name its own: its entry stays, since it is what

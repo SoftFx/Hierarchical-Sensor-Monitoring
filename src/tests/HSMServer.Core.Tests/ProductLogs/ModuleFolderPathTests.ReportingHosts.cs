@@ -116,6 +116,47 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.True(entry.Included, entry.Skipped);
         }
 
+        // Only refused reports are left: nobody is known to read the module by its host, so every host does, as when the row
+        // is entered then.
+        [Fact]
+        public void WithRefusedReportsOnly_EveryHostReadsTheEnteredFolder()
+        {
+            var type = TypeWithTree();
+            var refused = Reported("Api", "/var/log/hsm", "host-c");
+            var product = TableOf(EnteredOfHosts("Api", "/opt/api"), refused);
+
+            Assert.Null(ProductLogsService.HostsReading(product, product.ModuleFolders[0]));
+            Assert.Equal(["module:Api/info", "module:Api/errors"], Ids(product, type));
+        }
+
+        // One computer reports under its short and its full name, and its agent takes the sources of both: in the entered
+        // folder the same files are read once, under the short name; a declared category that differs is read for its own.
+        // The sources left out stay known, so the agent keeps its read positions.
+        [Fact]
+        public void AHostUnderItsShortAndItsFullName_ReadsTheEnteredFolderOnce()
+        {
+            var type = TypeWithTree();
+            var other = EventKind with { Mask = "other *.log" };
+            var full = Declaring(Reported("Api", "/var/log/api", "web.example"), CountersKind, other);
+            var shortName = Declaring(Reported("Api", "/srv/api", "Web"), CountersKind, EventKind);
+            string[] ofShort = ["module:Api@web/info", "module:Api@web/errors", "module:Api@web/counters", "module:Api@web/event"];
+
+            // Whichever reported first.
+            Assert.Equal(["module:Api@web.example/event", .. ofShort], Ids(TableOf(EnteredOfHosts("Api", "/opt/api"), full, shortName), type));
+            var product = TableOf(EnteredOfHosts("Api", "/opt/api"), shortName, full);
+            Assert.Equal([.. ofShort, "module:Api@web.example/event"], Ids(product, type));
+
+            // The states are of what is read; both names read the folder.
+            var row = ModuleLogStates.Of(product, type, States(HostConfigurationComposerTests.Compose(InputWith(type, product))))[0];
+            Assert.Equal(["Web", "web.example"], row.ReadOnHosts);
+            Assert.Equal(["module:Api@web.example/event"], row.Kinds.Where(k => k.ReadOnHost == "web.example").Select(k => k.SourceId));
+
+            // Alone, or beside a name that only looks alike, the full name reads for itself.
+            Assert.Equal(6, Ids(TableOf(EnteredOfHosts("Api", "/opt/api"), full, Reported("Api", "/srv/api", "web-2")), type).Count());
+            // Read on every host, the folder has the hosts' names on the declared categories only.
+            Assert.Equal(["module:Api/info", "module:Api/errors", .. ofShort[2..], "module:Api@web.example/event"], Ids(TableOf(Entered("Api", "/opt/api"), shortName, full), type));
+        }
+
         // The sources of one host in an entered folder stand where its reported row does, so the cap cuts the same ones after
         // Change as before it, and never a folder an administrator entered for another module.
         [Fact]
