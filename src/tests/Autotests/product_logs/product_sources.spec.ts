@@ -132,6 +132,22 @@ test.describe('Product logs page: the sources of a type on "Logs of a type"', ()
     // "State of" is the same with the group gone: the product's hosts still answer (no move notice: it has no own sources).
     await expect(page.locator('#plKindMoveNotice')).toBeHidden();
 
+    // Both links to Advanced settings leave the page: with unsaved changes each asks first, and a "no" keeps them.
+    await page.locator('#plKindAddModuleToggle').click();
+    await page.locator('#plKindNewModule').fill('draft');
+    await page.locator('#plKindNewModule').press('Enter');
+    await expect(page.locator('#plKindModules > li[data-pl-module="draft"]')).toBeVisible();
+    await expect(page.locator('#plKindDirty')).toBeVisible();
+
+    for (const leave of [link, page.locator('#plKindAdvanced')]) {
+      let asked = '';
+      page.once('dialog', dialog => { asked = dialog.message(); void dialog.dismiss(); });
+      await leave.click();
+      await expect(page.locator('#plKindModules > li[data-pl-module="draft"]')).toBeVisible();
+      expect(asked).toBe('The open type has unsaved changes. Leaving drops them. Go on?');
+    }
+
+    page.once('dialog', dialog => void dialog.accept());
     await link.click();
     await expect(page.locator('#plTypeSourcesCard')).toBeVisible();
     await expect(page).toHaveURL(/section=sources/);
@@ -298,6 +314,25 @@ test.describe('Product logs page: a product without a type on "Logs of a type"',
     await page.setViewportSize({ width: 1300, height: 900 });
     await page.screenshot({ path: test.info().outputPath('shared-host-product-tab.png'), fullPage: true });
     await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  // Codex review, finding 5: the card of a removed source keeps no hidden field to take the error of the source that has
+  // its place in the list now.
+  test('After a category is removed, the error of the remaining one is said, not put on a hidden field', async ({ adminPage: page }) => {
+    await page.goto(`/ProductLogs?tab=kinds&type=${encodeURIComponent(`product:${productId}`)}`);
+    const pick = (kind: string) => page.locator(`#plKindModules [data-pl-own-kind="${kind}"]`).getByRole('button', { name: kind, exact: true }).click();
+    await pick('files');
+    await page.locator('#plKindOwn').getByLabel('Category (kind)').fill('bad name!');
+    await pick('system');
+    await page.locator('#plKindOwn [data-pl-own-remove]').click();
+
+    const answered = page.waitForResponse(r => r.url().includes('/ProductLogs/SetProductSources'));
+    await page.locator('#plKindSave').click();
+    expect((await answered).status()).toBe(422);
+    await expect(page.locator('#plKindSummary')).toBeVisible();
+    await expect(page.locator('#plKindSummary')).toContainText('sources[0].logKind');
+    await expect(page.locator('#plKindOwn [data-error-key]')).toHaveCount(0);
+    expect(await sourcesOf(page)).toHaveLength(2);
   });
 
   test('It is edited on "Logs of a type" as its own categories, saved to the product', async ({ adminPage: page }) => {

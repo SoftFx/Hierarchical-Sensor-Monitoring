@@ -69,8 +69,12 @@ test.describe('Product logs page: where the logs are', () => {
     try {
       await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
       await page.goto('/ProductLogs?tab=kinds');
-      await page.request.post(`/ProductLogs/SetProductType?productId=${productId}`, { headers: { RequestVerificationToken: await token(page) }, data: { productType: '' } });
-      await page.request.post(`/ProductLogs/DeleteProductType?name=${encodeURIComponent(typeName)}`, { headers: { RequestVerificationToken: await token(page) } });
+      // Both products have the type: it is deleted only when no product does.
+      for (const id of [productId, otherId].filter(id => id !== ''))
+        await write(page, 'SetProductType', `productId=${id}`, { productType: '' });
+
+      const deleted = await page.request.post(`/ProductLogs/DeleteProductType?name=${encodeURIComponent(typeName)}`, { headers: { RequestVerificationToken: await token(page) } });
+      expect(deleted.ok(), await deleted.text()).toBe(true);
       await cleanup.product(page, productName);
       await cleanup.product(page, otherName);
     } finally {
@@ -383,6 +387,106 @@ test.describe('Product logs page: where the logs are', () => {
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
+  // Codex review, finding 1: A, then B, then A again. The first answer of A comes last: it is of an older selection, and
+  // must not replace the table drawn since, nor the edits made in it.
+  test('Logs of a product: a late answer of an earlier selection of the same product does not drop the edits', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs?tab=modules');
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === productId, async route => {
+      if (++reads === 1)
+        await held;
+
+      await route.continue();
+    });
+
+    await page.locator('#plModProductSelect').selectOption(productId);
+    await page.locator('#plModProductSelect').selectOption(otherId);
+    await expect(page.locator('#plModProductName')).toHaveText(otherName);
+    await page.locator('#plModProductSelect').selectOption(productId);
+    await expect(page.locator('#plModProductName')).toHaveText(productName);
+    await row(page, 'api').getByLabel('Root folder of api').fill('/srv/shop/api-draft');
+
+    // The late answer, then the type it makes the page read: the page is through with it once that is answered.
+    const type = page.waitForResponse(r => r.url().includes('/ProductLogs/ProductType?'));
+    release();
+    await (await type).finished();
+    await page.waitForLoadState('networkidle');
+
+    await expect(row(page, 'api').getByLabel('Root folder of api')).toHaveValue('/srv/shop/api-draft');
+    await expect(page.locator('#plModDirty')).toBeVisible();
+    expect(reads).toBe(2);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  // Finding 1 too: the reload of A fails. The table left is gone, so a Save must not write an empty one over A's.
+  test('Logs of a product: after a failed read of the product, Save writes nothing', async ({ adminPage: page }) => {
+    await openProduct(page);
+    const before = await readModules(page);
+    await row(page, 'api').getByLabel('Root folder of api').fill('/srv/shop/api-draft');
+    await page.locator('#plModProductSelect').selectOption(otherId);
+    await expect(page.locator('#plModProductName')).toHaveText(otherName);
+
+    const writes: string[] = [];
+    page.on('request', r => { if (r.url().includes('/ProductLogs/SetProductModules')) writes.push(r.url()); });
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === productId,
+      route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ message: 'the row cannot be read' }) }));
+    await page.locator('#plModProductSelect').selectOption(productId);
+    await expect(page.locator('#plModSummary')).toContainText('the row cannot be read');
+
+    await expect(page.locator('#plModAdd')).toBeDisabled();
+    await page.locator('#plModSave').dispatchEvent('click');
+    await page.waitForLoadState('networkidle');
+    expect(writes).toEqual([]);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    expect((await readModules(page)).revision).toBe(before.revision);
+  });
+
+  // Finding 2: what is typed while a product loads would be lost with its answer, so nothing can be.
+  test('Logs of a product: the table takes no edits while a product loads', async ({ adminPage: page }) => {
+    await openProduct(page);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === otherId, async route => {
+      await held;
+      await route.continue();
+    });
+
+    await page.locator('#plModProductSelect').selectOption(otherId);
+    const card = page.locator('.card', { has: page.locator('#plModRows') }).last();
+    await expect(card).toHaveAttribute('inert', '');
+    await expect(page.locator('#plModAdd')).toBeDisabled();
+    await page.locator('#plModAdd').dispatchEvent('click');
+    await expect(page.locator('#plModDirty')).toBeHidden();
+    await expect(page.locator('#plModRows').getByLabel('Module', { exact: true })).toHaveCount(0);
+
+    release();
+    await expect(page.locator('#plModProductName')).toHaveText(otherName);
+    await expect(card).not.toHaveAttribute('inert', '');
+    await expect(page.locator('#plModAdd')).toBeEnabled();
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  // Finding 8: a Windows folder may end with either separator.
+  test('Logs of a product: a Windows folder with a trailing separator is joined with one', async ({ adminPage: page }) => {
+    await openProduct(page);
+    await row(page, 'web').locator('button[data-pl-change-folder]').click();
+
+    for (const [folder, path] of [['D:/Logs/', 'D:/Logs\\pages\\*.log'], ['D:\\Logs\\', 'D:\\Logs\\pages\\*.log'], ['D:\\Logs', 'D:\\Logs\\pages\\*.log']]) {
+      await row(page, 'web').getByLabel('Root folder of web').fill(folder);
+      await expect(row(page, 'web').locator('[data-pl-root-folder] [data-pl-path]')).toHaveAttribute('data-pl-path', path);
+    }
+  });
+
+  test('Logs of a product: Advanced settings asks before it drops an unsaved table', async ({ adminPage: page }) => {
+    await openProduct(page);
+    await row(page, 'api').getByLabel('Root folder of api').fill('/srv/shop/api-draft');
+    page.once('dialog', dialog => void dialog.dismiss());
+    await page.locator('#plModAdvanced').click();
+    await expect(row(page, 'api').getByLabel('Root folder of api')).toHaveValue('/srv/shop/api-draft');
+  });
+
   test('Logs of a product: a folder error lands on the module sent, and a container-only module\'s name on its Module field', async ({ adminPage: page }) => {
     await openProduct(page);
 
@@ -443,6 +547,34 @@ test.describe('Product logs page: where the logs are', () => {
 
     await page.locator('#plKindModules > li[data-pl-module="api"] [data-pl-kind="requests"]').getByRole('button', { name: 'requests', exact: true }).click();
     await expect(page.locator('#plKindStartNote')).toBeHidden();
+  });
+
+  // Finding 4: a module reports from several hosts; the tree shows the worst of them, whichever row comes first.
+  test('Logs of a type: the tree shows the host that has a problem, not the first row\'s state', async ({ adminPage: page }) => {
+    let bad = 'host-2';
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === productId, async route => {
+      const response = await route.fetch();
+      const answer = await response.json();
+      answer.modules = [...answer.modules.filter((m: { module: string }) => m.module !== 'web'), ...['host-1', 'host-2'].map(host => {
+        const state = host === bad ? 'problem' : 'read';
+        const detail = host === bad ? `${host}: pages: not applied (disk full)` : null;
+        return { module: 'web', origin: 'collector', folder: '/srv/web', host, declaredKinds: [], state, detail,
+          kinds: [{ kind: 'pages', origin: 'type', readOnHost: null, sourceId: `module:web@${host}/pages`, componentId: 'x', skipped: null, state, detail,
+            hosts: [{ host, state: host === bad ? 'not applied' : 'ok', detail: null }] }] };
+      })];
+      await route.fulfill({ response, json: answer });
+    });
+
+    for (const host of ['host-2', 'host-1']) {
+      bad = host;
+      await openCategory(page, 'web', 'pages');
+      const state = page.locator('#plKindModules li[data-pl-module="web"] [data-pl-kind="pages"] [data-pl-kind-state]');
+      await expect(state).toHaveAttribute('data-pl-kind-state', 'problem');
+      await expect(state).toHaveText('1');
+      await expect(state).toHaveAttribute('title', `1/2 hosts ok. ${host}: pages: not applied (disk full)`);
+    }
+
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test('Logs of a type: an every-host folder set aside by a named host\'s is not listed as read', async ({ adminPage: page }) => {

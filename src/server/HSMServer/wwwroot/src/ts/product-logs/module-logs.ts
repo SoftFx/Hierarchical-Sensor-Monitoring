@@ -712,9 +712,11 @@ function initProductTab(data: PageData): () => Promise<void> {
                 : null;
             const notRead = kind.overriddenByType ? overriddenMark() : kind.switchedOffByType ? switchedOffMark() : reportNotRead;
             const state = notRead || !place ? undefined : declaredKindState(report, row.folderEntered ? place : null, kind.name);
-            const where = !row.folderEntered ? '' : notRead || state?.state === 'notSent' ? ` (${hostOf(report)})` : report.host ? `, read on ${report.host} only` : '';
+            const own = ownState(place, state);
+            // Not sent for a reason of its own: the line names the host without saying that it reads the category.
+            const where = !row.folderEntered ? '' : notRead || (own && state?.state === 'notSent') ? ` (${hostOf(report)})` : report.host ? `, read on ${report.host} only` : '';
             const value = line(kind.mask, state, el('span', { className: 'pl-muted pl-small', text: ` declared by the application${where}${notRead ? ', ' : ''}` }),
-                notRead, ownState(place, state), declaredParsing(kind));
+                notRead, own, declaredParsing(kind));
             value.setAttribute('data-pl-declared-kind', kind.name);
             value.setAttribute('data-pl-declared-from', report.host ?? '');
 
