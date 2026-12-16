@@ -37,9 +37,9 @@ use hsm_linux_probe_logs::host_config::this_host_names;
 use hsm_linux_probe_logs::sensors::{
     self, oldest_undelivered_description, path, source_path, Readings, CONFIGURATION,
     CONFIGURATION_DESCRIPTION, DISCARDED_EVENTS, DISCARDED_EVENTS_DESCRIPTION, ERRORS,
-    ERRORS_DESCRIPTION, MAX_SOURCES, NOT_READ, NOT_READ_ALERT_TARGET, NOT_READ_ALERT_TEMPLATE,
+    ERRORS_DESCRIPTION, NOT_READ, NOT_READ_ALERT_TARGET, NOT_READ_ALERT_TEMPLATE,
     NOT_READ_DESCRIPTION, OLDEST_ALERT_TEMPLATE, OLDEST_UNDELIVERED, PERIOD, RUNNING,
-    RUNNING_DESCRIPTION, RUNNING_TTL, SOURCES, SOURCE_DESCRIPTION, STALE, UNDELIVERED_BYTES,
+    RUNNING_DESCRIPTION, RUNNING_TTL, SOURCES, STALE, UNDELIVERED_BYTES,
     UNDELIVERED_BYTES_DESCRIPTION, UNDELIVERED_DELETED_ALERT_TARGET,
     UNDELIVERED_DELETED_ALERT_TEMPLATE, UNDELIVERED_FILES_DELETED,
     UNDELIVERED_FILES_DELETED_DESCRIPTION, UNIT_BYTES, UNIT_COUNT, UNIT_SECONDS,
@@ -100,7 +100,7 @@ pub fn register<'c>(
         sensors: Sensors::default(),
         failures: FailureLog::default(),
         host_failures: FailureLog::default(),
-        cap_logged: false,
+        left_out: None,
     }))
 }
 
@@ -189,7 +189,8 @@ struct ProductLogs<'c> {
     sensors: Sensors<'c>,
     failures: FailureLog,
     host_failures: FailureLog,
-    cap_logged: bool,
+    /// What the log last said of the sources without a sensor ([`sensors::left_out_line`]).
+    left_out: Option<String>,
 }
 
 const WHAT: &str = "product logs";
@@ -367,6 +368,15 @@ impl ProductLogs<'_> {
                 problems.push(format!("{OLDEST_UNDELIVERED}: {error}"));
             }
         }
+        let (posted_sources, left_out) = sensors::within_budget(&readings.sources);
+        let left_out = sensors::left_out_line(left_out);
+        if left_out != self.left_out {
+            match &left_out {
+                Some(line) => logger.warn(format!("{WHAT}: {line}")),
+                None => logger.info(format!("{WHAT}: every log source has a state sensor again")),
+            }
+            self.left_out.clone_from(&left_out);
+        }
         if let Some((text, status)) = &readings.configuration {
             if self.sensors.configuration.is_none() {
                 let options = SensorOptions::default()
@@ -378,30 +388,30 @@ impl ProductLogs<'_> {
                 }
             }
             if let Some(sensor) = &self.sensors.configuration {
-                // The comment: the `local` folder's line (#2118 part 8).
-                if let Err(error) = sensor.add_with(
-                    text,
-                    collector_status(*status),
-                    readings.configuration_comment.as_deref(),
-                ) {
+                // The comment: the `local` folder's line (#2118 part 8), then the sources without
+                // a sensor. The server reads the first by how the comment starts.
+                let comment: Vec<&str> = [&readings.configuration_comment, &left_out]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                let comment = (!comment.is_empty()).then(|| comment.join(" "));
+                if let Err(error) =
+                    sensor.add_with(text, collector_status(*status), comment.as_deref())
+                {
                     problems.push(format!("{CONFIGURATION}: {error}"));
                 }
             }
         }
-        for (id, state, detail) in &readings.sources {
+        // A source that is gone, or left out now, gives its place up.
+        self.sensors
+            .sources
+            .retain(|id, _| posted_sources.iter().any(|(posted, _, _)| posted == id));
+        for (id, state, detail) in posted_sources {
             if !self.sensors.sources.contains_key(id) {
-                if self.sensors.sources.len() >= MAX_SOURCES {
-                    if !self.cap_logged {
-                        logger.warn(format!(
-                            "{WHAT}: {MAX_SOURCES} sources have a sensor, the cap; new ones get none"
-                        ));
-                        self.cap_logged = true;
-                    }
-                    continue;
-                }
                 let options = SensorOptions::default()
                     .with_aggregate_data(true)
-                    .with_description(SOURCE_DESCRIPTION);
+                    .with_description(sensors::source_description(&sensors::LINUX));
                 match collector.string_sensor(&source_path(id), &options) {
                     Ok(sensor) => {
                         self.sensors.sources.insert(id.clone(), sensor);
@@ -592,7 +602,7 @@ mod tests {
             sensors: Sensors::default(),
             failures: FailureLog::default(),
             host_failures: FailureLog::default(),
-            cap_logged: false,
+            left_out: None,
         }
     }
 
@@ -624,6 +634,85 @@ mod tests {
             .collect();
         assert_eq!(registered, usize::from(!posted.is_empty()));
         posted
+    }
+
+    /// A status with `own` sources of the agent's product (from `first`) and `others` of another.
+    fn many_sources(first: usize, own: usize, others: usize) -> Status {
+        let mut status = status(1, true);
+        status.sources.clear();
+        let own = (first..first + own).map(|i| format!("src-{i:03}"));
+        let others: Vec<String> = (0..others)
+            .map(|i| format!("p0a1b2c3d-src-{i:03}"))
+            .collect();
+        status.additional_containers.extend(others.iter().cloned());
+        for id in own.chain(others) {
+            status.sources.insert(
+                id,
+                SourceStatus {
+                    state: Some(SourceState::Ok),
+                    detail: None,
+                },
+            );
+        }
+        status
+    }
+
+    /// Finding 7 of the review of 2bce5dddc..5f0d60b4f: another product's sources used the places
+    /// of the 100 up, and a source that was gone kept its place. The own ones displace the
+    /// others, a gone one frees its place, and what has no sensor is said in the log and in the
+    /// comment of `Configuration`.
+    #[test]
+    fn the_own_products_sources_get_their_sensors_first_and_a_gone_one_frees_its_place() {
+        let collector = crate::probe_only::docker::tests::test_collector();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let logger = Logger::with_sink(Level::Info, move |line| {
+            sink.lock().unwrap().push(line.to_string())
+        });
+        let mut source = source(&collector, Path::new("/nonexistent/status.json"), Vec::new);
+        collector.start().unwrap();
+        let mut post = |status: &Status| {
+            let failed = source.post(&Readings::of(status, None, None), &logger);
+            assert!(failed.is_empty(), "{failed:?}");
+            source
+                .sensors
+                .sources
+                .keys()
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        let own = |posted: &[String]| posted.iter().filter(|id| id.starts_with("src-")).count();
+
+        // The other product's alone fill the places; then 60 own ones come and displace 60.
+        assert_eq!(post(&many_sources(0, 0, 100)).len(), 100);
+        assert!(lines.lock().unwrap().is_empty());
+        let posted = post(&many_sources(0, 60, 100));
+        assert_eq!((posted.len(), own(&posted)), (100, 60));
+        assert_eq!(lines.lock().unwrap().len(), 1, "said once");
+        post(&many_sources(0, 60, 100));
+        assert_eq!(lines.lock().unwrap().len(), 1, "said once");
+        // 60 others own ones instead: the first 60 give their places up.
+        let posted = post(&many_sources(60, 60, 100));
+        assert_eq!((posted.len(), own(&posted)), (100, 60));
+        assert!(posted.contains(&"src-119".to_string()));
+        // All have a place again.
+        let posted = post(&many_sources(60, 60, 40));
+        assert_eq!((posted.len(), own(&posted)), (100, 60));
+        collector.stop().unwrap();
+
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let said = "60 of this host's log sources have no state sensor (at most 100, the agent's own product first): p0a1b2c3d-src-040, p0a1b2c3d-src-041, p0a1b2c3d-src-042, p0a1b2c3d-src-043, p0a1b2c3d-src-044 and 55 more.";
+        assert!(lines[0].contains(said), "{}", lines[0]);
+        assert!(lines[1].contains("every log source has a state sensor again"));
+        assert!(
+            collector
+                .sent_payloads()
+                .iter()
+                .any(|json| json.contains("Product logs/Configuration")
+                    && json.contains("60 of this host's log sources have no state sensor")),
+            "the server is told"
+        );
     }
 
     /// #2118: the host is named at every pass, also while the helper's status is away, by the name
