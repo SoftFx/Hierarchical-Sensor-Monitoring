@@ -1934,3 +1934,105 @@ fn two_products_ship_through_one_vector_each_line_under_its_own_product() {
         "nothing ships for Billing"
     );
 }
+
+/// #2118: the policy stops allowing the containers two products read beside their files. Each
+/// pipeline in effect then names an input that is gone, which Vector refuses; the set the helper
+/// mends validates, Vector starts again and ships the files of both.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_narrowed_policy_takes_the_containers_of_two_products_and_vector_ships_their_files() {
+    use hsm_linux_probe_logs::additional::{self, Product, Served};
+
+    let mut host = Host::new("narrowed", Duration::from_secs(30));
+    let _docker = FakeDocker::start(&host.dir.join("docker.sock"), &[("0123", "app-api")], "");
+    host.applier.service.env = vec![(
+        "DOCKER_HOST".into(),
+        format!("unix://{}", host.dir.join("docker.sock").display()),
+    )];
+    let receiver = Receiver::start(&host.dir);
+    let product = |prefix: &str, secret: &str| {
+        fs::create_dir_all(host.logs.join(format!("{prefix}web"))).unwrap();
+        let named = |name: &str| format!("{prefix}{name}");
+        let source = |name: &str, source: Value| {
+            json!({
+                "sources": {named(&format!("src-{name}")): source},
+                "transforms": {named(&format!("stamp-{name}")): {
+                    "type": "remap", "inputs": [named(&format!("src-{name}"))],
+                    "source": ".stamped = true"
+                }}
+            })
+        };
+        let containers = json!({"type": "docker_logs", "includeContainers": ["app-"]});
+        let web = json!({
+            "type": "file", "include": [host.logs.join(named("web")).join("*.log")],
+            "maxLineBytes": LIMIT, "retentionSecs": 30 * DAY.as_secs(),
+            "globMinimumCooldownMs": 200
+        });
+        let pipeline = json!({
+            "transforms": {named("mask"): {
+                "type": "remap", "source": ".masked = true",
+                "inputs": [named("stamp-containers"), named("stamp-web")]
+            }},
+            "sinks": {named("store-short"): {
+                "type": "http", "inputs": [named("mask")], "uri": receiver.uri(),
+                "auth": {"strategy": "basic",
+                         "user": format!("SECRET[store.{secret}short_user]"),
+                         "password": format!("SECRET[store.{secret}short_password]")}
+            }}
+        });
+        let files = [
+            ("source-containers.json", source("containers", containers)),
+            ("source-web.json", source("web", web)),
+            ("pipeline.json", pipeline),
+        ];
+        let names: Vec<String> = files.iter().map(|(name, _)| named(name)).collect();
+        let files = names
+            .iter()
+            .zip(files)
+            .map(|(name, (_, spec))| (name.as_str(), spec));
+        let mut configuration = host.configuration("v1", files.collect());
+        configuration.secrets.0 = configuration
+            .secrets
+            .0
+            .into_iter()
+            .map(|(key, value)| (format!("{secret}{key}"), value))
+            .collect();
+        configuration
+    };
+    let shop = Product {
+        tag: "p0000000a".into(),
+        product: "Shop".into(),
+        configuration: product("p0000000a-", "p0000000a."),
+    };
+    let (merged, refused) = additional::merge(&product("", ""), &[&shop]);
+    assert!(refused.is_empty(), "{refused:?}");
+    let served = Served::default();
+    let mut policy = host.policy.clone();
+    let report = host.applier.apply_with(&merged, &served, &policy);
+    assert!(report.complete(), "{report:#?}\n{}", host.log());
+
+    policy.containers.clear();
+    let report = host.applier.apply_with(&merged, &served, &policy);
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    let config = host.applier.layout.config_dir();
+    let mut files: Vec<PathBuf> = fs::read_dir(&config)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 5, "{files:?}");
+    validator().validate(&files, &[]).unwrap();
+
+    for prefix in ["", "p0000000a-"] {
+        let folder = host.logs.join(format!("{prefix}web"));
+        fs::write(folder.join("a.log"), format!("a line of '{prefix}'\n")).unwrap();
+    }
+    let data = host.applier.layout.data_dir();
+    let delivered = |name: &str| {
+        fs::read_to_string(data.join(name).join("checkpoints.json"))
+            .is_ok_and(|text| text.contains("\"position\":"))
+    };
+    wait_for("the lines of both", Duration::from_secs(60), &host, || {
+        delivered("src-web") && delivered("p0000000a-src-web")
+    });
+}

@@ -56,6 +56,25 @@ struct World {
     /// Instead of `reload`: Vector watches this config folder and refuses every state of it in
     /// which a file holds the marker, and loads every other (the folder's state last seen).
     breaker: Option<(PathBuf, &'static str, u64)>,
+    /// Started on a folder in a state it refuses: it exits, until it is started on another.
+    exited: bool,
+}
+
+impl World {
+    fn runs(&self) -> bool {
+        self.active && !self.exited
+    }
+
+    /// Vector starts: on what its folder holds now.
+    fn start(&mut self) {
+        self.active = true;
+        self.exited = false;
+        if let Some((dir, marker, _)) = self.breaker.clone() {
+            let (state, broken) = folder_state(&dir, marker);
+            self.breaker = Some((dir, marker, state));
+            self.exited = broken;
+        }
+    }
 }
 
 /// The state of a config folder (names and contents), and whether a file holds `marker`.
@@ -82,12 +101,12 @@ struct FakeService(Shared);
 
 impl VectorService for FakeService {
     fn is_active(&mut self) -> Result<bool, String> {
-        Ok(self.0.borrow().active)
+        Ok(self.0.borrow().runs())
     }
     fn enable_and_start(&mut self) -> Result<(), String> {
         let mut world = self.0.borrow_mut();
         world.calls.push("start");
-        world.active = true;
+        world.start();
         Ok(())
     }
     fn disable_and_stop(&mut self) -> Result<(), String> {
@@ -99,6 +118,7 @@ impl VectorService for FakeService {
     fn restart(&mut self) -> Result<(), String> {
         let mut world = self.0.borrow_mut();
         world.calls.push("restart");
+        world.start();
         world.active = !world.dead_after_restart;
         world.reloaded = 0.0;
         world.errors = 0.0;
@@ -118,7 +138,7 @@ struct FakeMetrics(Shared);
 impl MetricsSource for FakeMetrics {
     fn scrape(&self) -> Result<VectorMetrics, String> {
         let mut world = self.0.borrow_mut();
-        if !world.active {
+        if !world.runs() {
             return Err("connection refused".into());
         }
         world.scrapes += 1;
@@ -310,6 +330,7 @@ fn new_world() -> Shared {
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
         breaker: None,
+        exited: false,
     }))
 }
 
@@ -400,6 +421,14 @@ impl Host {
             .collect();
         names.sort();
         names
+    }
+
+    /// The same, none before the first apply.
+    fn config_names_or_none(&self) -> Vec<String> {
+        match self.applier.layout.config_dir().is_dir() {
+            true => self.config_names(),
+            false => Vec::new(),
+        }
     }
 
     fn calls(&self) -> Vec<&'static str> {
@@ -1429,17 +1458,31 @@ fn a_rollback_puts_the_last_good_set_back_whole() {
 }
 
 #[test]
-fn logins_that_break_the_set_in_effect_are_refused() {
+fn a_file_naming_a_login_not_sent_is_refused_and_keeps_the_one_it_names() {
     let mut host = Host::new();
     let mut configuration = configuration("v1", vec![file("app.json", "r1", app())]);
     host.apply(&configuration);
     configuration.secrets.0.remove("short_user");
+    configuration.secrets.0.insert("other".into(), "x".into());
     let report = host.apply(&configuration);
-    assert!(matches!(report.secrets, Some(Err(_))), "{report:#?}");
+    let refused = FileOutcome::Refused {
+        version: "r1".into(),
+        reason: "it names the login 'short_user', not sent".into(),
+        kept: Some("r1".into()),
+    };
+    assert_eq!(report.files["app.json"], refused, "{report:#?}");
     assert!(!report.complete());
     let written = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
-    assert!(written.contains("short_user"), "the old logins stay");
-    assert_eq!(report.vector, VectorOutcome::Unchanged);
+    assert!(written.contains("short_user"), "the login it names stays");
+    assert!(written.contains("other"), "the rest is taken");
+    assert_eq!(report.vector, VectorOutcome::Reloaded);
+    // Once nothing names it, it goes.
+    let mut changed = app();
+    changed["sinks"]["s"]["auth"]["user"] = json!("SECRET[store.other]");
+    configuration.files = vec![file("app.json", "r2", changed)];
+    assert!(host.apply(&configuration).complete());
+    let written = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+    assert!(!written.contains("short_user"));
 }
 
 #[test]
@@ -1618,8 +1661,8 @@ fn a_local_file_reading_a_source_only_the_configuration_sent_has_is_not_held() {
     assert_eq!(host.config("app.json"), Some(rendered(&app())));
 }
 
-/// When HSM's own set fails (new logins it cannot resolve), a local file reading one of its sources
-/// is not blamed: the logins are refused as before, and the folder is not judged this time.
+/// When a login HSM's own set names was not sent, a local file reading one of its sources is not
+/// blamed: the file that names it is refused, what is in effect stays, and nothing is held.
 #[test]
 fn a_local_file_reading_hsms_source_is_not_blamed_for_logins_that_break_the_set() {
     let mut host = Host::new();
@@ -1628,10 +1671,8 @@ fn a_local_file_reading_hsms_source_is_not_blamed_for_logins_that_break_the_set(
     local_reading_app(&host);
     configuration.secrets.0.remove("short_user");
     let report = host.apply(&configuration);
-    assert!(
-        matches!(report.secrets, Some(Err(ref reason)) if !reason.starts_with("held:")),
-        "{report:#?}"
-    );
+    assert!(!report.complete());
+    assert_eq!(host.config("app.json"), Some(rendered(&app())));
     assert!(
         !report.files.values().any(|outcome| matches!(
             outcome,
@@ -1639,7 +1680,7 @@ fn a_local_file_reading_hsms_source_is_not_blamed_for_logins_that_break_the_set(
         )),
         "{report:#?}"
     );
-    assert_eq!(report.local, None, "not judged while HSM's own set fails");
+    assert_eq!(report.local.unwrap().error, None);
     assert_eq!(report.vector, VectorOutcome::Unchanged);
 }
 
@@ -2139,6 +2180,7 @@ fn every_helper_pass_sweeps_the_read_positions_of_sources_that_are_gone() {
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
         breaker: None,
+        exited: false,
     }));
     let applier = fake_applier(
         &dir,
@@ -2300,6 +2342,7 @@ fn a_handover_the_helper_cannot_take_is_named_in_its_status() {
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
         breaker: None,
+        exited: false,
     }));
     let applier = fake_applier(
         &dir,
@@ -2402,6 +2445,7 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
         calls: Vec::new(),
         read_errors: Some(ReadErrors::default()),
         breaker: None,
+        exited: false,
     }));
     let applier = fake_applier(
         &dir,
@@ -4280,6 +4324,356 @@ fn a_handover_missing_after_a_restart_leaves_what_is_in_effect() {
     assert_eq!(world.in_effect(), all);
 }
 
+/// A product as [`two_readers`] and the tests after it use it: a container source and a file source,
+/// and a pipeline over the stamps `read` with a sink that uses the product's own logins. `tag:
+/// None`: the own product.
+fn containers_and_web(
+    tag: Option<&str>,
+    version: &str,
+    web: &str,
+    read: &[&str],
+) -> HostConfiguration {
+    let named = |name: &str| tag.map_or(name.to_string(), |tag| format!("{tag}-{name}"));
+    let key = |name: &str| tag.map_or(name.to_string(), |tag| format!("{tag}.{name}"));
+    let source = |name: &str, source: Value, vrl: &str| {
+        json!({
+            "sources": {named(&format!("src-{name}")): source},
+            "transforms": {named(&format!("stamp-{name}")): {
+                "type": "remap", "inputs": [named(&format!("src-{name}"))], "source": vrl
+            }}
+        })
+    };
+    let containers = json!({"type": "docker_logs", "includeContainers": ["app-"]});
+    let files = json!({"type": "file", "maxLineBytes": 4096, "retentionSecs": 86400,
+                       "include": [format!("/var/log/hsm/{}/*.log", named("web"))]});
+    let stamps: Vec<String> = read
+        .iter()
+        .map(|name| named(&format!("stamp-{name}")))
+        .collect();
+    let pipeline = json!({
+        "transforms": {named("mask"): {"type": "remap", "inputs": stamps, "source": "."}},
+        "sinks": {named("store"): {
+            "type": "http", "inputs": [named("mask")],
+            "uri": "https://logs.example.com/insert/jsonline",
+            "auth": {"strategy": "basic",
+                     "user": format!("SECRET[store.{}]", key("short_user")),
+                     "password": format!("SECRET[store.{}]", key("short_password"))}
+        }}
+    });
+    let named_file = |name: &str, spec| file(&format!("{}.json", named(name)), version, spec);
+    HostConfiguration {
+        version: version.into(),
+        files: vec![
+            named_file(
+                "source-containers",
+                source("containers", containers, ".c = 1"),
+            ),
+            named_file("source-web", source("web", files, web)),
+            named_file("pipeline", pipeline),
+        ],
+        secrets: Secrets(BTreeMap::from([
+            (key("short_user"), "writer".into()),
+            (key("short_password"), "pw-not-real".into()),
+        ])),
+        known_sources: Some(BTreeSet::new()),
+    }
+}
+
+const BOTH: [&str; 2] = ["containers", "web"];
+
+/// What the sources of `names` in effect ship: those whose stamp their product's pipeline reads.
+fn shipped(host: &Host) -> Vec<String> {
+    let inputs: Vec<String> = host
+        .config_names()
+        .iter()
+        .filter(|name| name.ends_with("pipeline.json"))
+        .flat_map(|name| {
+            let text = host.config(name).unwrap();
+            let file: Value = serde_json::from_str(&text).unwrap();
+            let masks = file["transforms"].as_object().unwrap().clone();
+            masks
+                .values()
+                .flat_map(|mask| mask["inputs"].as_array().unwrap().clone())
+                .map(|input| input.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    inputs
+}
+
+/// The policy stops allowing the containers two products read beside their files: each pipeline in
+/// effect then names an input that is gone. Vector goes on with the files of both, also when one
+/// more file is refused in the same pass, and also with the `local` folder there.
+#[test]
+fn a_narrowed_policy_takes_the_containers_of_two_products_and_their_files_go_on() {
+    for web in [".w = 1", "INVALID"] {
+        let mut host = Host::new();
+        host.policy = containers_policy();
+        let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+        let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+        let status = host.step_with(
+            &mut in_effect,
+            &containers_and_web(None, "v1", ".w = 1", &BOTH),
+            Some(&shop),
+        );
+        assert!(status.configuration.unwrap().complete);
+        assert_eq!(shipped(&host).len(), 4);
+
+        host.policy = Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap();
+        let own = containers_and_web(None, if web == "INVALID" { "v2" } else { "v1" }, web, &BOTH);
+        host.step_with(&mut in_effect, &own, Some(&shop));
+        let report = &in_effect.applied.as_ref().unwrap().2;
+        assert!(host.world.borrow().active, "{web}: {report:#?}");
+        assert_eq!(
+            shipped(&host),
+            [format!("{SHOP}-stamp-web"), "stamp-web".to_string()],
+            "{web}: {report:#?}"
+        );
+        assert!(host.config("source-containers.json").is_none());
+    }
+}
+
+/// A host the agent before this one left with Vector stopped and pipelines naming what is gone
+/// runs again after the upgrade.
+#[test]
+fn a_set_left_broken_on_disk_is_mended() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+    let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    let config = host.applier.layout.config_dir();
+    fs::remove_file(config.join("source-containers.json")).unwrap();
+    fs::remove_file(config.join(format!("{SHOP}-source-containers.json"))).unwrap();
+    host.world.borrow_mut().active = false;
+
+    host.policy = Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    assert!(host.world.borrow().active);
+    assert_eq!(shipped(&host).len(), 2);
+}
+
+/// Two products with logins of their own are removed in the pass in which the own product drops a
+/// source: all of it goes, also when a file of the own product is refused in the same pass.
+#[test]
+fn two_products_go_while_the_own_one_drops_a_source() {
+    for web in [".w = 2", "INVALID"] {
+        let mut host = Host::new();
+        host.policy = containers_policy();
+        let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+        let a = containers_and_web(Some("p0000000a"), "v1", ".w = 1", &["web"]);
+        let b = containers_and_web(Some("p0000000b"), "v1", ".w = 1", &["web"]);
+        let both = served(&[("p0000000a", Some(&[])), ("p0000000b", Some(&[]))]);
+        assert!(host.apply_products(&own, &[&a, &b], &both).complete());
+
+        let mut own = containers_and_web(None, "v2", web, &["web"]);
+        own.files.remove(0);
+        let report = host.apply_products(&own, &[], &served(&[]));
+        assert!(
+            !host
+                .config_names()
+                .iter()
+                .any(|name| name.starts_with('p') && name != "pipeline.json"),
+            "{web}: {report:#?}"
+        );
+        assert!(report.secrets.is_none_or(|secrets| secrets.is_ok()));
+        assert!(host.config("source-containers.json").is_none());
+        assert_eq!(shipped(&host), ["stamp-web"]);
+    }
+}
+
+/// While a broken `local` file holds a product's new configuration, that configuration never ran:
+/// refused by Vector later, it is the product held with why, and the others go on.
+#[test]
+fn a_configuration_the_local_folder_held_is_not_taken_for_one_that_ran() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let dir = host.applier.layout.config_dir();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+    let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    let (state, _) = folder_state(&dir, BREAKS);
+    host.world.borrow_mut().breaker = Some((dir, BREAKS, state));
+
+    let broken = broken_local(&host);
+    let shop = containers_and_web(Some(SHOP), "v2", ".w = \"BREAKS_VECTOR\"", &BOTH);
+    host.step_with(&mut in_effect, &own, Some(&shop));
+
+    fs::remove_file(broken).unwrap();
+    let own = containers_and_web(None, "v2", ".w = 2", &BOTH);
+    let status = host.step_with(&mut in_effect, &own, Some(&shop));
+    assert!(host.config("source-web.json").unwrap().contains(".w = 2"));
+    let configuration = status.configuration.unwrap();
+    assert!(configuration.complete, "{configuration:#?}");
+    let problem = status.additional[SHOP].problem.clone().unwrap();
+    assert!(
+        problem.contains("left out") && problem.ends_with("v1 stays in effect"),
+        "{problem}"
+    );
+    assert!(host
+        .config(&format!("{SHOP}-source-web.json"))
+        .unwrap()
+        .contains(".w = 1"));
+}
+
+/// New logins held by the `local` folder are no refusal of Vector's: the product is not left out
+/// for the retry period, it is applied as soon as the folder is mended.
+#[test]
+fn new_logins_the_local_folder_held_are_applied_once_it_is_mended() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+    let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    let dir = host.applier.layout.config_dir();
+    let (state, _) = folder_state(&dir, BREAKS);
+    host.world.borrow_mut().breaker = Some((dir, BREAKS, state));
+    let broken = broken_local(&host);
+    let mut shop = containers_and_web(Some(SHOP), "v2", ".w = 2", &BOTH);
+    let key = format!("{SHOP}.short_password");
+    shop.secrets.0.insert(key, "pw-not-real-2".into());
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    fs::remove_file(broken).unwrap();
+    let status = host.step_with(&mut in_effect, &own, Some(&shop));
+    assert_eq!(status.additional[SHOP].line(), "applied v2");
+}
+
+/// The first start after an agent whose `applied.json` holds no specs, with a handover missing or
+/// unreadable: what each product has in effect stays and Vector keeps running with it; what the
+/// policy no longer allows still goes.
+#[test]
+fn a_handover_missing_at_the_first_start_after_an_upgrade_leaves_what_is_in_effect() {
+    for own_is_there in [true, false] {
+        let mut host = Host::new();
+        host.policy = containers_policy();
+        let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+        let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+        let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+        host.step_with(&mut in_effect, &own, Some(&shop));
+        let path = host.applier.layout.applied_file();
+        let mut old = AppliedState::read(&path);
+        old.specs.clear();
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let files: BTreeMap<String, Option<String>> = host
+            .config_names()
+            .into_iter()
+            .map(|name| (name.clone(), host.config(&name)))
+            .collect();
+
+        let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+        let mut step = |host: &mut Host, products: bool| {
+            let policy = host.policy.clone();
+            let mut status = hsm_linux_probe_logs::status::Status::new(0, 0);
+            let handover = hsm_linux_probe_logs::additional::Handover {
+                products: vec![hsm_linux_probe_logs::additional::Product {
+                    tag: SHOP.into(),
+                    product: "Shop".into(),
+                    configuration: shop.clone(),
+                }],
+                refused: vec![],
+            };
+            let inputs = hsm_linux_probe_logs::configure::Inputs {
+                policy: Some(&policy),
+                own: Ok((own_is_there || products).then(|| own.clone())),
+                additional: if own_is_there && !products {
+                    Err("not readable".into())
+                } else {
+                    Ok(Some(handover))
+                },
+                retry_period: Duration::from_secs(300),
+                mono: std::time::Instant::now(),
+            };
+            in_effect.step(
+                &mut host.applier,
+                inputs,
+                &|configuration| configuration.clone(),
+                &mut status,
+                &mut Vec::new(),
+            );
+            in_effect.applied.as_ref().unwrap().2.clone()
+        };
+        for _ in 0..2 {
+            let report = step(&mut host, false);
+            assert!(report.complete(), "{report:#?}");
+            for (name, text) in &files {
+                assert_eq!(host.config(name), *text, "{name}");
+            }
+        }
+        // The policy narrows before the handover is back.
+        host.policy = Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap();
+        let report = step(&mut host, false);
+        assert!(host.world.borrow().active, "{report:#?}");
+        assert_eq!(shipped(&host).len(), 2, "{report:#?}");
+        // Both are there: what is in effect is known again.
+        host.policy = containers_policy();
+        let report = step(&mut host, true);
+        assert!(report.complete(), "{report:#?}");
+        assert_eq!(shipped(&host).len(), 4);
+        assert_eq!(AppliedState::read(&path).specs.len(), 6);
+    }
+}
+
+/// A file of the own product is refused in the pass that changes its logins: its last good version
+/// stays with the login it names, and another product's change is applied.
+#[test]
+fn a_refused_file_keeps_its_login_and_the_other_products_go_on() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let own = containers_and_web(None, "v1", ".w = 1", &BOTH);
+    let shop = containers_and_web(Some(SHOP), "v1", ".w = 1", &BOTH);
+    let products = served(&[(SHOP, Some(&[]))]);
+    assert!(host.apply_products(&own, &[&shop], &products).complete());
+
+    let mut own = containers_and_web(None, "v2", ".w = 1", &BOTH);
+    let pipeline = &mut own.files[2].spec;
+    pipeline["transforms"]["mask"]["source"] = json!("INVALID");
+    pipeline["sinks"]["store"]["auth"]["user"] = json!("SECRET[store.short_user_2]");
+    let user = own.secrets.0.remove("short_user").unwrap();
+    own.secrets.0.insert("short_user_2".into(), user);
+    let shop = containers_and_web(Some(SHOP), "v2", ".w = 2", &BOTH);
+    let report = host.apply_products(&own, &[&shop], &products);
+    assert!(report.part(Some(SHOP)).complete(), "{report:#?}");
+    assert!(
+        matches!(&report.files["pipeline.json"],
+                 FileOutcome::Refused { kept: Some(kept), .. } if kept == "v1"),
+        "{report:#?}"
+    );
+    let logins = fs::read_to_string(host.applier.layout.secrets_file()).unwrap();
+    assert!(logins.contains("\"short_user\""), "what stays names it");
+    assert_eq!(shipped(&host).len(), 4);
+}
+
+/// Nothing runs yet and Vector exits with the first product's configuration: its files do not stay
+/// behind as if they had run, so they are not kept when its next version is refused, and another
+/// product runs.
+#[test]
+fn a_configuration_vector_exits_with_at_its_first_start_leaves_nothing_behind() {
+    let mut world = ProductsHelper::new();
+    world.break_on(BREAKS);
+    world.hand_over_own(&configuration("v1", vec![]));
+    let a = tagged_product("p0000000a", "a1", &[("x", ".x = \"BREAKS_VECTOR\"")], None);
+    world.hand_over(&[("Billing", &a)]);
+    world.pass();
+    assert_eq!(world.in_effect(), ["00-base.json"]);
+    assert!(!world.world.borrow().active);
+
+    let mut a = tagged_product("p0000000a", "a2", &[("x", "INVALID")], None);
+    a.files[0].version = "r2".into();
+    let b = tagged_product("p0000000b", "b1", &[("y", ".y = 1")], None);
+    world.hand_over(&[("Billing", &a), ("Gateway", &b)]);
+    let status = world.pass();
+    assert_eq!(status.additional["p0000000b"].line(), "applied b1");
+    assert!(world.world.borrow().runs());
+    assert_eq!(
+        world.in_effect(),
+        ["00-base.json", "p0000000b-source-y.json"]
+    );
+}
+
 /// Finding 18: a container held for its source's read errors is remembered for hours, its source
 /// may be gone meanwhile. The source then has no state, so it takes no place among the 100.
 #[test]
@@ -4364,8 +4758,16 @@ const ALL: [&str; 6] = [
 /// What the stamp of a source drops that excludes the blue image.
 const DROPS_BLUE: &str = "if includes([\"blue\"], string(.image) ?? \"\") { abort }";
 
+/// The step a file in effect was sent at: every stamp and mask of [`random_product`] names it.
+fn version_of_text(text: &str) -> String {
+    let at = text.find(".v = ").expect("a stamp or a mask") + 5;
+    let digits = text[at..].chars().take_while(char::is_ascii_digit);
+    format!("r{}", digits.collect::<String>())
+}
+
 /// A random configuration of one product as a server composes it: a convention, an administrator's
-/// source and modules, some refused by the policy or by Vector, some breaking the reload.
+/// source and modules, a file source, and a pipeline with or without a sink and logins whose keys
+/// come and go; some refused by the policy or by Vector, some breaking the reload.
 fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> HostConfiguration {
     let named = |name: String| tag.map_or(name.clone(), |tag| format!("{tag}-{name}"));
     let mut sources: Vec<(String, Value, String)> = Vec::new();
@@ -4436,7 +4838,13 @@ fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> Hos
         }
         sources.push((key.into(), source, vrl.into()));
     }
+    if random.chance(50) {
+        let source = json!({"type": "file", "maxLineBytes": 4096, "retentionSecs": 86400,
+                            "include": [format!("/var/log/hsm/{}/*.log", named("web".into()))]});
+        sources.push(("web".into(), source, ".x = 1".into()));
+    }
     let mut files = Vec::new();
+    let mut secrets: BTreeMap<String, String> = BTreeMap::new();
     for (key, mut source, mut vrl) in sources.clone() {
         match random.below(30) {
             0 => vrl = "INVALID".into(),
@@ -4447,6 +4855,7 @@ fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> Hos
             }
             _ => {}
         }
+        let vrl = format!("{vrl}\n.v = {version}");
         let (id, stamp) = (named(format!("src-{key}")), named(format!("stamp-{key}")));
         files.push(file(
             &format!("{}.json", named(format!("source-{key}"))),
@@ -4461,15 +4870,34 @@ fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> Hos
             .map(|(key, _, _)| named(format!("stamp-{key}")))
             .collect();
         let vrl = if random.chance(8) { "INVALID" } else { "." };
+        let mask = named("mask".into());
+        let mut spec = json!({"transforms": {&mask: {
+            "type": "remap", "inputs": stamps, "source": format!("{vrl}\n.v = {version}")}}});
+        if random.chance(60) {
+            let key = |name: &str| tag.map_or(name.into(), |tag| format!("{tag}.{name}"));
+            let keys = [
+                key(random.of(&["user", "writer", "writer2"])),
+                key("password"),
+            ];
+            let [user, password] = keys.clone().map(|key| format!("SECRET[store.{key}]"));
+            spec["sinks"] = json!({named("store".into()): {
+                "type": "http", "inputs": [mask],
+                "uri": "https://logs.example.com/insert/jsonline",
+                "auth": {"strategy": "basic", "user": user, "password": password}}});
+            let values = ["one", "two"].map(|value| format!("{value}-not-real"));
+            secrets.extend(
+                keys.into_iter()
+                    .map(|key| (key, values[random.below(2)].clone())),
+            );
+        }
         files.push(file(
             &format!("{}.json", named("pipeline".into())),
             &format!("r{version}"),
-            json!({"transforms": {named("mask".into()): {
-                "type": "remap", "inputs": stamps, "source": vrl}}}),
+            spec,
         ));
     }
     let mut product = configuration(&format!("v{version}"), files);
-    product.secrets = Secrets::default();
+    product.secrets = Secrets(secrets);
     product
 }
 
@@ -4521,9 +4949,8 @@ impl InEffectSource {
     }
 }
 
-/// The container sources of Vector's folder, with the spec each file's version was sent with.
+/// The container sources of Vector's folder, with the spec each file was sent with.
 fn sources_in_effect(host: &Host, sent: &BTreeMap<(String, String), Value>) -> Vec<InEffectSource> {
-    let versions = AppliedState::read(&host.applier.layout.applied_file()).files;
     let files: BTreeMap<String, Value> = host
         .config_names()
         .into_iter()
@@ -4547,7 +4974,7 @@ fn sources_in_effect(host: &Host, sent: &BTreeMap<(String, String), Value>) -> V
         .iter()
         .filter(|(name, _)| !name.ends_with("pipeline.json"))
     {
-        let spec = &sent[&(name.clone(), versions[name].clone())];
+        let spec = &sent[&(name.clone(), version_of_text(&file.to_string()))];
         for (id, source) in file["sources"].as_object().unwrap() {
             let (stamp, remap) = file["transforms"]
                 .as_object()
@@ -4576,22 +5003,26 @@ fn sources_in_effect(host: &Host, sent: &BTreeMap<(String, String), Value>) -> V
 
 /// The rule itself, over the real apply: three products changing at random on one host, with files
 /// and pipelines refused by the policy and by Vector, reloads that fail, a broken `local` folder,
-/// a narrowed policy, products added and removed, and restarts of the helper. After every step, of
-/// the files Vector has:
+/// a narrowed policy, products added and removed, logins whose keys come and go, restarts of the
+/// helper, some after a crash between the set and `applied.json`, some the first after an agent
+/// that kept no specs, with a handover missing. After every step, of the files Vector has:
 ///
-/// * a container some source was sent to read and ships is read and shipped by one;
+/// * a container a source that says `ok` was sent to read and ships is read and shipped by one;
 /// * every source that reads a container another one reads too says `read twice`;
-/// * a source that says `ok` has its file and its product's pipeline in effect as sent last.
+/// * a source that says `ok` has its file and its product's pipeline in effect as sent last;
+/// * Vector runs while one product has a source the policy allows and Vector takes, and a product
+///   without a fault of its own is in effect whatever is wrong with another;
+/// * a product whose handover is missing keeps its files.
 #[test]
 fn no_container_goes_unread_every_double_read_is_said_and_every_ok_is_true() {
     const STEPS: usize = 25;
-    let hosts = 10_000 / STEPS;
+    let hosts = std::env::var("PROP").map_or(10_000, |n| n.parse().unwrap()) / STEPS;
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let counts = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|worker| {
                 scope.spawn(move || {
-                    let mut counts = [0; 5];
+                    let mut counts = [0; 6];
                     for host in (worker..hosts).step_by(threads) {
                         random_host(host, STEPS, &mut counts);
                     }
@@ -4599,7 +5030,7 @@ fn no_container_goes_unread_every_double_read_is_said_and_every_ok_is_true() {
                 })
             })
             .collect();
-        let mut counts = [0; 5];
+        let mut counts = [0; 6];
         for worker in workers {
             let of_worker = worker.join().expect("see the failed step above");
             counts
@@ -4610,19 +5041,19 @@ fn no_container_goes_unread_every_double_read_is_said_and_every_ok_is_true() {
         counts
     });
     // The steps did what they are here for: containers read once that several sources name, read
-    // twice, files kept, sources not ok and ok.
+    // twice, files kept, sources not ok and ok, a handover missing.
     eprintln!("{counts:?}");
-    assert!(counts.iter().all(|count| *count > 1000), "{counts:?}");
+    assert!(counts.iter().all(|count| *count > 400), "{counts:?}");
 }
 
 /// One host through `steps` random changes; what it saw is added to `counts`.
-fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
+fn random_host(seed: usize, steps: usize, counts: &mut [usize; 6]) {
     use hsm_linux_probe_logs::report::{mark, source_states};
     use hsm_linux_probe_logs::status::SourceState;
 
     let tags = [None, Some("p0000000a"), Some("p0000000b")];
     let mut random = Random(0x9E37_79B9_7F4A_7C15 ^ ((seed as u64 + 1) << 20));
-    let [shared, twice, kept, failed, ok] = counts;
+    let [shared, twice, kept, failed, ok, missing] = counts;
     {
         // In memory where there is such a folder: every apply waits for the disk several times.
         let memory = Path::new("/dev/shm");
@@ -4632,7 +5063,11 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
         host.policy = containers_policy();
         let dir = host.applier.layout.config_dir();
         host.world.borrow_mut().breaker = Some((dir, BREAKS, 0));
-        host.applier.timeouts.poll = Duration::from_millis(1);
+        host.applier.timeouts = Timeouts {
+            reload: Duration::from_millis(30),
+            start: Duration::from_millis(30),
+            poll: Duration::from_millis(1),
+        };
         let local = host.applier.layout.local_dir().join("x.json");
         let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
         let mut products: Vec<Option<HostConfiguration>> = vec![None; 3];
@@ -4650,16 +5085,37 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                     products[index] = None;
                 }
             }
-            if random.chance(10) {
+            let applied_file = host.applier.layout.applied_file();
+            let before: Vec<String> = host.config_names_or_none();
+            let restarted = random.chance(10);
+            if restarted {
                 in_effect = Default::default();
+                if random.chance(50) && applied_file.exists() {
+                    let mut old = AppliedState::read(&applied_file);
+                    old.specs.clear();
+                    fs::write(&applied_file, serde_json::to_string(&old).unwrap()).unwrap();
+                }
             }
-            host.policy = if random.chance(4) {
-                Policy::parse(r#"{"containers": ["app-a"]}"#).unwrap()
-            } else {
-                containers_policy()
+            // The product whose handover is missing (the own one) or not readable (the others').
+            let own_missing = restarted && random.chance(30);
+            let others_missing = restarted && !own_missing && random.chance(40);
+            let is_missing = |tag: Option<&str>| match tag {
+                None => own_missing,
+                Some(_) => others_missing,
+            };
+            let narrowed = random.below(50);
+            host.policy = match narrowed {
+                0 => Policy::parse(r#"{"containers": ["app-a"]}"#).unwrap(),
+                1 => Policy::parse(r#"{"sinkHosts": ["logs.example.com"]}"#).unwrap(),
+                2 => {
+                    let text = r#"{"sinkHosts": ["logs.example.com"], "containers": ["app-a"]}"#;
+                    Policy::parse(text).unwrap()
+                }
+                _ => containers_policy(),
             };
             let _ = fs::remove_file(&local);
-            if random.chance(4) && local.parent().unwrap().exists() {
+            let held = random.chance(4) && local.parent().unwrap().exists();
+            if held {
                 fs::write(&local, "\"INVALID\"").unwrap();
             }
             let handover = hsm_linux_probe_logs::additional::Handover {
@@ -4678,12 +5134,17 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
             let mut status = hsm_linux_probe_logs::status::Status::new(0, 0);
             let inputs = hsm_linux_probe_logs::configure::Inputs {
                 policy: Some(&policy),
-                own: Ok(products[0].clone()),
-                additional: Ok(Some(handover)),
+                own: Ok(products[0].clone().filter(|_| !own_missing)),
+                additional: if others_missing {
+                    Err("not readable".into())
+                } else {
+                    Ok(Some(handover))
+                },
                 retry_period: Duration::from_secs(300),
                 mono: std::time::Instant::now(),
             };
             let for_host = |c: &HostConfiguration| c.clone();
+            let state_before = fs::read(&applied_file).ok();
             in_effect.step(
                 &mut host.applier,
                 inputs,
@@ -4692,8 +5153,17 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                 &mut Vec::new(),
             );
 
-            let running = host.world.borrow().active;
-            let report = &in_effect.applied.as_ref().unwrap().2;
+            let running = host.world.borrow().runs();
+            let Some((_, _, report, _)) = &in_effect.applied else {
+                continue; // No handover at all and nothing in effect.
+            };
+            status.sources =
+                source_states(Some(report), running, &[], &[], &Default::default(), None);
+            mark(&mut status, in_effect.claims.clone(), vec![]);
+            let is_ok = |id: &str| {
+                let state = status.sources.get(id).and_then(|state| state.state);
+                state == Some(SourceState::Ok)
+            };
             let sources = sources_in_effect(&host, &sent);
             let context = || {
                 let files: Vec<String> = host
@@ -4712,13 +5182,13 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                 .iter()
                 .map(|entry| entry.source.as_str())
                 .collect();
-            for name in ALL {
+            for name in ALL.into_iter().filter(|_| running) {
                 for blue in [false, true] {
                     let readers: Vec<&InEffectSource> =
                         sources.iter().filter(|s| s.reads(name, blue)).collect();
                     let wanted = sources
                         .iter()
-                        .filter(|s| s.shipped && s.wants(name, blue))
+                        .filter(|s| s.shipped && s.wants(name, blue) && is_ok(&s.id))
                         .count();
                     assert!(
                         wanted == 0 || readers.iter().any(|reader| reader.shipped),
@@ -4739,10 +5209,58 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                     }
                 }
             }
-            status.sources =
-                source_states(Some(report), running, &[], &[], &Default::default(), None);
-            mark(&mut status, in_effect.claims.clone(), vec![]);
-            let versions = AppliedState::read(&host.applier.layout.applied_file()).files;
+            let in_effect_as = |name: &str| host.config(name).map(|text| version_of_text(&text));
+            for (tag, product) in tags.iter().zip(&products) {
+                let ours = |name: &&String| {
+                    hsm_linux_probe_logs::additional::tag_of_name(name) == *tag
+                        && *name != "00-base.json"
+                };
+                if is_missing(*tag) {
+                    *missing += 1;
+                    for name in before.iter().filter(ours) {
+                        assert!(
+                            narrowed < 3 || host.config(name).is_some(),
+                            "{name} is gone, {}",
+                            context()
+                        );
+                    }
+                    continue;
+                }
+                let Some(product) = product else { continue };
+                let valid = |file: &ConfigFile| {
+                    let text = schema::render(&file.spec, &policy);
+                    text.is_ok_and(|text| !text.contains("INVALID"))
+                };
+                let mut sources = product.files.iter().filter(|f| f.name.contains("source"));
+                let breaks = |product: &HostConfiguration| {
+                    product
+                        .files
+                        .iter()
+                        .any(|f| f.spec.to_string().contains(BREAKS))
+                };
+                // (Not when the own configuration is one Vector exits with: nothing holds the own
+                // product.)
+                let own_breaks = products[0].as_ref().is_some_and(breaks);
+                assert!(
+                    running || held || own_breaks || breaks(product) || !sources.any(valid),
+                    "Vector is stopped, {}",
+                    context()
+                );
+                if !held
+                    && !products.iter().flatten().any(breaks)
+                    && product.files.iter().all(valid)
+                {
+                    for file in &product.files {
+                        assert_eq!(
+                            in_effect_as(&file.name),
+                            Some(file.version.clone()),
+                            "{} is kept out, {}",
+                            file.name,
+                            context()
+                        );
+                    }
+                }
+            }
             for (id, state) in &status.sources {
                 if state.state != Some(SourceState::Ok) {
                     *failed += 1;
@@ -4752,6 +5270,9 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                 let tag = tags
                     .iter()
                     .position(|tag| tag.is_some_and(|tag| id.starts_with(tag)));
+                if is_missing(tag.and_then(|tag| tags[tag])) {
+                    continue; // As it was before the restart.
+                }
                 let product = products[tag.unwrap_or(0)].as_ref().unwrap();
                 let source = product
                     .files
@@ -4762,9 +5283,9 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                     // After a rollback the version before it is in effect: ok when Vector is
                     // given the same of both.
                     let text = |spec: &Value| schema::render(spec, &policy).unwrap();
-                    let same = versions.get(&file.name).is_some_and(|version| {
+                    let same = in_effect_as(&file.name).is_some_and(|version| {
                         let before = &sent[&(file.name.clone(), version.clone())];
-                        *version == file.version || text(before) == text(&file.spec)
+                        version == file.version || text(before) == text(&file.spec)
                     });
                     assert!(running && same, "{id} is not ok, {}", context());
                 }
@@ -4774,6 +5295,14 @@ fn random_host(seed: usize, steps: usize, counts: &mut [usize; 5]) {
                 .values()
                 .filter(|outcome| matches!(outcome, FileOutcome::Refused { kept: Some(_), .. }))
                 .count();
+            if random.chance(4) {
+                // It stopped before it wrote what is in effect.
+                match state_before {
+                    Some(bytes) => fs::write(&applied_file, bytes).unwrap(),
+                    None => fs::remove_file(&applied_file).unwrap(),
+                }
+                in_effect = Default::default();
+            }
         }
     }
 }

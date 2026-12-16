@@ -264,6 +264,8 @@ impl InEffect {
                             .into_iter()
                             .filter_map(|(tag, configuration)| {
                                 let tag = tag?;
+                                self.additional_good
+                                    .insert(tag.clone(), configuration.clone());
                                 let product = tag.clone();
                                 Some(Product {
                                     tag,
@@ -370,7 +372,7 @@ impl InEffect {
             .map(|w| w.product.clone())
             .collect();
         let (configuration, report, applied) = match vector_refused(&report) {
-            Some(reason) if !changed.is_empty() => {
+            Some(reason) if !changed.is_empty() && !held_by_local(&report) => {
                 // The set with the changed products' last good configurations instead (none:
                 // without them).
                 let mut current: Vec<Wanted> = wanted
@@ -388,7 +390,7 @@ impl InEffect {
                 // gone), no additional product's read positions go: the next pass sweeps them.
                 let unswept = Served::default();
                 let mut last = applier.apply_with(&in_effect, &unswept, policy);
-                if vector_refused(&last).is_some() {
+                if vector_refused(&last).is_some() || held_by_local(&last) {
                     // The set fails without them too: the fault is not theirs.
                     (configuration, report, wanted)
                 } else if let [only] = changed.as_slice() {
@@ -427,7 +429,7 @@ impl InEffect {
             }
             _ => (configuration, report, wanted),
         };
-        if vector_refused(&report).is_none() {
+        if vector_refused(&report).is_none() && !held_by_local(&report) {
             for wanted in &applied {
                 let product = &wanted.product;
                 let in_effect = configuration
@@ -439,8 +441,11 @@ impl InEffect {
                     if !wanted.last_good {
                         self.additional_held.remove(&product.tag);
                     }
-                    self.additional_good
-                        .insert(product.tag.clone(), product.configuration.clone());
+                    // Vector ran with it only when nothing of it was refused.
+                    if report.part(Some(&product.tag)).complete() {
+                        self.additional_good
+                            .insert(product.tag.clone(), product.configuration.clone());
+                    }
                 }
             }
         }
@@ -519,6 +524,15 @@ struct Wanted {
 
 fn products_of(wanted: &[Wanted]) -> Vec<&Product> {
     wanted.iter().map(|w| &w.product).collect()
+}
+
+/// Whether the `local` folder held the apply: what it aimed at was not tried, so it neither ran nor
+/// was refused.
+fn held_by_local(report: &ApplyReport) -> bool {
+    report
+        .local
+        .as_ref()
+        .is_some_and(|local| local.error.is_some())
 }
 
 /// Why Vector does not run with what an apply aimed at: a reload refused or a start that failed
