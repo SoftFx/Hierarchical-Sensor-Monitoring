@@ -115,6 +115,20 @@ jobs:
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' \
             'Acquire::https::Timeout "30";' > "$RUNNER_TEMP/apt-timeouts.conf"
 
+      # The steps below run debian:13, which `docker run` would pull once, with the login the runner
+      # image brings for Docker Hub. Docker Hub refused that login once (#2219: "incorrect username
+      # or password"), so each try pulls without it too: the image is public.
+      - name: Pull debian:13
+        run: |
+          anonymous=$(mktemp -d)
+          for try in 1 2 3; do
+            docker pull debian:13 && exit 0
+            DOCKER_CONFIG="$anonymous" docker pull debian:13 && exit 0
+            sleep $((try * 15))
+          done
+          echo "::error::debian:13 could not be pulled"
+          exit 1
+
       # "~ci" sorts below the plain version, so a CI package can never shadow a release on a host.
       - name: Build the .deb in debian:13
         id: build
