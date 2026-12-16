@@ -260,10 +260,10 @@ you get the link; for the Linux probe, install the server's CA certificate on th
 (Caddy keeps it in `CaddyData/caddy/pki/authorities/local/root.crt`).
 
 **.NET application.** Add the package `HSMDataCollector.HSMDataCollector`. Follow
-[HSMDataCollector](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/HSMDataCollector.md).
+[HSMDataCollector](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/DotNet-Collector-Quick-Start.md).
 
 **Scripts and other languages.** Follow the
-[Sensor API](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/REST-API.md).
+[Sensor API](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Reference-Sensor-API.md).
 
 Check for every source: its sensors appear, and the history grows.
 
@@ -341,7 +341,7 @@ Tell them:
 
 ## Reference
 
-- [MCP](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/MCP.md). The
+- [MCP](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Connect-an-MCP-Client.md). The
   tool list your client receives is authoritative; the wiki page can lag behind.
-- [Installation](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Installation.md)
-- [Telegram setup](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Telegram-Setup.md)
+- [Install](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Install.md)
+- [Chats: Telegram, Slack, Mattermost](https://raw.githubusercontent.com/wiki/SoftFx/Hierarchical-Sensor-Monitoring/Chats.md)
