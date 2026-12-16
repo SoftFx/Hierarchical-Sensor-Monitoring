@@ -758,6 +758,41 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(ModuleLogState.Waiting, waiting[0].State);
         }
 
+        // #2118, agent 0.18.18: containers two sources read ("read twice", rather than read by nobody) are a problem that says
+        // which other product or why, on an own host and on another product's; never "read" and never "waiting".
+        [Fact]
+        public void ContainersReadTwice_AreAProblemThatNamesTheOtherProduct()
+        {
+            var type = Type();
+            var product = Product();
+            var composition = Gated(type, product);
+            var api = Entry(composition.ModuleContainers, "container:api/out").ComponentId;
+            const string twice = "container 'shop-api' is read here and by product Shop too: this source leaves out 256 exact names already";
+
+            var own = ModuleLogStates.OfContainers(product, type, States(composition, null, ("host-1", api, "read twice", twice, HostPlatform.Linux)))[0];
+            Assert.Equal((ModuleLogState.Problem, $"host-1: out: read twice ({twice})"), (own.State, own.Detail));
+            Assert.Equal(("host-1", "read twice", twice), own.Kinds[0].Hosts.Single() is var host ? (host.Host, host.State, host.Detail) : default);
+
+            ProductLogHost Shared(ProductLogHostState state, string said, string detail) =>
+                new("host-2", state, "text of the host", DateTime.UtcNow, false, HostPlatform.Linux, true, [],
+                    [new("p2038a1d4-src-container-x", "container:api/out", said, detail, DateTime.UtcNow)]);
+
+            var shared = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Applied, "read twice", twice)])[0];
+            Assert.Equal((ModuleLogState.Problem, $"host-2: out: read twice ({twice})"), (shared.State, shared.Detail));
+
+            // Beside a refused file: both are said, Vector's words are not.
+            var refused = ModuleLogStates.OfContainers(product, type, States(composition),
+                [Shared(ProductLogHostState.Refused, "not applied", $"x.json 1: component p0000000a-src-other; read twice: {twice}")])[0];
+            Assert.Equal((ModuleLogState.Problem, $"host-2: out: not applied (text of the host; read twice: {twice})"), (refused.State, refused.Detail));
+            refused = ModuleLogStates.OfContainers(product, type, States(composition),
+                [Shared(ProductLogHostState.Refused, "error", $"container 'shop-api': not read; not applied: x.json 1: component p0000000a-src-other")])[0];
+            Assert.Equal($"host-2: out: error (container 'shop-api': not read; not applied: text of the host)", refused.Detail);
+
+            // "ok" on a host that refuses the whole configuration is of what it keeps: the problem stays.
+            var kept = ModuleLogStates.OfContainers(product, type, States(composition), [Shared(ProductLogHostState.Refused, "ok", null)])[0];
+            Assert.Equal((ModuleLogState.Problem, "host-2: out: text of the host"), (kept.State, kept.Detail));
+        }
+
         // Finding 6: a host whose platform is not known is not a Windows host.
         [Fact]
         public void AWindowsHostBesideAHostOfUnknownPlatform_IsNotWindowsOnly()

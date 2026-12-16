@@ -3,6 +3,7 @@ using HSMServer.Core.TableOfChanges;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -218,6 +219,83 @@ namespace HSMServer.Core.Tests.ProductLogs
             await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
                 $"serves also: {product.DisplayName}; {product.DisplayName}: applied {additional.Configuration.VersionFor(knownSources: true)}");
             Assert.Null(Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).Sources);
+        }
+
+        // Finding 6 of the review of 5f0d60b4f: each source is a file of its own and the agent refuses it alone, so each module of
+        // a product another product's agent ships shows its own state: one refused container or folder leaves the others as
+        // they are. A report that does not say which part is refused still speaks for all of them.
+        [Fact]
+        public async Task ASharedAgentThatRefusesOneModule_LeavesTheOthersWithTheirOwnState()
+        {
+            var (logs, hosts) = CreateServices();
+            var (type, product) = await ProductWithModuleFoldersAsync(logs);
+            AddModuleContainers(logs, type, product);
+            var infra = await AddProductAsync(logs, type);
+            var key = AddKey(infra, LogKey);
+
+            var newer = hosts.Get(product.Id, HostPlatform.Linux, HostConfigurationVariant.Additional).ModuleContainers;
+            var version = newer.Configuration.VersionFor(knownSources: true);
+            var tag = HostNaming.TagOf(product.Id);
+            HostSourceEntry Entry(string id) => newer.Sources.Single(s => s.SourceId == id);
+
+            Task SourceAsync(string id, string state, string detail = null) =>
+                AddValueAsync(key, infra, $"shared-1/.probe/Product logs/Sources/{Entry(id).ComponentId}", state, detail);
+
+            async Task<(Dictionary<string, ModuleContainersState> Containers, List<ModuleFolderState> Folders, ProductLogHost Host)> SaysAsync(string problem)
+            {
+                await AddValueAsync(key, infra, "shared-1/.probe/Product logs/Other products",
+                    $"serves also: {product.DisplayName}; {product.DisplayName}: {version} not fully applied: {problem}");
+
+                var model = logs.GetProduct(product.Id).Value.Model;
+                var states = hosts.GetStates(product.Id);
+                var rows = hosts.GetProductHosts(states, model.ModuleFolders);
+                var of = logs.GetProductType(type).Value;
+
+                return (ModuleLogStates.OfContainers(model, of, states, rows).ToDictionary(m => m.Module), [.. ModuleLogStates.Of(model, of, states, rows)], Assert.Single(rows));
+            }
+
+            const string lost = "read by product Shop, which listed it first: container 'shop-db' is read there, not by this source";
+            await SourceAsync("container:api/out", "not applied", "Vector says: component p0000000b-src-x");
+            await SourceAsync("container:worker/audit", "ok");
+            await SourceAsync("container:db/out", "error", lost);
+
+            // One module's containers refused (by Vector, after the pipeline's note on it): the others keep their own state.
+            var refused = $"{tag}-pipeline.json: '{tag}-mask' no longer reads '{tag}-stamp-x' (not in effect)";
+            var one = await SaysAsync($"{Entry("container:api/out").FileName} r2 refused: Transform \"{tag}-stamp-x\": error[E203]; {refused}");
+            Assert.Equal(ProductLogHostState.Refused, one.Host.State);
+            Assert.Equal(["container:api/out"], one.Host.RefusedSources.Keys);
+            Assert.Equal((ModuleLogState.Problem, "shared-1: out: not applied (The host refused the parsing code of a kind of this product.)"), (one.Containers["api"].State, one.Containers["api"].Detail));
+            Assert.Equal(ModuleLogState.Read, one.Containers["worker"].State);
+            Assert.Equal((ModuleLogState.Problem, $"shared-1: out: error ({lost})"), (one.Containers["db"].State, one.Containers["db"].Detail));
+
+            var linux = one.Folders.SelectMany(f => f.Kinds.Select(k => (Row: f, Kind: k))).Where(k => k.Kind.Hosts.Any(h => h.Host == "shared-1")).ToList();
+            Assert.NotEmpty(linux);
+            Assert.All(linux, k => Assert.Equal((ModuleLogState.Read, "ok"), (k.Kind.State, k.Kind.Hosts.Single(h => h.Host == "shared-1").State)));
+
+            // One folder refused: its own kind asks for the folder, the module containers and the other folders do not wait.
+            var (row, kind) = linux[0];
+            var folder = await SaysAsync($"{Entry(kind.SourceId).FileName} r2 refused: source '{kind.ComponentId}': '{row.Row.Folder}' is not under readRoots of /etc/p.json");
+            Assert.Equal([row.Row.Folder], folder.Host.RefusedFolders);
+            Assert.Equal(ModuleLogState.Read, folder.Containers["worker"].State);
+            Assert.Equal($"shared-1: out: error ({lost})", folder.Containers["db"].Detail);
+
+            foreach (var other in folder.Folders.SelectMany(f => f.Kinds).Where(k => linux.Any(l => l.Kind.SourceId == k.SourceId)))
+                Assert.Equal(other.SourceId == kind.SourceId ? ModuleLogState.NotAllowed : ModuleLogState.Read, other.State);
+
+            // Which part is refused is not known: a file of no source (every source goes through it), Vector's own outcome, a
+            // cut text.
+            foreach (var whole in new[]
+                     {
+                         $"{tag}-pipeline.json r2 refused: x",
+                         $"{tag}-pipeline.json r2 refused: x; {Entry("container:api/out").FileName} r2 refused: x",
+                         $"rolled back: {Entry("container:api/out").FileName}: x",
+                         $"{Entry("container:api/out").FileName} r2 refused: x…",
+                     })
+            {
+                var all = await SaysAsync(whole);
+                Assert.Null(all.Host.RefusedSources);
+                Assert.Equal(ModuleLogState.Problem, all.Containers["worker"].State);
+            }
         }
 
         // Review of 5f0d60b4f, point 3: an agent that ships other products only posts no configuration of its own; its row

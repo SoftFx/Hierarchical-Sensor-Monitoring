@@ -24,10 +24,16 @@ namespace HSMServer.Core.ProductLogs.Host
     /// containers (the Linux agent 0.18.18, #2118), what it posts of this product's container sources in its own product's
     /// tree (<c>Product logs/Sources/&lt;tag&gt;-src-*</c>), each with this product's source id: whether it reads their
     /// containers or another product does (its claims). Null for every other host: such an agent reports its whole
-    /// configuration only.
+    /// configuration only. <see cref="RefusedSources"/>: on a <see cref="ProductLogHostState.Refused"/> host that refuses
+    /// some sources of the product alone and runs the rest of the current configuration, those sources by their ids; null
+    /// when the report does not say that (the whole is refused, or which part is not known).
     /// </summary>
     public sealed record ProductLogHost(string Host, ProductLogHostState State, string Text, DateTime LastReport, bool Silent, HostPlatform? Platform, bool Shared,
-        IReadOnlyList<string> RefusedFolders, IReadOnlyList<HostReportedSource> Sources = null);
+        IReadOnlyList<string> RefusedFolders, IReadOnlyList<HostReportedSource> Sources = null, IReadOnlyDictionary<string, ProductLogRefusal> RefusedSources = null);
+
+
+    /// <summary>Why a host refuses one source: one of the fixed sentences. <see cref="IsFolder"/>: its module's folder is not allowed there.</summary>
+    public sealed record ProductLogRefusal(string Text, bool IsFolder);
 
 
     /// <summary>
@@ -73,6 +79,14 @@ namespace HSMServer.Core.ProductLogs.Host
         [GeneratedRegex(": '((?:(?!: ').)+?)' is not under readRoots of ")]
         private static partial Regex RefusedFolder();
 
+        // report.rs, problem_of: Vector's outcome and its logins first (none of them here: Vector runs with the rest), then a
+        // part per file, "<file> <version> refused: <why>", "<file> not removed: <why>" or "<file>: <what was taken out of it>".
+        [GeneratedRegex(@"^[0-9a-f]{16} not fully applied: (?:the reload was not confirmed; Vector was restarted; )?(?=[\w.-]+\.json[ :])")]
+        private static partial Regex OnlyFilesRefused();
+
+        [GeneratedRegex(@"(?<=^|; )(?<file>[\w.-]+\.json)(?:(?<refused> \S+ refused: )| not removed: |: )")]
+        private static partial Regex FilePart();
+
 
         /// <summary>
         /// The row of an agent that says <paramref name="report"/>. <paramref name="compositions"/>: the product's
@@ -81,7 +95,7 @@ namespace HSMServer.Core.ProductLogs.Host
         public static ProductLogHost Of(string host, AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, HostPlatform? platform, bool shared,
             IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now, IReadOnlyList<HostReportedSource> sources = null)
         {
-            var folders = RefusedFolder().Matches(report.Said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
+            var folders = FoldersIn(report.Said, modules);
             var (state, text) = Judge(report, compositions, folders);
 
             // The one place a reader learns why lines written to the conventional folder are not here.
@@ -89,8 +103,48 @@ namespace HSMServer.Core.ProductLogs.Host
                 text = $"{text} {HostConfigurationComposer.ConventionalRootIsShared}";
 
             return new ProductLogHost(host, state, text, lastReport, now - lastReport > SilentAfter, platform, shared, state == ProductLogHostState.Refused ? folders : [],
-                sources);
+                sources, state == ProductLogHostState.Refused ? RefusedSources(report, compositions, modules) : null);
         }
+
+        private static List<string> FoldersIn(string said, IReadOnlyList<LogModuleFolder> modules) =>
+            RefusedFolder().Matches(said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
+
+        // The sources of the current configuration whose files the host refuses, when that is all it says: each source is a
+        // file of its own and is refused alone. Null when a file of no source is refused (the pipeline carries every source),
+        // when the text is cut (the files named last are missing) and when anything else is wrong.
+        private static Dictionary<string, ProductLogRefusal> RefusedSources(AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, IReadOnlyList<LogModuleFolder> modules)
+        {
+            if (report.Kind != AgentLogReportKind.NotApplied || !compositions.Any(c => c.IsVersion(report.Version)) || report.Said.EndsWith('…') ||
+                OnlyFilesRefused().Match(report.Said) is not { Success: true } start)
+                return null;
+
+            var said = report.Said[start.Length..];
+            var parts = FilePart().Matches(said).ToList();
+            var refused = new Dictionary<string, ProductLogRefusal>(StringComparer.Ordinal);
+
+            for (var i = 0; i < parts.Count; i++)
+                if (parts[i].Groups["refused"].Success)
+                {
+                    var file = parts[i].Groups["file"].Value;
+
+                    if (compositions.SelectMany(c => c.Sources).FirstOrDefault(s => s.FileName == file)?.SourceId is not { } source)
+                        return null;
+
+                    var why = said[parts[i].Index..(i + 1 < parts.Count ? parts[i + 1].Index : said.Length)];
+                    var folders = FoldersIn(why, modules);
+
+                    refused[source] = new ProductLogRefusal(folders.Count > 0 ? NotAllowed(folders)
+                        : ReasonOf(ApplyReasons, why) ?? "The host refused it; the agent's log on the host says why.", folders.Count > 0);
+                }
+
+            return refused.Count > 0 ? refused : null;
+        }
+
+        private static string NotAllowed(List<string> folders) =>
+            $"{(folders.Count == 1 ? "The folder" : "The folders")} {string.Join(", ", folders)} {(folders.Count == 1 ? "is" : "are")} not allowed on this host.";
+
+        private static string ReasonOf((string[] Parts, string Text)[] reasons, string said) =>
+            reasons.FirstOrDefault(r => r.Parts.Any(p => said.Contains(p, StringComparison.Ordinal))).Text;
 
         private static (ProductLogHostState, string) Judge(AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, List<string> folders)
         {
@@ -134,12 +188,12 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             if (folders.Count > 0)
-                return (ProductLogHostState.Refused, $"{(folders.Count == 1 ? "The folder" : "The folders")} {string.Join(", ", folders)} {(folders.Count == 1 ? "is" : "are")} not allowed on this host.{kept}");
+                return (ProductLogHostState.Refused, NotAllowed(folders) + kept);
 
             var isFetched = report.Kind == AgentLogReportKind.NotApplied && !said.Contains("not fetched: ", StringComparison.Ordinal) &&
                             !said.Contains("not handed over to the helper", StringComparison.Ordinal);
 
-            if ((isFetched ? ApplyReasons : FetchReasons).FirstOrDefault(r => r.Parts.Any(p => said.Contains(p, StringComparison.Ordinal))).Text is { } reason)
+            if (ReasonOf(isFetched ? ApplyReasons : FetchReasons, said) is { } reason)
                 return (ProductLogHostState.Refused, reason + kept);
 
             if (report.Kind == AgentLogReportKind.HandedOver)
