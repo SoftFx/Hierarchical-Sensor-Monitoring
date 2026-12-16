@@ -585,8 +585,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             .unwrap_or_default()
             .into_keys()
         {
-            let product = products.entry(of(&name)).or_default();
-            product.version.clone_from(&applied.version);
+            let tag = of(&name);
+            let product = products.entry(tag.clone()).or_default();
+            if tag.is_none() {
+                // Of another product it is not known.
+                product.version.clone_from(&applied.version);
+            }
             product.files.push(ConfigFile {
                 version: applied.files.get(&name).cloned().unwrap_or_default(),
                 name,
@@ -681,8 +685,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
 
     /// The rounds of an apply (see the module): prune the set aimed at, try every change on top of
     /// the set in effect (staged), all at once and then one by one, with the folders `dirs` until
-    /// nothing more can be taken, then the logins of what was reached. Records the pruning and
-    /// the logins' refusal in `report`.
+    /// nothing more can be taken, then what was reached with its logins. Records the pruning in
+    /// `report`; an error when the set in effect itself does not validate.
     fn reach(
         &mut self,
         desired: &HostConfiguration,
@@ -870,27 +874,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         if logins != staged {
             self.stage_secrets(&logins)?;
         }
-        let mut secrets_ok = true;
-        if let Err(reason) = self.validate_staging(&logins, dirs) {
-            if candidate == *current && old_secrets == Some(&logins) {
-                return Err(format!(
-                    "the configuration in effect does not validate: {reason}"
-                ));
-            }
-            secrets_ok = false;
-            report.secrets = Some(Err(reason.clone()));
-            for name in pending.iter().chain(
-                candidate
-                    .iter()
-                    .filter(|(name, text)| current.get(*name) != Some(*text))
-                    .map(|(name, _)| name),
-            ) {
-                reasons
-                    .entry(name.clone())
-                    .or_insert_with(|| format!("refused with the new logins: {reason}"));
-            }
-            candidate = current.clone();
-        }
+        self.validate_staging(&logins, dirs)
+            .map_err(|reason| format!("the configuration in effect does not validate: {reason}"))?;
         for (name, why) in emptied {
             let reason = match reasons.remove(&name) {
                 Some(stays) if candidate.contains_key(&name) => {
@@ -906,7 +891,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             rendered,
             reasons,
             logins,
-            secrets_ok,
         })
     }
 
@@ -1046,9 +1030,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             let Some(spec) = applied.specs.get(name) else {
                 continue;
             };
-            if !is_spec_of(spec, text, policy) {
-                applied.specs.remove(name);
-            } else if claims::reads_containers(spec) {
+            if claims::reads_containers(spec) {
                 if let Ok(rendered) = schema::render(&claims::as_sent(spec), policy) {
                     *text = rendered;
                 }
@@ -1086,7 +1068,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // Otherwise it must be trusted, and it is blamed only when the set this apply reaches
         // validates without it and fails with it: a local file may read from a component only the
         // configuration sent has (a fresh host, the first configuration after an empty one, a file
-        // a narrowed policy removed), and a failure of HSM's own set (new logins) is not its.
+        // a narrowed policy removed), and a failure of HSM's own set is not its.
         let with_local = vec![layout.local_dir()];
         let held = Held {
             applied: &applied,
@@ -1110,12 +1092,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         let mut not_clean: BTreeSet<ProductTag> = BTreeSet::new();
         let (reached, sent) = loop {
             let mut sent = desired.files.clone();
-            // A file to leave as it is ([`Applier::products_in_effect`]) that is another one by now
-            // is none.
-            sent.retain(|file| {
-                let now = applied.files.get(&file.name);
-                !file.spec.is_null() || now.is_none_or(|version| *version == file.version)
-            });
             claims::decide(&mut sent, &not_clean);
             // Each file's spec, checked and rendered: a refusal here never reaches `vector validate`.
             let originals: BTreeMap<String, Result<String, String>> = sent
@@ -1156,23 +1132,18 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 Some(files) => {
                     let without =
                         self.reach(desired, &originals, &plain, old_secrets, &[], report)?;
-                    if without.secrets_ok {
-                        self.stage_set(&without.candidate)?;
-                        if let Err(with) = self.validate_staging(&without.logins, &with_local) {
-                            let error = local::first_error(&with);
-                            report.local = Some(LocalStatus::invalid(files, error.clone()));
-                            return self.hold(desired, &held, true, &error, report);
-                        }
-                        report.local = Some(LocalStatus::valid(files));
-                    } else {
-                        // HSM's own set fails with the new logins: the folder cannot be judged now.
-                        report.local = None;
+                    self.stage_set(&without.candidate)?;
+                    if let Err(with) = self.validate_staging(&without.logins, &with_local) {
+                        let error = local::first_error(&with);
+                        report.local = Some(LocalStatus::invalid(files, error.clone()));
+                        return self.hold(desired, &held, true, &error, report);
                     }
+                    report.local = Some(LocalStatus::valid(files));
                     without
                 }
             };
             let refused = reached.not_clean();
-            if !reached.secrets_ok || refused.is_subset(&not_clean) {
+            if refused.is_subset(&not_clean) {
                 break (reached, sent);
             }
             not_clean.extend(refused);
@@ -1180,17 +1151,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             self.stage_secrets(&desired.secrets)?;
         };
         let Reached {
-            mut candidate,
+            candidate,
             rendered,
             reasons,
             logins,
-            secrets_ok,
         } = reached;
-        if !secrets_ok {
-            // Nothing changes: what runs, with what it leaves out, stays.
-            candidate.clone_from(&current);
-        }
-        let secrets_written = secrets_ok && old_secrets != Some(&logins);
+        let secrets_written = old_secrets != Some(&logins);
 
         // Outcomes per file.
         let version_of = |name: &str| applied.files.get(name).cloned();
@@ -1282,9 +1248,6 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             if let Some(spec) = spec {
                 state.specs.insert(name.clone(), spec);
             }
-        }
-        if !secrets_ok {
-            state.specs.clone_from(&applied.specs);
         }
         self.save_applied(&state)?;
 
@@ -1695,8 +1658,6 @@ struct Reached {
     reasons: BTreeMap<String, String>,
     /// The logins sent, and of those in effect the ones a file that stays names.
     logins: Secrets,
-    /// Whether the logins validate; when not, the candidate is the set in effect.
-    secrets_ok: bool,
 }
 
 impl Reached {

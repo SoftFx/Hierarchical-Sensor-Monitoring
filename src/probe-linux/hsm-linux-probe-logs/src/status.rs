@@ -96,7 +96,7 @@ pub struct ConfigurationStatus {
 pub struct AdditionalStatus {
     /// The product's name, as the key check reported it.
     pub product: String,
-    /// The version handed over; `None` when its entry could not be read.
+    /// The version handed over; `None` when its entry, or the file of them all, could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// All of it is in effect.

@@ -264,8 +264,6 @@ impl InEffect {
                             .into_iter()
                             .filter_map(|(tag, configuration)| {
                                 let tag = tag?;
-                                self.additional_good
-                                    .insert(tag.clone(), configuration.clone());
                                 let product = tag.clone();
                                 Some(Product {
                                     tag,
@@ -341,11 +339,11 @@ impl InEffect {
     }
 
     /// Apply `configuration` (`own` with `wanted` beside it). When Vector does not run with it (a
-    /// refused reload or start, or logins that break the set) and an additional configuration
-    /// is new or changed since the last apply Vector ran with, the set with their last good
-    /// configurations instead (none: without them) is applied; when Vector runs with that, the
-    /// one changed product is held with why, or, when several changed, each is added back alone
-    /// and only those Vector does not run with are held. The own product goes on either way.
+    /// refused reload or start) and an additional configuration is new or changed since the last
+    /// apply Vector ran with, the set with their last good configurations instead (none: without
+    /// them) is applied; when Vector runs with that, the one changed product is held with why, or,
+    /// when several changed, each is added back alone and only those Vector does not run with are
+    /// held. The own product goes on either way.
     /// Returns what is in effect and its report.
     #[allow(clippy::too_many_arguments)]
     fn apply_products<V, S, M, L>(
@@ -441,11 +439,18 @@ impl InEffect {
                     if !wanted.last_good {
                         self.additional_held.remove(&product.tag);
                     }
-                    // Vector ran with it only when nothing of it was refused.
-                    if report.part(Some(&product.tag)).complete() {
-                        self.additional_good
-                            .insert(product.tag.clone(), product.configuration.clone());
-                    }
+                    // Vector ran with all of it only when nothing of it was refused; else what is
+                    // in effect of it is the good one, as it is.
+                    let tag = &product.tag;
+                    let good = if report.part(Some(tag)).complete() {
+                        Some(product.configuration.clone())
+                    } else {
+                        applier.products_in_effect().remove(&Some(tag.clone()))
+                    };
+                    match good {
+                        Some(good) => self.additional_good.insert(tag.clone(), good),
+                        None => self.additional_good.remove(tag),
+                    };
                 }
             }
         }
@@ -467,7 +472,7 @@ impl InEffect {
         let mut states = BTreeMap::new();
         let report = self.applied.as_ref().map(|(_, _, report, _)| report);
         for product in &handover.products {
-            let version = Some(product.configuration.version.clone());
+            let version = Some(product.configuration.version.clone()).filter(|v| !v.is_empty());
             let refused = merge_refused
                 .iter()
                 .find(|r| r.tag == product.tag)
@@ -475,6 +480,9 @@ impl InEffect {
                 .or_else(|| {
                     let (_, why, _) = self.additional_held.get(&product.tag)?;
                     Some(match self.additional_good.get(&product.tag) {
+                        Some(good) if good.version.is_empty() => {
+                            format!("{why}; its files in effect stay")
+                        }
                         Some(good) => format!("{why}; {} stays in effect", good.version),
                         None => why.clone(),
                     })
