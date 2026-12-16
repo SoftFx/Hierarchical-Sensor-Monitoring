@@ -226,41 +226,14 @@ function declaredKindState(report: ModuleLog, entered: ModuleLog | null | undefi
         && (!entered || (k.declaredFrom ?? null) === (report.host ?? null)));
 }
 
-// The kinds a module declared through its collector with its reported row (#2118 part 5a), read-only: each name and mask,
-// its start pattern and VRL behind an expander. Read from part 5c: each shows its own state, or the mark that the type's
-// kind of that name wins, or (part 5e) that the type switched it off. A row that is not read (the set-aside rule) says why
-// in its own state. `host`: named when several hosts reported the module. `entered`: the administrator's row of the module,
-// whose folder the kinds are read in; undefined while its folder is edited and not saved, so no state is known.
-function declaredKinds(row: ModuleLog, refused: readonly string[], host: string | null, entered: ModuleLog | null | undefined): HTMLElement {
-    const list = el('ul', { className: 'list-unstyled mb-0 ms-2' });
+// A declared kind's start pattern and VRL, read-only behind an expander; null when it has neither.
+function declaredParsing(kind: DeclaredKind): HTMLElement | null {
+    if (!kind.startPattern && !kind.vrl)
+        return null;
 
-    for (const kind of row.declaredKinds ?? []) {
-        const read = entered === undefined ? undefined : declaredKindState(row, entered, kind.name);
-        const item = el('li', { attrs: { 'data-pl-declared-kind': kind.name } },
-            el('span', { className: 'fw-medium', text: kind.name }), ' ',
-            el('code', { className: 'small', text: kind.mask }), ' ',
-            kind.overriddenByType ? overriddenMark()
-                : kind.switchedOffByType ? switchedOffMark()
-                    : read?.state ? stateText(read.state, read.detail, refused) : null);
-
-        if (kind.startPattern || kind.vrl) {
-            const details = el('details', { className: 'ms-2' }, el('summary', { className: 'small text-body-secondary', text: 'Parsing' }));
-
-            if (kind.startPattern)
-                details.appendChild(el('div', { className: 'small' }, 'Start pattern: ', el('code', { text: kind.startPattern })));
-
-            if (kind.vrl)
-                details.appendChild(el('div', { className: 'small' }, 'VRL:', el('pre', { className: 'small mb-1 pl-declared-vrl', text: kind.vrl })));
-
-            item.appendChild(details);
-        }
-
-        list.appendChild(item);
-    }
-
-    return el('div', { className: 'small mt-1 pl-declared-kinds', attrs: { 'data-pl-declared-kinds': '', title: TypeKindWins } },
-        el('div', { className: 'text-body-secondary', text: `Categories declared by the application${host ? ` (${host})` : ''}` }),
-        list);
+    return el('details', { className: 'pl-declared-parsing' }, el('summary', { className: 'pl-muted pl-small', text: 'Parsing' }),
+        kind.startPattern ? el('div', {}, 'Start pattern: ', el('code', { text: kind.startPattern })) : null,
+        kind.vrl ? el('div', {}, 'VRL:', el('pre', { className: 'mb-1 pl-declared-vrl', text: kind.vrl })) : null);
 }
 
 // "lines today" in the title of a category's card: shown as a dash, never a number.
@@ -422,8 +395,6 @@ interface WhereRow {
     refreshReads?: () => void;
     // Draws the row's State again after an edit: "Not saved" until Save, never the old state beside the new value.
     refreshState?: () => void;
-    // Draws the categories the module declared again, with their states or (while the folder is edited) without.
-    refreshDeclared?: () => void;
 }
 
 function initProductTab(data: PageData): () => Promise<void> {
@@ -607,11 +578,8 @@ function initProductTab(data: PageData): () => Promise<void> {
     // drawn again as it is made (refreshState).
     function stateCell(row: WhereRow): HTMLElement {
         const td = el('td');
-        row.refreshState = () => {
-            fillState(td, row);
-            row.refreshDeclared?.();
-        };
-        fillState(td, row);
+        row.refreshState = () => fillState(td, row);
+        row.refreshState();
 
         return td;
     }
@@ -653,30 +621,68 @@ function initProductTab(data: PageData): () => Promise<void> {
             detail ? el('div', { className: 'small text-body-secondary text-break', text: detail }) : null);
     }
 
-    // What is read in a root folder: the type's file categories, then those the module declared with `declaring`, the
-    // reports whose hosts read this folder, each with the host that alone reads it when the folder is every host's.
-    function fileReads(row: WhereRow, folder: string, declaring: ModuleLog[]): HTMLElement {
-        if (typeFailure)
-            return readsList([['\u2014', `The product type could not be read: what it reads here is not known.`]]);
+    // A category's own state, where the State cell does not say it: nothing when it is the row's, so the row stays short. The
+    // cell gives the reason of one category only, so another that a person must act on, or that is not sent, for a reason of
+    // its own says it. A reason that differs by the category's name alone is the cell's, except past the cap: there the name
+    // is what it says.
+    function ownState(place: ModuleLog | null, kind: ModuleKindState | undefined): HTMLElement | null {
+        if (!place || !kind?.state)
+            return null;
 
+        const tellsWhy = ['notAllowed', 'problem', 'notSent'].includes(kind.state);
+        const reason = (k: ModuleKindState | undefined) =>
+            kind.state === 'notSent' ? k?.detail ?? null : k?.detail?.replace(`${k.kind}: `, '') ?? null;
+        const named = place.kinds.find(k => k.detail === place.detail);
+
+        if (kind.state === place.state && (!tellsWhy || reason(kind) === reason(named)))
+            return null;
+
+        return el('span', { className: 'pl-own-state', attrs: { 'data-pl-own-state': kind.state } }, ' \u00b7 ', stateText(kind.state, kind.detail, refused),
+            tellsWhy && kind.detail ? el('span', { className: 'pl-muted pl-small text-break', text: ` ${kind.detail}` }) : null);
+    }
+
+    // What is read in a root folder: the type's file categories, then every category the module declared with `reports`, also
+    // those not read, with the reason. `place`: the row that says their states (the reported row, or the administrator's whose
+    // folder is entered); null while the folder is edited and not saved, so no state is known.
+    function fileReads(row: WhereRow, folder: string, place: ModuleLog | null, reports: ModuleLog[]): HTMLElement {
         const path = (mask: string) => folder.trim()
             ? pathNode(folder, mask)
             : el('span', { className: 'pl-path pl-muted', text: `<root folder>/${mask}` });
-        const declared = declaring.flatMap(report => (report.declaredKinds ?? [])
-            .filter(k => !k.overriddenByType && !k.switchedOffByType)
-            .map(k => [k.name, el('span', { attrs: { 'data-pl-declared-read': k.name, 'data-pl-declared-from': report.host ?? '' } }, path(k.mask),
-                el('span', { className: 'pl-muted pl-small', text: row.folderEntered && report.host ? ` declared by the application, read on ${report.host} only` : ' declared by the application' }))] as [string, Node]));
+        const line = (mask: string, state: ModuleKindState | undefined, ...rest: (Node | null)[]) =>
+            el('span', place && state?.detail ? { attrs: { title: state.detail } } : {}, path(mask), ...rest);
+        const read = readReported(row.reported);
 
-        if (declared.length > 0)
-            return readsList([...row.fileKinds.map(k => [k.name, path(k.mask ?? '')] as [string, Node]), ...declared]);
+        const ofType: [string, Node | string][] = typeFailure
+            ? [['\u2014', 'The product type could not be read: what it reads here is not known.']]
+            : row.fileKinds.map(k => {
+                const state = place?.kinds.find(s => s.origin !== 'application' && s.kind === k.name);
 
-        if (!answer?.productType)
-            return readsList([['\u2014', 'Without a product type no module has categories: nothing is read.']]);
+                return [k.name, line(k.mask ?? '', state, ownState(place, state))];
+            });
 
-        if (row.fileKinds.length === 0)
-            return readsList([['\u2014', `The type has no file category for ${row.module || 'this module'}`]]);
+        const declared = reports.flatMap(report => (report.declaredKinds ?? []).map((kind): [string, Node] => {
+            // In an entered folder the State cell is that folder's: a report that is not read says so here.
+            const reportNotRead = row.folderEntered && !read.includes(report)
+                ? el('span', { className: `pl-declared-not-read ${ToneClasses.muted}`, attrs: report.detail ? { title: report.detail } : {},
+                    text: report.state === 'refused' ? 'not read: its report is refused' : 'not read: the module reports per host' })
+                : null;
+            const notRead = kind.overriddenByType ? overriddenMark() : kind.switchedOffByType ? switchedOffMark() : reportNotRead;
+            const state = notRead || !place ? undefined : declaredKindState(report, row.folderEntered ? place : null, kind.name);
+            const where = !row.folderEntered ? '' : notRead ? ` (${hostOf(report)})` : report.host ? `, read on ${report.host} only` : '';
+            const value = line(kind.mask, state, el('span', { className: 'pl-muted pl-small', text: ` declared by the application${where}${notRead ? ', ' : ''}` }),
+                notRead, ownState(place, state), declaredParsing(kind));
+            value.setAttribute('data-pl-declared-kind', kind.name);
+            value.setAttribute('data-pl-declared-from', report.host ?? '');
 
-        return readsList(row.fileKinds.map(k => [k.name, path(k.mask ?? '')] as [string, Node]));
+            return [kind.name, value];
+        }));
+
+        if (ofType.length + declared.length > 0)
+            return readsList([...ofType, ...declared]);
+
+        return readsList([['\u2014', !answer?.productType
+            ? 'Without a product type no module has categories: nothing is read.'
+            : `The type has no file category for ${row.module || 'this module'}`]]);
     }
 
     function hostOf(report: ModuleLog): string {
@@ -686,14 +692,12 @@ function initProductTab(data: PageData): () => Promise<void> {
     // The folders the module reported, one per host, read-only (a report changes with the module's next one). Remove is for
     // a host that is gone or renamed: it takes the report away on the server at once.
     function reportedFolders(row: WhereRow, withReads: boolean): HTMLElement[] {
-        const read = readReported(row.reported);
-
         return row.reported.map(report => el('div', { className: 'pl-reported-folder', attrs: { 'data-pl-reported-host': report.host ?? '' } },
             el('div', { className: 'pl-reported-line' },
                 el('span', { className: 'pl-reported-host text-break', text: hostOf(report) }),
                 el('div', { className: 'pl-reported-path font-monospace text-break', text: report.folder, attrs: { 'aria-readonly': 'true' } }),
                 removeButton(() => void removeReported(report), `Remove this reported folder (a host that is gone or renamed). ${ReportedRowComesBack}`)),
-            withReads ? fileReads(row, report.folder, read.includes(report) ? [report] : []) : null));
+            withReads ? fileReads(row, report.folder, row.folderState ? null : report, [report]) : null));
     }
 
     function focusInFolder(row: WhereRow, what: string): void {
@@ -740,7 +744,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             return isReported
                 ? kindBlock({ 'data-pl-root-folder': 'reported' }, 'Root folder', [reportedMark(), change], false, ...reportedFolders(row, true))
                 : kindBlock({ 'data-pl-root-folder': 'none' }, 'Root folder',
-                    [el('span', { className: 'pl-muted pl-small', text: 'The module has not reported its folder yet' }), change], false, fileReads(row, '', []));
+                    [el('span', { className: 'pl-muted pl-small', text: 'The module has not reported its folder yet' }), change], false, fileReads(row, '', null, []));
         }
 
         const input = el('input', { className: 'form-control form-control-sm font-monospace pl-row-input',
@@ -753,7 +757,7 @@ function initProductTab(data: PageData): () => Promise<void> {
             clear(mark);
             mark.appendChild(row.folder.trim() ? hereMark() : el('span', { className: 'pl-muted pl-small', text: 'none entered' }));
             clear(reads);
-            reads.appendChild(fileReads(row, row.folder, readReported(row.reported)));
+            reads.appendChild(fileReads(row, row.folder, row.folderState?.folder === row.folder ? row.folderState : null, row.reported));
         };
         refresh();
 
@@ -907,24 +911,11 @@ function initProductTab(data: PageData): () => Promise<void> {
                 : row.containers?.length ? `containers[${containerIndex(row)}].module` : null;
             let moduleCell: HTMLElement;
 
-            const severalHosts = row.reported.length > 1;
             // Its name is the type's or its collector's: not typed here.
             const named = row.inType || row.reported.length > 0;
 
-            const declaredBox = el('div');
-            // Their states are known for the folder the server answered; none while another one is typed and not saved.
-            const drawDeclared = () => {
-                const saved = row.folderEntered ? row.folderState && row.folder === row.folderState.folder : !row.folderState;
-                clear(declaredBox);
-                declaredBox.append(...row.reported.filter(r => r.declaredKinds?.length)
-                    .map(r => declaredKinds(r, refused, severalHosts ? hostOf(r) : null, saved ? row.folderState ?? null : undefined)));
-            };
-
-            if (named) {
-                drawDeclared();
-                row.refreshDeclared = drawDeclared;
-                moduleCell = el('td', { className: 'pl-where-module' }, row.module, declaredBox);
-            }
+            if (named)
+                moduleCell = el('td', { className: 'pl-where-module' }, row.module);
             else {
                 const module = el('input', { className: 'form-control form-control-sm pl-row-input',
                     attrs: { placeholder: 'Api', 'aria-label': 'Module', ...(moduleKey ? { 'data-error-key': moduleKey } : {}), autocomplete: 'off' } });

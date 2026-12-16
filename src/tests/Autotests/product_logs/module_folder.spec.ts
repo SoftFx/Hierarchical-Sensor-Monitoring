@@ -150,9 +150,9 @@ test.describe('Product logs page: the root folder a module reports, Change and R
       await expect(row(page, 'web').locator('[data-pl-state-of="folder"]').filter({ hasText: host })).toHaveCount(1);
     }
     // The category web declared from the first host is read there alone.
-    await expect(web.locator(`[data-pl-reported-host="${host1}"] [data-pl-declared-read="timings"] [data-pl-path]`))
+    await expect(web.locator(`[data-pl-reported-host="${host1}"] [data-pl-declared-kind="timings"] [data-pl-path]`))
       .toHaveAttribute('data-pl-path', '/var/log/shop/web/timings-*.csv');
-    await expect(web.locator('[data-pl-declared-read]')).toHaveCount(1);
+    await expect(web.locator('[data-pl-declared-kind]')).toHaveCount(1);
 
     // jobs: nothing reported, nothing entered: no empty input.
     const jobs = rootFolder(page, 'jobs');
@@ -199,12 +199,10 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     await rootFolder(page, 'api').getByLabel('Root folder of api').fill(entered);
     // web reports from two hosts: one entered folder replaces both.
     await rootFolder(page, 'web').locator('button[data-pl-change-folder]').click();
-    const timings = row(page, 'web').locator('[data-pl-declared-kind="timings"]');
-    const timingsPath = rootFolder(page, 'web').locator('[data-pl-declared-read="timings"]');
+    const timingsPath = rootFolder(page, 'web').locator('[data-pl-declared-kind="timings"]');
     await rootFolder(page, 'web').getByLabel('Root folder of web').fill('/srv/shop/web');
-    // The declared category follows the folder as it is typed; its state is not known before Save.
+    // The declared category follows the folder as it is typed.
     await expect(timingsPath.locator('[data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/shop/web/timings-*.csv');
-    await expect(timings.locator('.pl-state')).toHaveCount(0);
     let body = await save(page);
     expect(body.modules).toEqual([{ module: 'api', folder: entered }, { module: 'web', folder: '/srv/shop/web' }]);
 
@@ -222,18 +220,15 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     await expect(web.locator('.pl-where-reads').first().locator('[data-pl-path]')).toHaveCount(2);
     await expect(timingsPath.locator('[data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/shop/web/timings-*.csv');
     await expect(timingsPath).toContainText(`read on ${host1} only`);
-    await expect(timings.locator('.pl-state')).toHaveCount(1);
-    await expect(timings).not.toContainText('not read');
+    await expect(timingsPath).not.toContainText('not read');
+    // Once, under Root folder; the Module column holds the name only.
+    await expect(row(page, 'web').locator('[data-pl-declared-kind="timings"]')).toHaveCount(1);
+    await expect(row(page, 'web').locator('td.pl-where-module')).toHaveText('web');
     const answer = await (await page.request.get(`/ProductLogs/ProductModules?productId=${productId}`)).json();
     const webRow = answer.modules.find((m: { module: string; origin: string }) => m.module === 'web' && m.origin === 'administrator');
     expect(webRow.kinds.map((k: { kind: string; origin: string; declaredFrom: string | null; sourceId: string }) => [k.kind, k.origin, k.declaredFrom, k.sourceId]))
       .toEqual([['pages', 'type', null, 'module:web/pages'], ['timings', 'application', host1, `module:web@${host1}/timings`]]);
 
-    // Typed again and not saved: no state; the saved folder typed back: its state again.
-    await web.getByLabel('Root folder of web').fill('/srv/shop/web2');
-    await expect(timings.locator('.pl-state')).toHaveCount(0);
-    await web.getByLabel('Root folder of web').fill('/srv/shop/web');
-    await expect(timings.locator('.pl-state')).toHaveCount(1);
     expect((await folders(page)).filter(f => f[1] === 'reported')).toEqual(reported);
     expect((await folders(page)).filter(f => f[1] === 'entered').map(f => [f[0], f[3]])).toEqual([['api', entered], ['web', '/srv/shop/web']]);
 
@@ -247,7 +242,102 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     expect(body.modules).toEqual([]);
     expect(await folders(page)).toEqual(reported);
     await expect(rootFolder(page, 'api').locator('.pl-reported-path')).toHaveText('/var/log/shop/api');
-    await expect(row(page, 'web').locator('[data-pl-declared-kind="timings"] .pl-state')).toHaveCount(1);
+  });
+
+  // The answer of the server with the module web changed, as hosts with other states would give it.
+  async function withWeb(page: Page, change: (rows: any[]) => any[]): Promise<void> {
+    await page.route(url => url.pathname === '/ProductLogs/ProductModules' && url.searchParams.get('productId') === productId, async route => {
+      const response = await route.fetch();
+      const answer = await response.json();
+      answer.modules = [...change(answer.modules.filter((m: { module: string }) => m.module === 'web')), ...answer.modules.filter((m: { module: string }) => m.module !== 'web')];
+      await route.fulfill({ response, json: answer });
+    });
+  }
+
+  const kindOf = (kind: string, origin: string, state: string, detail: string | null = null, declaredFrom: string | null = null) =>
+    ({ kind, origin, declaredFrom, sourceId: `module:web/${kind}`, componentId: null, skipped: null, hosts: [], state, detail });
+  const declaredAs = (name: string, more: object = {}) => ({ name, mask: `${name}-*.log`, startPattern: null, vrl: null, overriddenByType: false, switchedOffByType: false, ...more });
+
+  test('A category says its own state only where it differs from the State cell, and why it is not read', async ({ adminPage: page }) => {
+    const denied = `${host1}: timings: not applied ('/var/log/shop/web' is not under readRoots)`;
+    const cut = (name: string) => `${name}: not sent, the product has more than 100 module sources (one per module folder and kind).`;
+
+    await withWeb(page, rows => rows.map(r => r.host === host1
+      ? { ...r, state: 'notAllowed', detail: denied,
+        declaredKinds: [declaredAs('timings'), declaredAs('audit'), declaredAs('late'), declaredAs('pages', { overriddenByType: true }), declaredAs('debug', { switchedOffByType: true })],
+        kinds: [kindOf('pages', 'type', 'read'), kindOf('timings', 'application', 'notAllowed', denied), kindOf('audit', 'application', 'read'), kindOf('late', 'application', 'notSent', cut('late'))] }
+      // Two categories past the cap: the State cell gives the reason of the first one only.
+      : { ...r, state: 'notSent', detail: cut('first'), declaredKinds: [declaredAs('first'), declaredAs('second')],
+        kinds: [kindOf('pages', 'type', 'read'), kindOf('first', 'application', 'notSent', cut('first')), kindOf('second', 'application', 'notSent', cut('second'))] }));
+    await openProduct(page);
+
+    const one = rootFolder(page, 'web').locator(`[data-pl-reported-host="${host1}"]`);
+    const kind = (name: string) => one.locator(`[data-pl-declared-kind="${name}"]`);
+    // The row's own state, with its reason in the State cell: nothing on the line but the title.
+    await expect(kind('timings').locator('[data-pl-own-state]')).toHaveCount(0);
+    await expect(kind('timings')).toHaveAttribute('title', denied);
+    await expect(row(page, 'web').locator('[data-pl-state-of="folder"]').filter({ hasText: host1 })).toContainText(denied);
+    // Others: the state, and the reason where one is not read.
+    await expect(kind('audit').locator('[data-pl-own-state]')).toHaveAttribute('data-pl-own-state', 'read');
+    await expect(kind('late').locator('[data-pl-own-state="notSent"]')).toContainText(cut('late'));
+    // The type's own category beside them, so that its silence is not taken for the row's state.
+    await expect(one.locator('[data-pl-own-state="read"]')).toHaveCount(2);
+    await expect(kind('pages')).toContainText("declared by the application, overridden by the type's kind");
+    await expect(kind('debug')).toContainText('declared by the application, switched off on the type');
+
+    const two = rootFolder(page, 'web').locator(`[data-pl-reported-host="${host2}"]`);
+    await expect(two.locator('[data-pl-declared-kind="first"] [data-pl-own-state]')).toHaveCount(0);
+    await expect(two.locator('[data-pl-declared-kind="second"] [data-pl-own-state="notSent"]')).toContainText(cut('second'));
+
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('Two categories with a problem: the second says its own reason, unless it is the same one', async ({ adminPage: page }) => {
+    await withWeb(page, rows => rows.filter(r => r.host === host1).map(r => ({ ...r, state: 'problem', detail: `${host1}: pages: not applied (disk full)`,
+      declaredKinds: [declaredAs('same'), declaredAs('other')],
+      kinds: [kindOf('pages', 'type', 'problem', `${host1}: pages: not applied (disk full)`), kindOf('same', 'application', 'problem', `${host1}: same: not applied (disk full)`),
+        kindOf('other', 'application', 'problem', `${host1}: other: not applied (bad start pattern)`)] })));
+    await openProduct(page);
+
+    const web = rootFolder(page, 'web');
+    await expect(web.locator('[data-pl-declared-kind="other"] [data-pl-own-state="problem"]')).toContainText('bad start pattern');
+    await expect(web.locator('[data-pl-own-state]')).toHaveCount(1);
+    await expect(web.locator('[data-pl-declared-kind="same"]')).toHaveAttribute('title', /same: not applied/);
+
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('In an entered folder, the categories of a refused or set-aside report stay listed, with the reason', async ({ adminPage: page }) => {
+    await withWeb(page, rows => {
+      const report = { ...rows[0], kinds: [], state: 'notSent', detail: 'An administrator set this module\'s folder.' };
+
+      return [
+        { ...report, origin: 'administrator', host: null, folder: '/srv/shop/web', declaredKinds: [], state: 'waiting', detail: 'pages: no host reports it yet.',
+          kinds: [kindOf('pages', 'type', 'waiting', 'pages: no host reports it yet.'), kindOf('timings', 'application', 'problem', `${host1}: timings: bad VRL`, host1)] },
+        { ...report, host: host1, declaredKinds: [declaredAs('timings')] },
+        { ...report, host: host2, declaredKinds: [declaredAs('audit')], folder: '/var/log/hsm', state: 'refused', detail: 'This folder is the conventional log folder.' },
+        { ...report, host: null, declaredKinds: [declaredAs('old')] },
+      ];
+    });
+    await openProduct(page);
+
+    const web = rootFolder(page, 'web');
+    const kind = (name: string) => web.locator(`[data-pl-declared-kind="${name}"]`);
+    await expect(web).toHaveAttribute('data-pl-root-folder', 'product');
+    await expect(kind('timings')).toContainText(`read on ${host1} only`);
+    await expect(kind('timings').locator('[data-pl-own-state="problem"]')).toContainText('bad VRL');
+    await expect(kind('audit')).toContainText(`declared by the application (${host2}), not read: its report is refused`);
+    await expect(kind('audit').locator('.pl-declared-not-read')).toHaveAttribute('title', 'This folder is the conventional log folder.');
+    await expect(kind('old')).toContainText('declared by the application (every host), not read: the module reports per host');
+
+    // Another folder typed and not saved: no state is known for it, the reasons stay.
+    await web.getByLabel('Root folder of web').fill('/srv/shop/web2');
+    await expect(web.locator('[data-pl-own-state]')).toHaveCount(0);
+    await expect(web.locator('.pl-declared-not-read')).toHaveCount(2);
+    await web.getByLabel('Root folder of web').fill('/srv/shop/web');
+    await expect(kind('timings').locator('[data-pl-own-state="problem"]')).toHaveCount(1);
+
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test('Logs of a type: "State of" shows a declared category read in a folder entered on the product', async ({ adminPage: page }) => {

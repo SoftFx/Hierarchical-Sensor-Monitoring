@@ -164,9 +164,10 @@ test.describe('Product logs page: removing a reported row', () => {
     const row = reportedRow(page);
     await expect(row).toHaveCount(1);
 
-    const declared = row.locator('[data-pl-declared-kinds]');
-    await expect(declared).toBeVisible();
-    await expect(declared).toContainText('Categories declared by the application');
+    // Once, among the categories under the root folder: the Module column holds the name only.
+    await expect(row.locator('td.pl-where-module')).toHaveText('Api');
+    const declared = row.locator('.pl-where-reads');
+    await expect(declared).toContainText('declared by the application');
     // Read now: no "not read yet" mark.
     await expect(declared.locator('.pl-not-yet-mark')).toHaveCount(0);
     await expect(declared).not.toContainText('not read yet', { ignoreCase: true });
@@ -176,9 +177,10 @@ test.describe('Product logs page: removing a reported row', () => {
     await expect(event).toContainText('*.log');
     await expect(declared.locator('[data-pl-declared-kind="counters"]')).toContainText('*.csv');
 
-    // The type has a kind "event" in the module: it wins, and the declared one says so. "counters" is read: it has a state.
+    // The type has a kind "event" in the module: it wins, and the declared one says so. "counters" is read.
     await expect(event.locator('.pl-declared-overridden')).toHaveText("overridden by the type's kind");
-    await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-state')).toHaveCount(1);
+    // Its state is the row's: the State cell says it.
+    await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-state')).toHaveCount(0);
     await expect(declared.locator('[data-pl-declared-kind="counters"] .pl-declared-overridden')).toHaveCount(0);
 
     // The parsing is behind an expander: closed at first, it shows the start pattern and the VRL when opened.
@@ -235,7 +237,7 @@ test.describe('Product logs page: removing a reported row', () => {
     await report();
     await openTab(page);
     await expect(reportedRow(page)).toHaveCount(1);
-    await expect(reportedRow(page).locator('[data-pl-declared-kinds]')).toHaveCount(0);
+    await expect(reportedRow(page).locator('[data-pl-declared-kind]')).toHaveCount(0);
   });
 
   // #2118 part 5d: Override copies a declared kind into the type's draft as a kind set here (the declared mask, its start
@@ -406,7 +408,7 @@ test.describe('Product logs page: removing a reported row', () => {
 
     await openTab(page);
     await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-declared-switched-off')).toHaveCount(0);
-    await expect(apiRow.locator('[data-pl-declared-kind="metrics"] .pl-state')).toHaveCount(1);
+    await expect(apiRow.locator('[data-pl-declared-kind="metrics"]')).toHaveText(/declared by the application$/);
   });
 
   // #2118: the conventional log folder is no application's to report. The server refuses such a report, so no API stores the

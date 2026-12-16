@@ -377,12 +377,6 @@
     margin-bottom: 0.5rem;
 }
 
-/* The kinds a module declared through its collector on its reported row (#2118 part 5a), read from part 5c. */
-#productLogsPage .pl-declared-kinds {
-    border-left: 2px solid var(--bs-border-color);
-    padding-left: 0.5rem;
-}
-
 /* A declared kind switched off on the type (#2118 part 5e), or overridden by a kind set here: greyed, its controls kept clear. */
 #productLogsPage .pl-switched-off > :not(.pl-kind-actions),
 #productLogsPage .pl-overridden > .pl-tree-pick {
@@ -523,8 +517,7 @@
 
 #productLogsPage .pl-where-cat {
     color: var(--bs-body-color);
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
 #productLogsPage .pl-path-root {
