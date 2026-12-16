@@ -699,7 +699,8 @@ Modules:
     policy or Vector refused a file of.
   - *A Vector that does not come up at a start* goes back to the files in effect before, as it
     does after a restart; with none before, it stops and the files that never ran go, so the other
-    products start without them. Not covered: an own configuration that validates but that
+    products start without them (a process still up after the wait may only be slow: it and its files
+    stay). Not covered: an own configuration that validates but that
     Vector exits with, when nothing ran before it: the other products wait for it to be fixed.
   - A product left out for a moment, while the helper looks for the one Vector does not run with,
     keeps its read positions.
