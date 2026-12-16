@@ -286,9 +286,29 @@ pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Ve
         .collect()
 }
 
+/// The most characters several texts of one source take together in its detail: the collector cuts
+/// a comment at 1024 without saying so, and the source's own reason may stand beside them.
+const MAX_TEXTS_CHARS: usize = 700;
+
+/// Several texts of one source as one, as many as fit, then how many more there are (the status
+/// names each of them in `problems`).
+fn joined(texts: &[&str]) -> String {
+    let mut text = String::new();
+    for (index, one) in texts.iter().enumerate() {
+        if index > 0 && text.chars().count() + one.chars().count() > MAX_TEXTS_CHARS {
+            return format!("{text}; and {} more", texts.len() - index);
+        }
+        if index > 0 {
+            text.push_str("; ");
+        }
+        text.push_str(one);
+    }
+    text
+}
+
 /// Put what Vector does not read into the status (#2101): each source named turns `error` with
 /// the text (several texts of one source joined; after the source's own reason when it was in
-/// error already), and each is a problem.
+/// error already, before it when it was `read twice` or `not applied`), and each is a problem.
 pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
     let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for entry in &not_read {
@@ -298,11 +318,14 @@ pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
             .push(entry.detail.as_str());
     }
     for (source, texts) in details {
-        let texts = texts.join("; ");
+        let texts = joined(&texts);
         let entry = status.sources.entry(source.to_string()).or_default();
         // A source already in error keeps its own reason, followed by this one.
         let detail = match (entry.state, entry.detail.take()) {
             (Some(SourceState::Error), Some(own)) => format!("{own}; {texts}"),
+            (Some(state @ (SourceState::ReadTwice | SourceState::NotApplied)), Some(own)) => {
+                format!("{texts}; {}: {own}", state.as_str())
+            }
             _ => texts,
         };
         *entry = SourceStatus {
@@ -319,8 +342,8 @@ pub fn mark_not_read(status: &mut Status, not_read: Vec<NotRead>) {
 }
 
 /// Put the sources that read containers another source reads too into the status (#2118,
-/// [`crate::claims::Decided::read_twice`]): each named turns `read twice` with the text unless
-/// it is in a worse state already, and each is a problem.
+/// [`crate::claims::Decided::read_twice`]): each named turns `read twice` with the text; one in a
+/// worse state already keeps it, with the text after its own reason. Each is a problem.
 pub fn mark_read_twice(status: &mut Status, read_twice: Vec<NotRead>) {
     let mut details: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for entry in &read_twice {
@@ -337,8 +360,16 @@ pub fn mark_read_twice(status: &mut Status, read_twice: Vec<NotRead>) {
         {
             *entry = SourceStatus {
                 state: Some(SourceState::ReadTwice),
-                detail: Some(texts.join("; ")),
+                detail: Some(joined(&texts)),
             };
+        } else {
+            let own = entry.detail.take().map(|own| format!("{own}; "));
+            entry.detail = Some(format!(
+                "{}{}: {}",
+                own.unwrap_or_default(),
+                SourceState::ReadTwice.as_str(),
+                joined(&texts)
+            ));
         }
     }
     status.problems.extend(
@@ -348,6 +379,8 @@ pub fn mark_read_twice(status: &mut Status, read_twice: Vec<NotRead>) {
     );
 }
 
+/// The state of each source, the worst of what is known of it: its file refused, how its files
+/// are told apart and deleted.
 pub fn source_states(
     applied: Option<&ApplyReport>,
     sources: &[FileSource],
@@ -481,9 +514,10 @@ mod tests {
     use std::time::Duration;
 
     /// #2118, review of 5f0d60b4f: a source that reads containers another source reads too says
-    /// so in its state, unless it is in a worse state already; each is a problem.
+    /// so in its state, or after its reason when it is in a worse state already; each is a
+    /// problem.
     #[test]
-    fn a_source_read_twice_says_so_unless_its_state_is_worse() {
+    fn a_source_read_twice_says_so_also_in_a_worse_state() {
         let mut status = Status::new(0, 0);
         status.sources.insert(
             "refused".into(),
@@ -513,8 +547,11 @@ mod tests {
             }
         );
         assert_eq!(
-            status.sources["refused"].state,
-            Some(SourceState::NotApplied)
+            status.sources["refused"],
+            SourceStatus {
+                state: Some(SourceState::NotApplied),
+                detail: Some("x.json 1: bad; read twice: c".into()),
+            }
         );
         assert_eq!(
             status.problems,
@@ -524,6 +561,39 @@ mod tests {
                 "read twice: refused: c"
             ]
         );
+        // What Vector does not read is worse and does not hide it.
+        mark_not_read(&mut status, vec![entry("conv", "d"), entry("refused", "e")]);
+        let detail = |id: &str| status.sources[id].detail.clone().unwrap();
+        assert_eq!(status.sources["conv"].state, Some(SourceState::Error));
+        assert_eq!(detail("conv"), "d; read twice: a; b");
+        assert_eq!(
+            detail("refused"),
+            "e; not applied: x.json 1: bad; read twice: c"
+        );
+    }
+
+    /// A comment is cut at 1024 characters on the way to the server: a source's detail names as
+    /// many as fit and says how many more there are.
+    #[test]
+    fn many_containers_read_twice_are_counted_past_what_fits_in_a_comment() {
+        let mut status = Status::new(0, 0);
+        let entries: Vec<NotRead> = (0..44)
+            .map(|i| NotRead {
+                source: "conv".into(),
+                container: None,
+                detail: format!("container 'shop-{i:03}' is read here and by product Shop too"),
+            })
+            .collect();
+        mark_read_twice(&mut status, entries);
+        let detail = status.sources["conv"].detail.clone().unwrap();
+        assert!(detail.len() < 1024, "{}", detail.len());
+        let named = detail.matches("container 'shop-").count();
+        assert!(named > 5, "{detail}");
+        assert!(
+            detail.ends_with(&format!("; and {} more", 44 - named)),
+            "{detail}"
+        );
+        assert_eq!(status.problems.len(), 44, "each is a problem of its own");
     }
 
     fn behind(ino: u64, position: u64, end: u64) -> Undelivered {

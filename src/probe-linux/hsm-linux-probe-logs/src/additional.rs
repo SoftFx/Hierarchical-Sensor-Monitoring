@@ -317,19 +317,30 @@ pub fn read_from(path: &std::path::Path, owners: &[u32]) -> Result<Option<Handov
 /// left out, with why (the server never makes one: an own name never carries a tag). A container
 /// two products' sources name is read once ([`crate::claims`]), every source taken as applied.
 pub fn merge(own: &HostConfiguration, products: &[&Product]) -> (HostConfiguration, Vec<Refused>) {
-    let (decided, refused) = merge_with(own, products, &|_| BTreeSet::new());
+    let (decided, refused) = merge_with(own, products, &|_| Here::default());
     (decided.configuration, refused)
+}
+
+/// How the files of a configuration are in effect on this host, for the claims
+/// ([`crate::claims::decide`]): component ids of sources.
+#[derive(Clone, Debug, Default)]
+pub struct Here {
+    /// The sources that read nothing here.
+    pub not_applied: BTreeSet<String>,
+    /// The sources whose file Vector refuses: the version it keeps runs, and the claims cannot
+    /// change it.
+    pub fixed: BTreeSet<String>,
 }
 
 /// [`merge`], with the claims decided on the configuration as it is in effect on this host:
 /// `in_effect` is given the merged configuration before the claims, may change it to what runs
-/// here (a module source's file Vector refused, as the version it keeps), and names the sources
-/// that are not applied on this host (their component ids, [`crate::claims::decide`]). The
-/// caller puts back what it changed. Also returns what the claims report.
+/// here (a container source's file Vector refused, as the version it keeps), and says which
+/// sources are not applied and which cannot change. The caller puts back what it changed. Also
+/// returns what the claims report.
 pub fn merge_with(
     own: &HostConfiguration,
     products: &[&Product],
-    in_effect: &dyn Fn(&mut HostConfiguration) -> BTreeSet<String>,
+    in_effect: &dyn Fn(&mut HostConfiguration) -> Here,
 ) -> (crate::claims::Decided, Vec<Refused>) {
     let mut merged = own.clone();
     let mut refused = Vec::new();
@@ -372,8 +383,13 @@ pub fn merge_with(
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
     }
-    let not_applied = in_effect(&mut merged);
-    let decided = crate::claims::decide(&merged, &names, &|id| !not_applied.contains(id));
+    let here = in_effect(&mut merged);
+    let decided = crate::claims::decide(
+        &merged,
+        &names,
+        &|id| !here.not_applied.contains(id),
+        &|id| here.fixed.contains(id),
+    );
     (decided, refused)
 }
 

@@ -3674,6 +3674,16 @@ impl Host {
         in_effect: &mut hsm_linux_probe_logs::configure::InEffect,
         own: &HostConfiguration,
     ) {
+        self.step_with(in_effect, own, None);
+    }
+
+    /// One configuration step with the additional product `p0000000a`, "Shop", beside it.
+    fn step_with(
+        &mut self,
+        in_effect: &mut hsm_linux_probe_logs::configure::InEffect,
+        own: &HostConfiguration,
+        shop: Option<&HostConfiguration>,
+    ) -> hsm_linux_probe_logs::status::Status {
         let policy = self.policy.clone();
         let mut status = hsm_linux_probe_logs::status::Status::new(0, 0);
         let mut notes = Vec::new();
@@ -3682,7 +3692,14 @@ impl Host {
             hsm_linux_probe_logs::configure::Inputs {
                 policy: Some(&policy),
                 own: Ok(Some(own.clone())),
-                additional: Ok(None),
+                additional: Ok(shop.map(|shop| hsm_linux_probe_logs::additional::Handover {
+                    products: vec![hsm_linux_probe_logs::additional::Product {
+                        tag: SHOP.into(),
+                        product: "Shop".into(),
+                        configuration: shop.clone(),
+                    }],
+                    refused: vec![],
+                })),
                 retry_period: Duration::from_secs(300),
                 mono: std::time::Instant::now(),
             },
@@ -3690,6 +3707,7 @@ impl Host {
             &mut status,
             &mut notes,
         );
+        status
     }
 
     fn stamp_of_convention(&self) -> String {
@@ -3699,6 +3717,29 @@ impl Host {
             .unwrap()
             .to_string()
     }
+}
+
+const SHOP: &str = "p0000000a";
+
+/// The additional product "Shop": one container source, `source`, with its stamp and sink.
+fn shop_containers(version: &str, source: Value) -> HostConfiguration {
+    let mut spec = tagged_source(SHOP, "ctr", ".kind = \"shop\"");
+    spec["sources"][format!("{SHOP}-src-ctr")] = source;
+    let mut shop = tagged_product(SHOP, version, &[], Some(&[]));
+    shop.files = vec![file(&format!("{SHOP}-source-ctr.json"), version, spec)];
+    shop
+}
+
+/// A module source of the product Shop, which listed `name` before the own product did.
+fn shop_module(name: &str) -> Value {
+    json!({
+        "type": "docker_logs",
+        "includeContainers": [name],
+        "module": {
+            "product": "00000000-0000-4000-8000-000000000002",
+            "containers": [{"name": name, "enteredAt": "2026-11-01T10:00:00.0000000Z"}]
+        }
+    })
 }
 
 fn containers_policy() -> Policy {
@@ -3848,6 +3889,16 @@ fn a_kept_module_version_not_known_leaves_its_containers_to_the_convention() {
         &configuration("v2", renamed(".x = \"INVALID\"", "app-new", "r2")),
     );
     assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+    let twice = in_effect.claims_read_twice();
+    assert_eq!(twice.len(), 1, "{twice:?}");
+    assert_eq!(twice[0].source, "src-container-api");
+    assert!(
+        twice[0]
+            .detail
+            .contains("applied before the agent started: the containers that one reads may be read by other sources too"),
+        "{}",
+        twice[0].detail
+    );
 }
 
 /// Review of 5f0d60b4f, point 2: leaving names out never makes a source's file refused. Here the
@@ -3880,5 +3931,118 @@ fn a_source_whose_file_the_claims_would_make_refused_reads_twice_instead() {
             .starts_with("containers other sources read are read here too: leaving them out would make this source's file refused ("),
         "{}",
         twice[0].detail
+    );
+}
+
+/// The version Vector keeps of a module's file keeps what the claims left out of it, too. The own
+/// module leaves `app-api` to Shop, which listed it first; its next version is refused, and Shop
+/// drops the container: the version kept still leaves it out, so the own convention reads it.
+#[test]
+fn what_the_version_vector_keeps_leaves_out_goes_to_the_products_other_source() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let own = configuration("v1", module_containers(".kind = \"api\"", &["app-api"]));
+    let shop = shop_containers("s1", shop_module("app-api"));
+    host.step_with(&mut in_effect, &own, Some(&shop));
+    let module = host.config("source-container-api.json").unwrap();
+    assert!(module.contains("includes([\\\"app-api\\\"]"), "{module}");
+    assert!(host
+        .stamp_of_convention()
+        .starts_with("if includes([\"app-api\"]"));
+
+    let mut refused = module_containers(".x = \"INVALID\"", &["app-api"]);
+    refused[1].version = "r2".into();
+    let shop = shop_containers("s2", shop_module("app-web"));
+    host.step_with(&mut in_effect, &configuration("v2", refused), Some(&shop));
+
+    assert_eq!(host.config("source-container-api.json"), Some(module));
+    assert!(
+        host.stamp_of_convention()
+            .starts_with("if includes([\"app-web\"],"),
+        "only what Shop reads now: {}",
+        host.stamp_of_convention()
+    );
+}
+
+/// The other way round: the version kept reads `app-api` and cannot be told to leave it out for
+/// Shop, which lists it now and listed it first: both read it, and the module says so beside
+/// Vector's reason.
+#[test]
+fn a_version_vector_keeps_reads_what_another_product_takes_and_says_so() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    host.step(
+        &mut in_effect,
+        &configuration("v1", module_containers(".kind = \"api\"", &["app-api"])),
+    );
+    let module = host.config("source-container-api.json");
+
+    let mut refused = module_containers(".x = \"INVALID\"", &["app-api"]);
+    refused[1].version = "r2".into();
+    let shop = shop_containers("s1", shop_module("app-api"));
+    host.step_with(&mut in_effect, &configuration("v2", refused), Some(&shop));
+
+    assert_eq!(host.config("source-container-api.json"), module);
+    assert!(in_effect
+        .claims_not_read()
+        .iter()
+        .all(|entry| entry.source != "src-container-api"));
+    let twice = in_effect.claims_read_twice();
+    assert_eq!(twice.len(), 1, "{twice:?}");
+    assert_eq!(
+        twice[0].line(),
+        "src-container-api: container 'app-api' is read here and by product Shop too: Vector refuses this source's new configuration, and the one it keeps reads them"
+    );
+}
+
+/// Not only a module's file: an administrator's container source Vector refuses reads nothing, so
+/// it takes nothing from another product's convention.
+#[test]
+fn a_container_source_vector_refuses_takes_nothing_from_another_product() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let own = |vrl: &str, version: &str| {
+        let mut source = source_at("admin", "/unused", vrl);
+        source["sources"]["src-admin"] =
+            json!({"type": "docker_logs", "includeContainers": ["app-api"]});
+        configuration(
+            version,
+            vec![
+                file("source-admin.json", version, source),
+                file("pipeline.json", "r1", pipeline(&["stamp-admin"])),
+            ],
+        )
+    };
+    let mut shop = shop_containers(
+        "s1",
+        json!({"type": "docker_logs", "includeContainers": ["app-"]}),
+    );
+    let source = shop.files[0].spec["sources"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&format!("{SHOP}-src-ctr"))
+        .unwrap();
+    shop.files[0].spec["sources"][format!("{SHOP}-src-containers")] = source;
+    shop.files[0].spec["transforms"][format!("{SHOP}-stamp-ctr")]["inputs"] =
+        json!([format!("{SHOP}-src-containers")]);
+    let of_shop = |host: &Host| host.config(&format!("{SHOP}-source-ctr.json")).unwrap();
+
+    host.step_with(&mut in_effect, &own(".x = \"INVALID\"", "v1"), Some(&shop));
+    assert_eq!(host.config("source-admin.json"), None);
+    assert!(
+        !of_shop(&host).contains("exclude_containers"),
+        "{}",
+        of_shop(&host)
+    );
+
+    host.step_with(&mut in_effect, &own(".kind = \"a\"", "v2"), Some(&shop));
+    assert!(host.config("source-admin.json").is_some());
+    assert!(
+        of_shop(&host).contains("exclude_containers"),
+        "{}",
+        of_shop(&host)
     );
 }
