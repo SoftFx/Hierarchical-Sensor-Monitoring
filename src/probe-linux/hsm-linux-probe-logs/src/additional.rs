@@ -375,22 +375,30 @@ pub fn product_names(handover: &Handover) -> BTreeMap<String, String> {
 /// it could read yet) leaves every tagged folder as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Served {
-    /// Tag -> the product's `knownSources` (`None`: it names none).
+    /// Tag -> the product's `knownSources` and the sources it is sent (`None`: it names no known
+    /// sources).
     pub tags: Option<BTreeMap<String, Option<BTreeSet<String>>>>,
 }
 
 impl Served {
     /// The additional products of `handover`: every tag it names, taken or refused (a refused
     /// entry keeps its product's read positions: it may be taken again), each taken one with its
-    /// known sources.
+    /// known sources. The sources it is sent are known too, run here or not: one for another host
+    /// or not applied yet is in no file in effect.
     pub fn of(handover: &Handover) -> Served {
         let mut tags: BTreeMap<String, Option<BTreeSet<String>>> =
             handover.tags().into_iter().map(|tag| (tag, None)).collect();
         for product in &handover.products {
-            tags.insert(
-                product.tag.clone(),
-                product.configuration.known_sources.clone(),
-            );
+            let configuration = &product.configuration;
+            let mut known = configuration.known_sources.clone();
+            if let Some(known) = &mut known {
+                for file in &configuration.files {
+                    if let Some(Value::Object(sources)) = file.spec.get("sources") {
+                        known.extend(sources.keys().cloned());
+                    }
+                }
+            }
+            tags.insert(product.tag.clone(), known);
         }
         Served { tags: Some(tags) }
     }
@@ -819,7 +827,8 @@ mod tests {
         );
         assert_eq!(
             served.known_sources().cloned().collect::<Vec<_>>(),
-            ["p0000000a-src-old"]
+            ["p0000000a-src-app", "p0000000a-src-old"],
+            "the sources sent are known too"
         );
     }
 }
