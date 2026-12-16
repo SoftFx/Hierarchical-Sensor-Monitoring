@@ -2,7 +2,8 @@
 // - "Logs of a product": the product chosen in the header, its product type, and the module table in one card (Module |
 //   Where the logs are | State, mockup v3 of 2026-12-15: each module's root folder and containers, where.ts), one row per
 //   module: the folder it reported through its collector (#2118 part 4: per host, shown read-only), which Change replaces
-//   with a folder entered here (one folder, read on every host) and Reset brings back (owner, 2026-12-15);
+//   with a folder entered here (one folder, read on the hosts that report the module, else on every host) and Reset brings
+//   back (owner, 2026-12-15);
 //   part 5a: with the kinds its application declared, shown read-only;
 //   part 5c: read, each with its state, or marked overridden where the type has a kind of the same name in the module;
 //   part 5e: or marked switched off on the type); then the card of the hosts that ship the product's logs.
@@ -223,7 +224,38 @@ function readReported(rows: ModuleLog[]): ModuleLog[] {
 // is entered for it (each host reads the kinds declared from it there).
 function declaredKindState(report: ModuleLog, entered: ModuleLog | null | undefined, kind: string): ModuleKindState | undefined {
     return (entered ?? report).kinds.find(k => k.origin === 'application' && k.kind === kind
-        && (!entered || (k.declaredFrom ?? null) === (report.host ?? null)));
+        && (!entered || (k.readOnHost ?? null) === (report.host ?? null)));
+}
+
+// The state of a type's kind on a row: where named hosts read an entered folder it is one per host, and the worst speaks
+// for the kind (its detail names the host), with every host's report.
+function typeKindState(row: ModuleLog | null, kind: string): ModuleKindState | undefined {
+    const states = (row?.kinds ?? []).filter(s => s.origin !== 'application' && s.kind === kind);
+
+    return states.length < 2 ? states[0]
+        : { ...states.reduce((a, b) => stateRank(b.state) < stateRank(a.state) ? b : a), hosts: states.flatMap(s => s.hosts) };
+}
+
+// A few hosts by name, then how many more.
+function listHosts(hosts: string[]): string {
+    const shown = hosts.length > MaxHostsNamed + 1 ? hosts.slice(0, MaxHostsNamed) : hosts;
+
+    return shown.join(', ') + (shown.length < hosts.length ? ` and ${hosts.length - shown.length} more` : '');
+}
+
+const MaxHostsNamed = 5;
+
+// Who reads a folder entered on a product (`hosts`: null for every host).
+function readOnText(hosts: string[] | null): string {
+    return hosts ? `Read on ${listHosts(hosts)}, which ${hosts.length === 1 ? 'reports' : 'report'} this module` : 'Applies to every host of the product';
+}
+
+// A link that leaves the page: it asks first when what is open has unsaved changes.
+function askBeforeLeaving(link: HTMLAnchorElement, isDirty: () => boolean, what: string): void {
+    link.addEventListener('click', event => {
+        if (isDirty() && !window.confirm(`The open ${what} has unsaved changes. Leaving drops them. Go on?`))
+            event.preventDefault();
+    });
 }
 
 // A declared kind's start pattern and VRL, read-only behind an expander; null when it has neither.
@@ -293,6 +325,8 @@ interface DeclaredOnType {
     where: Set<string>;
     // What the hosts report for the kind, over every row of the product chosen in "State of" (null: none chosen).
     hosts: ModuleKindHost[] | null;
+    // Why the product chosen in "State of" sends it to no host, when it does not (null: it does).
+    notSent: string | null;
 }
 
 function hostsOk(state: { hosts: ModuleKindHost[] } | null | undefined): string {
@@ -395,6 +429,8 @@ interface WhereRow {
     refreshReads?: () => void;
     // Draws the row's State again after an edit: "Not saved" until Save, never the old state beside the new value.
     refreshState?: () => void;
+    // Says again who reads the folder entered here, as the module is typed.
+    refreshReadOn?: () => void;
 }
 
 function initProductTab(data: PageData): () => Promise<void> {
@@ -464,7 +500,14 @@ function initProductTab(data: PageData): () => Promise<void> {
 
         const where = row.host ? `from host ${row.host}` : 'for every host';
 
-        if (!window.confirm(`Remove the folder ${row.folder} that module ${row.module} reported ${where}?\n\n${ReportedRowComesBack}`))
+        // The folder entered for the hosts that report the module is read on every host once none is left, under the general
+        // ids: this host then reads its files as new ones.
+        const entered = answer.modules.find(m => m.origin !== 'collector' && m.module === row.module);
+        const last = !!row.host && entered?.readOnHosts?.length === 1 && typeReadsFiles(row.module)
+            ? `\n\nNo other host reports this module: every host then reads the folder entered here, and ${row.host} reads the type's categories of it again from the start, so their lines are stored twice.`
+            : '';
+
+        if (!window.confirm(`Remove the folder ${row.folder} that module ${row.module} reported ${where}?\n\n${ReportedRowComesBack}${last}`))
             return;
 
         const body = { module: row.module, host: row.host, expectedRevision: answer.revision };
@@ -629,7 +672,8 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (!place || !kind?.state)
             return null;
 
-        const tellsWhy = ['notAllowed', 'problem', 'notSent'].includes(kind.state);
+        // A type's category one of several hosts waits for says which, as the line itself names no host.
+        const tellsWhy = ['notAllowed', 'problem', 'notSent'].includes(kind.state) || (kind.state === 'waiting' && kind.origin !== 'application' && !!kind.readOnHost);
         const reason = (k: ModuleKindState | undefined) =>
             kind.state === 'notSent' ? k?.detail ?? null : k?.detail?.replace(`${k.kind}: `, '') ?? null;
         const named = place.kinds.find(k => k.detail === place.detail);
@@ -655,7 +699,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         const ofType: [string, Node | string][] = typeFailure
             ? [['\u2014', 'The product type could not be read: what it reads here is not known.']]
             : row.fileKinds.map(k => {
-                const state = place?.kinds.find(s => s.origin !== 'application' && s.kind === k.name);
+                const state = typeKindState(place, k.name);
 
                 return [k.name, line(k.mask ?? '', state, ownState(place, state))];
             });
@@ -668,7 +712,7 @@ function initProductTab(data: PageData): () => Promise<void> {
                 : null;
             const notRead = kind.overriddenByType ? overriddenMark() : kind.switchedOffByType ? switchedOffMark() : reportNotRead;
             const state = notRead || !place ? undefined : declaredKindState(report, row.folderEntered ? place : null, kind.name);
-            const where = !row.folderEntered ? '' : notRead ? ` (${hostOf(report)})` : report.host ? `, read on ${report.host} only` : '';
+            const where = !row.folderEntered ? '' : notRead || state?.state === 'notSent' ? ` (${hostOf(report)})` : report.host ? `, read on ${report.host} only` : '';
             const value = line(kind.mask, state, el('span', { className: 'pl-muted pl-small', text: ` declared by the application${where}${notRead ? ', ' : ''}` }),
                 notRead, ownState(place, state), declaredParsing(kind));
             value.setAttribute('data-pl-declared-kind', kind.name);
@@ -700,6 +744,34 @@ function initProductTab(data: PageData): () => Promise<void> {
             withReads ? fileReads(row, report.folder, row.folderState ? null : report, [report]) : null));
     }
 
+    // The hosts that read the folder entered here, or null for every host: as the server answered for a saved row; for one
+    // not saved yet, as it decides when the row is added (LogModuleFolder.OfReportingHosts).
+    function hostsReading(row: WhereRow): string[] | null {
+        if (row.folderState)
+            return row.folderState.readOnHosts ?? null;
+
+        const named = reported.filter(r => r.module === row.module.trim() && !!r.host);
+
+        return named.some(r => r.state !== 'refused') ? named.map(r => r.host!) : null;
+    }
+
+    // Whether the type reads files of the module, as far as it is known.
+    function typeReadsFiles(module: string): boolean {
+        return typeFailure !== null || typeTree.some(m => m.name === module && m.kinds.some(k => !readsContainer(k)));
+    }
+
+    // Takes the folder entered here away? Asked when that makes hosts read files again: a folder read on every host (entered
+    // before the module reported from named hosts) has the general source ids, the folder reported from a host its own.
+    function confirmReset(row: WhereRow): boolean {
+        const named = row.reported.filter(r => !!r.host && r.state !== 'refused').map(r => r.host!);
+
+        if (!row.folderEntered || !row.folderState || row.folderState.readOnHosts || named.length === 0 || !typeReadsFiles(row.module))
+            return true;
+
+        return window.confirm(`Remove the folder entered here for module ${row.module}?\n\nIt is read on every host now. After Save, each host that reported the module `
+            + `(${listHosts(named)}) reads the type's categories of this module again from the start, so their lines are stored twice.`);
+    }
+
     function focusInFolder(row: WhereRow, what: string): void {
         rowsBody.querySelector<HTMLElement>(`tr[data-pl-module-row="${CSS.escape(row.module)}"] [data-pl-root-folder] ${what}`)?.focus();
     }
@@ -720,6 +792,9 @@ function initProductTab(data: PageData): () => Promise<void> {
 
     // Reset: the module's own folder again. Save then removes the folder entered here; the reported ones were never gone.
     function resetFolder(row: WhereRow): void {
+        if (!confirmReset(row))
+            return;
+
         if (row.folder.trim() || row.folderState)
             markDirty(true);
 
@@ -737,7 +812,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (!row.folderEntered) {
             const isReported = row.reported.length > 0;
             const change = button('Change', 'btn btn-link btn-sm p-0 pl-small-link', () => changeFolder(row),
-                isReported ? 'Enter another folder here: it is read on every host of the product instead of the reported one.'
+                isReported ? `Enter another folder here, read instead of the reported one. ${readOnText(hostsReading(row))}.`
                     : 'Enter the folder here: it is read on every host of the product.');
             change.setAttribute('data-pl-change-folder', '');
 
@@ -753,6 +828,13 @@ function initProductTab(data: PageData): () => Promise<void> {
         input.value = row.folder;
         const mark = el('span');
         const reads = el('div');
+        const readOn = el('span', { className: 'pl-muted pl-small', attrs: { 'data-pl-read-on': '' } });
+        row.refreshReadOn = () => {
+            const hosts = hostsReading(row);
+            setText(readOn, readOnText(hosts));
+            readOn.title = hosts?.join(', ') ?? '';
+        };
+        row.refreshReadOn();
         const refresh = () => {
             clear(mark);
             mark.appendChild(row.folder.trim() ? hereMark() : el('span', { className: 'pl-muted pl-small', text: 'none entered' }));
@@ -777,7 +859,7 @@ function initProductTab(data: PageData): () => Promise<void> {
         reset?.setAttribute('data-pl-reset-folder', '');
 
         return kindBlock({ 'data-pl-root-folder': 'product' }, 'Root folder',
-            [mark, reset, el('span', { className: 'pl-muted pl-small', text: 'Applies to every host of the product' })], false, input, reads,
+            [mark, reset, readOn], false, input, reads,
             row.reported.length > 0 ? el('div', { className: 'pl-reported-unused', attrs: { 'data-pl-reported-unused': '' } },
                 el('div', { className: 'pl-muted pl-small', text: 'Folders reported by the module, not read while one is entered here:' }),
                 ...reportedFolders(row, false)) : null);
@@ -923,6 +1005,7 @@ function initProductTab(data: PageData): () => Promise<void> {
                 module.addEventListener('input', () => {
                     row.module = module.value;
                     row.folderState = undefined;
+                    row.refreshReadOn?.();
                     markDirty(true);
                 });
                 moduleCell = el('td', {}, module);
@@ -947,6 +1030,9 @@ function initProductTab(data: PageData): () => Promise<void> {
                 where,
                 stateCell(row),
                 el('td', { className: 'text-end' }, removable ? removeButton(() => {
+                    if (!confirmReset(row))
+                        return;
+
                     if (named) {
                         row.folderEntered = false;
                         row.folder = '';
@@ -1085,6 +1171,12 @@ function initProductTab(data: PageData): () => Promise<void> {
         if (keepDraftAt !== undefined) {
             answer.revision = keepDraftAt;
             rows = placeReported(rows);
+
+            // What the saved folders are read on, and their states, follow the reports.
+            for (const row of rows)
+                if (row.folderState)
+                    row.folderState = answer.modules.find(m => m.origin !== 'collector' && m.module === row.module) ?? row.folderState;
+
             render();
             return;
         }
@@ -1174,6 +1266,7 @@ function initProductTab(data: PageData): () => Promise<void> {
     });
 
     select.addEventListener('change', () => void open(select.value || null));
+    askBeforeLeaving(byId<HTMLAnchorElement>('plModAdvanced'), isDirty, 'table');
 
     // Reopening the tab keeps an unsaved table.
     return async () => {
@@ -1395,6 +1488,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const where = [...kind.where];
         const state = overridden ? el('span', { className: `pl-state pl-state-muted ${ToneClasses.muted}`, text: 'overridden', attrs: { title: AlreadyOverridden } })
             : off ? el('span', { className: `pl-state pl-state-muted ${ToneClasses.muted}`, text: 'off', attrs: { title: 'Switched off on the type: read on no product of the type.' } })
+                : kind.hosts?.length === 0 && kind.notSent ? kindStateOnTree({ state: 'notSent', detail: kind.notSent, hosts: [] }, refused)
                 : kind.hosts ? kindStateOnTree({ state: kind.hosts.every(h => h.state === 'ok') && kind.hosts.length > 0 ? 'read' : 'waiting', detail: null, hosts: kind.hosts }, refused)
                     : null;
 
@@ -1579,7 +1673,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             overridden ? el('div', { className: 'small mb-2' }, overriddenMark('overridden: set here wins')) : null,
             off ? el('div', { className: 'small mb-2' }, switchedOffMark('switched off')) : null,
             !overridden && !off && kind.hosts
-                ? el('div', { className: `small mb-2 ${ToneClasses[hostsTone(kind.hosts)]}`, attrs: { 'data-pl-declared-hosts': '' }, text: hostsOk({ hosts: kind.hosts }) })
+                ? el('div', { className: `small mb-2 ${ToneClasses[hostsTone(kind.hosts)]}`, attrs: { 'data-pl-declared-hosts': '' }, text: kind.hosts.length === 0 && kind.notSent ? `Not sent: ${kind.notSent}` : hostsOk({ hosts: kind.hosts }) })
                 : null,
             !overridden && !off && kind.declarations.size > 1
                 ? el('div', { className: 'small text-body-secondary mb-2', attrs: { 'data-pl-override-first': '' },
@@ -1754,7 +1848,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             const reported = readReported(product.modules.filter(m => m.module === moduleName && m.origin === 'collector'));
 
             if (own)
-                filesOn.append(on, el('span', { className: 'pl-chip' }, pathNode(own.folder, kind.mask ?? '')), ' ', hereMark(`entered on ${product.productName}`));
+                filesOn.append(on, el('span', { className: 'pl-chip' }, pathNode(own.folder, kind.mask ?? '')), ' ', hereMark(`entered on ${product.productName}`, `${readOnText(own.readOnHosts ?? null)}.`));
             else if (reported.length > 0)
                 filesOn.append(on, ...reported.flatMap(r => [el('span', { className: 'pl-chip' }, pathNode(r.folder, kind.mask ?? '')),
                     hereMark(r.host ? `reported from ${r.host}` : 'reported for every host', 'Reported by the module through its collector.'), ' ']));
@@ -1782,7 +1876,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
         const rows = states.get(moduleName) ?? [];
         const own = rows.filter(r => r.origin !== 'collector');
         const active = own.length > 0 ? own : readReported(rows.filter(r => r.origin === 'collector'));
-        const found = active.map(r => r.kinds.find(s => s.kind === kindName && s.origin !== 'application')).filter((k): k is ModuleKindState => !!k);
+        const found = active.flatMap(r => r.kinds.filter(s => s.kind === kindName && s.origin !== 'application'));
 
         if (found.length === 0)
             return undefined;
@@ -2084,10 +2178,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
     // A link that leaves the page: it asks first when the open type has unsaved changes.
     function leaveLink(text: string, href: string, attrs: Record<string, string>): HTMLAnchorElement {
         const link = el('a', { className: 'pl-small-link', text, attrs: { href, ...attrs } });
-        link.addEventListener('click', event => {
-            if (isDirty() && !window.confirm('The open type has unsaved changes. Leaving drops them. Go on?'))
-                event.preventDefault();
-        });
+        askBeforeLeaving(link, isDirty, 'type');
 
         return link;
     }
@@ -2194,12 +2285,13 @@ function initTypeTab(data: PageData): () => Promise<void> {
 
                     const byName = declared.get(module.module)!;
                     const entry = byName.get(kind.name)
-                        ?? { name: kind.name, masks: new Set<string>(), first: kind, declarations: new Set<string>(), where: new Set<string>(), hosts: productId ? [] : null };
+                        ?? { name: kind.name, masks: new Set<string>(), first: kind, declarations: new Set<string>(), where: new Set<string>(), hosts: productId ? [] : null, notSent: null };
                     entry.masks.add(kind.mask);
                     entry.declarations.add(JSON.stringify([kind.mask, kind.startPattern || null, kind.vrl || null]));
                     entry.where.add(where);
                     // Each host's row reads its own sources: the kind's hosts are those of all the rows that read it.
                     entry.hosts?.push(...(read?.hosts ?? []));
+                    entry.notSent ??= productId && read?.state === 'notSent' ? read.detail ?? null : null;
                     byName.set(kind.name, entry);
                 }
             }
@@ -2477,6 +2569,7 @@ function initTypeTab(data: PageData): () => Promise<void> {
             void openType(typeSelect.value || null);
     });
     stateOf.addEventListener('change', () => void loadStates());
+    askBeforeLeaving(byId<HTMLAnchorElement>('plKindAdvanced'), isDirty, 'type');
 
     // Reopening the tab keeps an unsaved tree.
     return async () => {

@@ -176,8 +176,9 @@ export interface ModuleKindState {
     hosts: ModuleKindHost[];
     // 'type': a kind of the type's tree; 'application': a kind the module declared through its collector (#2118 part 5c).
     origin?: string | null;
-    // On an administrator's row, the host an 'application' kind was declared from, which alone reads it; null: every host.
-    declaredFrom?: string | null;
+    // On an administrator's row, the host that alone reads the kind: the one an 'application' kind was declared from, or one
+    // of the row's readOnHosts (a 'type' kind is then listed once per host); null: every host.
+    readOnHost?: string | null;
     // The kind's own state (the row's state values) and detail.
     state?: string | null;
     detail?: string | null;
@@ -191,12 +192,15 @@ export interface ModuleLog {
     folder: string;
     origin: string;
     host: string | null;
+    // On an administrator's row, the hosts that alone read its folder: those that report the module, when it reported from
+    // named hosts as the row was added (the server decides it then, server 3.46.21); null: every host.
+    readOnHosts?: string[] | null;
     state: string;
     detail: string | null;
     kinds: ModuleKindState[];
     // The kinds the module declared through its collector with this reported row (#2118 part 5a), read from part 5c: each
     // one the type does not override or switch off is also in kinds, with origin 'application': of this row, or of the
-    // administrator's row of the module when there is one (declaredFrom: this row's host), in whose folder it is read.
+    // administrator's row of the module when there is one (readOnHost: this row's host), in whose folder it is read.
     declaredKinds?: DeclaredKind[] | null;
 }
 

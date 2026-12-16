@@ -174,8 +174,8 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="LogSourceOrigin.Administrator"/>, part 2) is the folder on every host of the product, one per module. A
     /// collector's row (<see cref="LogSourceOrigin.Collector"/>, part 4) is the folder a module reported from
     /// <see cref="Host"/>, one per module and host; without a host (the collector has no computer name) it is the folder
-    /// on every host. An administrator's row of a module is the folder read instead of every one its collectors reported, on
-    /// every host; the kinds they declared are read in it.
+    /// on every host. An administrator's row of a module is the folder read instead of every one its collectors reported; the
+    /// kinds they declared are read in it. Which hosts read it: <see cref="OfReportingHosts"/>.
     /// </summary>
     public sealed record LogModuleFolder
     {
@@ -194,6 +194,13 @@ namespace HSMServer.Core.ProductLogs
         // the type has a kind of the same name in the module (ProductLogsService.KindsOfRow).
         public IReadOnlyList<LogDeclaredKind> DeclaredKinds { get; init; } = [];
 
+        // On an administrator's row (#2118, server 3.46.21): it was first entered for a module that reported from named hosts,
+        // so it moves only the place. The hosts that report the module read it, each under the source ids its reported folder
+        // has, so no host reads a file again (ProductLogsService.HostsReading). Decided by the server when the row is added
+        // and kept while it stays; false on a row stored before and on one of a module that had reported nothing, or only for
+        // every host: read on every host, under the ids without a host.
+        public bool OfReportingHosts { get; init; }
+
         public bool IsReported => Origin == LogSourceOrigin.Collector;
 
 
@@ -201,7 +208,7 @@ namespace HSMServer.Core.ProductLogs
         // same row, and changes nothing.
         public bool Equals(LogModuleFolder other) =>
             other is not null && Module == other.Module && Folder == other.Folder && Origin == other.Origin && Host == other.Host &&
-            (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
+            OfReportingHosts == other.OfReportingHosts && (DeclaredKinds ?? []).SequenceEqual(other.DeclaredKinds ?? []);
 
         public override int GetHashCode() => HashCode.Combine(Module, Folder, Origin, Host, (DeclaredKinds ?? []).Count);
     }

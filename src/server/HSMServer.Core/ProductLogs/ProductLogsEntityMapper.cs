@@ -25,6 +25,7 @@ namespace HSMServer.Core.ProductLogs
                 Host = f.Host,
                 Kinds = f.DeclaredKinds is not { Count: > 0 } kinds ? null
                     : [.. kinds.Select(k => new LogDeclaredKindEntity { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
+                OfReportingHosts = f.OfReportingHosts,
             })],
             ModuleContainers = model.ModuleContainers.Count == 0 ? null : [.. model.ModuleContainers.Select(c => new LogModuleContainerEntity
             {
@@ -56,6 +57,7 @@ namespace HSMServer.Core.ProductLogs
                     Host = string.IsNullOrEmpty(f.Host) ? null : f.Host,
                     DeclaredKinds = [.. (f.Kinds ?? []).Where(k => k is not null)
                         .Select(k => new LogDeclaredKind { Name = k.Name, Mask = k.Mask, StartPattern = k.StartPattern, Vrl = k.Vrl })],
+                    OfReportingHosts = f.OfReportingHosts,
                 })],
             ModuleContainers = [.. (entity.ModuleContainers ?? []).Where(c => c is not null).Select(c => new LogModuleContainer
             {

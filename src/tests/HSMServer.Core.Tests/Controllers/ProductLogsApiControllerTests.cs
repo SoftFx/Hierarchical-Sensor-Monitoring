@@ -805,16 +805,24 @@ namespace HSMServer.Core.Tests.Controllers
             foreach (var read in new[] { Assert.IsType<ProductModuleLogsDto>(BodyOf(Controller().GetProductLogModules(product.Id))), tools.GetProductLogModules(product.Id) })
             {
                 var entered = read.Modules.Single(m => m.Origin == "administrator" && m.Module == "Api");
-                Assert.Equal([("info", "type", null, "module:Api/info"), ("counters", "application", "host-a", "module:Api@host-a/counters")],
-                    entered.Kinds.Select(k => (k.Kind, k.Origin, k.DeclaredFrom, k.SourceId)));
+                Assert.Equal([("info", "type", "host-a", "module:Api@host-a/info"), ("counters", "application", "host-a", "module:Api@host-a/counters")],
+                    entered.Kinds.Select(k => (k.Kind, k.Origin, k.ReadOnHost, k.SourceId)));
+                Assert.Equal(["host-a"], entered.ReadOnHosts);
 
                 var hostRow = read.Modules.Single(m => m.Host == "host-a");
                 Assert.Equal(("notSent", 0, "counters"), (hostRow.State, hostRow.Kinds.Count, hostRow.DeclaredKinds.Single().Name));
+                Assert.Null(hostRow.ReadOnHosts);
             }
+
+            // Written over MCP too; a module that reported nothing is read on every host.
+            tools.SetProductLogModules(product.Id, [new LogModuleFolderDto { Module = "Api", Folder = "/opt/api-2" }, new LogModuleFolderDto { Module = "Worker", Folder = "/opt/worker" }]);
+            var both = tools.GetProductLogModules(product.Id).Modules.Where(m => m.Origin == "administrator").ToList();
+            Assert.Equal(["host-a"], both[0].ReadOnHosts);
+            Assert.Null(both[1].ReadOnHosts);
 
             Assert.Equal(200, StatusOf(Controller().SetProductLogModules(product.Id, new SetProductLogModulesRequestDto { Modules = [] })));
             Assert.Equal([("info", null, "module:Api@host-a/info"), ("counters", null, "module:Api@host-a/counters")],
-                tools.GetProductLogModules(product.Id).Modules.Single(m => m.Host == "host-a").Kinds.Select(k => (k.Kind, k.DeclaredFrom, k.SourceId)));
+                tools.GetProductLogModules(product.Id).Modules.Single(m => m.Host == "host-a").Kinds.Select(k => (k.Kind, k.ReadOnHost, k.SourceId)));
         }
 
         // #2118 part 5e: the type's switched-off kinds are read and written with its tree, over REST and MCP alike; a write

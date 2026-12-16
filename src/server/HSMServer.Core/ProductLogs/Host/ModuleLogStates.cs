@@ -37,17 +37,24 @@ namespace HSMServer.Core.ProductLogs.Host
     /// <summary>
     /// A kind a row is read through, with its own state and detail (the worst of what the server and its hosts say of its
     /// source). <see cref="Declared"/>: the module declared it through its collector (#2118 part 5c); otherwise it is a kind
-    /// of the type's tree. <see cref="DeclaredFrom"/>: in a folder an administrator entered, the host a declared kind was
-    /// declared from, which alone reads it; null when every host does, and on a collector's row (the row names its host).
+    /// of the type's tree. <see cref="ReadOnHost"/>: in a folder an administrator entered, the host that alone reads it (a
+    /// declared kind's, or a type's kind's where the module's reporting hosts read the folder,
+    /// <see cref="ProductLogsService.HostsReading"/>); null when every host does, and on a collector's row (the row names its host).
     /// </summary>
     /// <see cref="Note"/>: what the server says of the kind whatever its state, such as a container category's start pattern
     /// that is not applied yet (#2118, server 3.46.19); null when nothing.
     public sealed record ModuleKindState(string Kind, string SourceId, string ComponentId, string Skipped, IReadOnlyList<ModuleKindHostState> Hosts,
         bool Declared = false, ModuleLogState State = ModuleLogState.Read, string Detail = null, string Note = null,
-        string DeclaredFrom = null);
+        string ReadOnHost = null);
 
 
-    public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds);
+    /// <summary>
+    /// The state of a row of the module table. <see cref="ReadOnHosts"/>: on an administrator's row, the hosts that alone read
+    /// its folder (<see cref="ProductLogsService.HostsReading"/>); null when every host does, and on a collector's row (the
+    /// row names its host).
+    /// </summary>
+    public sealed record ModuleFolderState(LogModuleFolder Row, ModuleLogState State, string Detail, IReadOnlyList<ModuleKindState> Kinds,
+        IReadOnlyList<string> ReadOnHosts = null);
 
 
     /// <summary>
@@ -145,7 +152,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (ProductLogsService.IsOverridden(model, row))
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NotSent,
-                        "An administrator set this module's folder: that folder is read on every host instead of the one reported, through the type's kinds and those the module declared.", []));
+                        "An administrator set this module's folder: that folder is read instead of the one reported, through the type's kinds and those the module declared.", []));
                     continue;
                 }
 
@@ -157,12 +164,14 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
                 }
 
+                var readOnHosts = row.IsReported ? null : ProductLogsService.HostsReading(model, row);
+
                 if (kinds.Count == 0)
                 {
                     result.Add(new ModuleFolderState(row, ModuleLogState.NoKinds,
                         (row.IsReported ? row.DeclaredKinds ?? [] : model.ModuleFolders.Where(r => r.Module == row.Module).SelectMany(r => r.DeclaredKinds ?? []).ToList()).Count > 0
                             ? "The product type names no kind of this module and switched off the kinds the module declared: it is not read."
-                            : "The product type names no kind of this module and the module declared none: it is not read.", []));
+                            : "The product type names no kind of this module and the module declared none: it is not read.", [], readOnHosts));
                     continue;
                 }
 
@@ -171,15 +180,30 @@ namespace HSMServer.Core.ProductLogs.Host
                 var states = new List<ModuleKindState>();
                 var worst = ModuleLogState.Read;
                 string detail = null;
+                var read = 0;
 
                 foreach (var kind in kinds)
                 {
                     var kindWorst = ModuleLogState.Read;
                     string kindDetail = null;
 
-                    // In an entered folder, the host a kind was declared from: several may declare one of the same name.
-                    var declaredFrom = row.IsReported ? null : kind.Host;
-                    var named = declaredFrom is null ? kind.Name : $"{kind.Name} (declared from {declaredFrom})";
+                    // In an entered folder, the host that alone reads a kind: several may read one of the same name there.
+                    var readOnHost = row.IsReported ? null : kind.Host;
+                    var named = readOnHost is null ? kind.Name : $"{kind.Name} ({(kind.Declared ? "declared from" : "on")} {readOnHost})";
+
+                    // A declared kind in the conventional folder an administrator entered is left unread on purpose: its line
+                    // says so, and the row keeps the state of the kinds that are read there.
+                    if (!row.IsReported && kind.Declared && ConventionalFolder.Overlaps(row.Folder))
+                    {
+                        var unreadId = LogSource.ModuleSourceId(row.Module, kind.Name, kind.Host);
+                        var unread = composition?.Sources.FirstOrDefault(s => s.ModuleFolder && s.SourceId == unreadId);
+
+                        states.Add(new ModuleKindState(kind.Name, unreadId, unread?.ComponentId, unread?.Skipped, [], true, ModuleLogState.NotSent,
+                            ConventionalFolder.DeclaredNotRead, ReadOnHost: readOnHost));
+                        continue;
+                    }
+
+                    read++;
 
                     // The kind's own state, and the row's: the worst of its kinds.
                     void Note(ModuleLogState state, string text)
@@ -266,10 +290,14 @@ namespace HSMServer.Core.ProductLogs.Host
                     if (entry is { Included: true } && reports.Count == 0)
                         Note(ModuleLogState.Waiting, $"{named}: no host reports it yet.");
 
-                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, kind.Declared, kindWorst, kindDetail, DeclaredFrom: declaredFrom));
+                    states.Add(new ModuleKindState(kind.Name, sourceId, entry?.ComponentId, entry?.Skipped, reports, kind.Declared, kindWorst, kindDetail, ReadOnHost: readOnHost));
                 }
 
-                result.Add(new ModuleFolderState(row, worst, detail, states));
+                // Nothing but kinds left unread on purpose: so is the folder.
+                if (read == 0)
+                    (worst, detail) = (ModuleLogState.NotSent, ConventionalFolder.DeclaredNotRead);
+
+                result.Add(new ModuleFolderState(row, worst, detail, states, readOnHosts));
             }
 
             return result;

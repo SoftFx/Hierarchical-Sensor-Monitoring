@@ -610,7 +610,9 @@ namespace HSMServer.Core.ProductLogs
         /// time the product first listed its name (<see cref="LogModuleContainer.EnteredAt"/>; switching to or from a prefix
         /// alone keeps it); a name added or changed is entered now. From server 3.46.19 they are read through the container
         /// category of their module in the product's type (<see cref="ModuleContainerSources"/>), and count toward the cap of
-        /// module sources as the administrator's rows do.
+        /// module sources as the administrator's rows do. A row added for a module that reports from named hosts is read by
+        /// those hosts, under the source ids their reported folders have (<see cref="LogModuleFolder.OfReportingHosts"/>); the
+        /// server decides it when the row is added, and a row the product had already keeps what it was.
         /// </summary>
         public ProductLogsResult<ProductLogsView> SetModuleFolders(Guid productId, IReadOnlyList<LogModuleFolder> rows, InitiatorInfo initiator,
             long? expectedRevision = null, IReadOnlyList<LogModuleContainer> containers = null)
@@ -636,6 +638,12 @@ namespace HSMServer.Core.ProductLogs
 
                 // The rows the collectors reported (part 4) are theirs: kept as they are, after the administrator's.
                 var reported = current.ModuleFolders.Where(row => row.IsReported).ToList();
+                normalized = [.. normalized.Select(row => row with
+                {
+                    OfReportingHosts = current.ModuleFolders.FirstOrDefault(r => !r.IsReported && r.Module == row.Module) is { } entered
+                        ? entered.OfReportingHosts
+                        : reported.Any(r => r.Module == row.Module && r.Host is not null && !Host.ConventionalFolder.IsRefused(r)),
+                })];
                 var before = current.ModuleFolders.Where(row => !row.IsReported).Select(Describe).ToList();
                 var after = normalized.Select(Describe).ToList();
                 var changes = before.Except(after, StringComparer.Ordinal).Select(r => new JournalAppender.Change("Module folder", r, ""))
@@ -2223,12 +2231,10 @@ namespace HSMServer.Core.ProductLogs
                         yield return source;
                 }
 
-                // Where the row's kinds are read: in its folder, or in the one an administrator entered for the module, which
-                // its declared kinds alone add to (the type's kinds are the entered row's).
+                // Where the row's kinds are read: in its folder, or in the one an administrator entered for the module.
                 var place = EnteredFolderOf(model, row) ?? row;
-                var kinds = place == row ? KindsOfRow(model, type, row).Where(k => row.IsReported || !k.Declared) : DeclaredKindsRead(type, row);
 
-                foreach (var kind in kinds)
+                foreach (var kind in KindsReadFor(model, type, row))
                 {
                     // A declared kind has the id a type's kind of its name would have: none collides, since the type's
                     // kind wins by name, and the hosts keep their read positions when the type takes a kind over. The id
@@ -2373,11 +2379,33 @@ namespace HSMServer.Core.ProductLogs
 
         // The rows of the module table that are read. An administrator's row of a module moves the place (owner decision
         // 2026-12-16): the folders its collectors reported are not read, and the kinds they declared are read in the entered
-        // one (EnteredFolderOf); a module that reports per host is read through those rows only (part 4). A refused row
-        // (ConventionalFolder) is read by nobody, so its declared kinds move nowhere either: as it sets nothing aside, they
-        // would be read beside those of the module's row for every host.
+        // one (EnteredFolderOf); a module that reports per host is read through those rows only (part 4).
         private static IEnumerable<LogModuleFolder> RowsRead(ProductLogs model) =>
-            model.ModuleFolders.Where(row => !IsSetAsideForHosts(model, row) && !(IsOverridden(model, row) && Host.ConventionalFolder.IsRefused(row)));
+            model.ModuleFolders.Where(row => !IsSetAsideForHosts(model, row));
+
+        // A refused row (ConventionalFolder) is read by nobody, so its declared kinds do not move to an entered folder either:
+        // as it sets nothing aside, they would be read beside those of the module's row for every host.
+        private static bool DeclaresNothingThere(ProductLogs model, LogModuleFolder row) => IsOverridden(model, row) && Host.ConventionalFolder.IsRefused(row);
+
+        /// <summary>
+        /// The hosts that alone read the folder of <paramref name="row"/>, in the table's order, or null when every host does
+        /// (#2118). A collector's row: the host it was reported from. An administrator's row entered for a module that
+        /// reported from named hosts (<see cref="LogModuleFolder.OfReportingHosts"/>, server 3.46.21): every host with a
+        /// reported row of the module, one that reported later and one whose report is refused (its folder, not this one)
+        /// included; with no such row left, every host, as any other administrator's row.
+        /// </summary>
+        public static IReadOnlyList<string> HostsReading(ProductLogs model, LogModuleFolder row)
+        {
+            if (row.IsReported)
+                return row.Host is null ? null : [row.Host];
+
+            if (!row.OfReportingHosts)
+                return null;
+
+            var hosts = model.ModuleFolders.Where(r => r.IsReported && r.Module == row.Module && r.Host is not null).Select(r => r.Host).ToList();
+
+            return hosts.Count > 0 ? hosts : null;
+        }
 
         /// <summary>
         /// The collectors' rows whose declared kinds are read in the folder an administrator entered for their module (#2118,
@@ -2385,7 +2413,7 @@ namespace HSMServer.Core.ProductLogs
         /// every host on every host unless it is set aside (<see cref="IsSetAsideForHosts"/>).
         /// </summary>
         private static IEnumerable<LogModuleFolder> DeclaringRows(ProductLogs model, LogModuleFolder entered) =>
-            RowsRead(model).Where(row => row.IsReported && row.Module == entered.Module);
+            RowsRead(model).Where(row => row.IsReported && row.Module == entered.Module && !DeclaresNothingThere(model, row));
 
         // Whether the product's module table is read with this type: with its type, or with none when the product has none
         // (part 5c: its modules' declared kinds are read). A product whose type cannot be read reads nothing of it.
@@ -2398,7 +2426,8 @@ namespace HSMServer.Core.ProductLogs
         /// for in the module (names compared ordinally): a type's kind of the same module and kind name wins over the declared
         /// one (the implicit override). A declared kind the type switched off (part 5e) is not read either. A reported row
         /// has the kinds declared with it; an administrator's row those of every collector's row of the module
-        /// that would be read without it, each for the host it was declared from (<see cref="ModuleRowKind.Host"/>).
+        /// that would be read without it, each for the host it was declared from (<see cref="ModuleRowKind.Host"/>). Where
+        /// named hosts alone read the folder (<see cref="HostsReading"/>), the type's kinds are there once per host.
         /// Whether a reported row is read at all (an administrator's row of its module, the set-aside rule) is not decided here.
         /// </summary>
         public static IReadOnlyList<ModuleRowKind> KindsOfRow(ProductLogs model, LogProductType type, LogModuleFolder row)
@@ -2406,18 +2435,36 @@ namespace HSMServer.Core.ProductLogs
             if (row is null || !ReadsModules(model, type))
                 return [];
 
-            // A container category reads the module's containers, never its folder (#2118, server 3.46.18).
-            var typeKinds = type?.Modules.FirstOrDefault(m => m.Name == row.Module)?.Kinds ?? [];
-            var kinds = typeKinds
-                .Where(k => !k.ReadsContainer)
-                .Select(k => new ModuleRowKind(k.Name, k.Mask, k.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == k.Parsing), false, row.Host))
-                .ToList();
+            var kinds = (HostsReading(model, row) ?? [null]).SelectMany(host => TypeKindsRead(type, row.Module, host)).ToList();
 
             foreach (var declaring in row.IsReported ? [row] : DeclaringRows(model, row))
                 kinds.AddRange(DeclaredKindsRead(type, declaring));
 
             return kinds;
         }
+
+        // The kinds whose sources stand at the row's place in the enumeration (AllModuleSources). The sources one host reads
+        // in an entered folder stand where its reported row does, as they do without the entered one: so Change and Reset of
+        // a folder keep the sources, their order and what the cap cuts.
+        private static IEnumerable<ModuleRowKind> KindsReadFor(ProductLogs model, LogProductType type, LogModuleFolder row)
+        {
+            if (!row.IsReported)
+                return HostsReading(model, row) is null ? TypeKindsRead(type, row.Module, null) : [];
+
+            if (EnteredFolderOf(model, row) is not { } entered)
+                return KindsOfRow(model, type, row);
+
+            var ofType = row.Host is not null && HostsReading(model, entered) is not null ? TypeKindsRead(type, row.Module, row.Host) : [];
+
+            return DeclaresNothingThere(model, row) ? ofType : ofType.Concat(DeclaredKindsRead(type, row));
+        }
+
+        // The type's kinds of a module that read its folder, for the host (null: every host). A container category reads the
+        // module's containers, never its folder (#2118, server 3.46.18).
+        private static IEnumerable<ModuleRowKind> TypeKindsRead(LogProductType type, string module, string host) =>
+            (type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds ?? [])
+                .Where(k => !k.ReadsContainer)
+                .Select(k => new ModuleRowKind(k.Name, k.Mask, k.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == k.Parsing), false, host));
 
         // The kinds declared with a collector's row that are read: not overridden by the type's, nor switched off on it.
         private static IEnumerable<ModuleRowKind> DeclaredKindsRead(LogProductType type, LogModuleFolder row) =>
@@ -2439,7 +2486,7 @@ namespace HSMServer.Core.ProductLogs
         // where it was. At most MaxDeclaredKinds per product, well under the configuration's MaxKnownSources.
         private static IEnumerable<string> SwitchedOffDeclaredSourceIds(ProductLogs model, LogProductType type)
         {
-            foreach (var row in RowsRead(model).Where(r => r.IsReported))
+            foreach (var row in RowsRead(model).Where(r => r.IsReported && !DeclaresNothingThere(model, r)))
                 foreach (var declared in row.DeclaredKinds ?? [])
                     if (IsDeclaredKindSwitchedOff(type, row.Module, declared.Name))
                         yield return LogSource.ModuleSourceId(row.Module, declared.Name, row.Host);
@@ -2461,7 +2508,7 @@ namespace HSMServer.Core.ProductLogs
 
         /// <summary>
         /// Whether the folder of a collector's row is not read because an administrator entered one for its module (#2118,
-        /// part 4). The kinds declared with the row are read in the entered folder.
+        /// part 4). The row's kinds are read in the entered folder (<see cref="HostsReading"/>).
         /// </summary>
         public static bool IsOverridden(ProductLogs model, LogModuleFolder row) => EnteredFolderOf(model, row) is not null;
 

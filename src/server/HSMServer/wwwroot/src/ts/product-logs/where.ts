@@ -82,7 +82,7 @@ export function defaultMark(typeName: string | null, text?: string): HTMLElement
 
 // "Entered here": the product's own entry is read.
 export function hereMark(text: string = 'Entered here', title?: string): HTMLElement {
-    return el('span', { className: 'pl-src pl-src-here', text, attrs: { title: title ?? 'Entered on this product: read on every host of the product.' } });
+    return el('span', { className: 'pl-src pl-src-here', text, attrs: { title: title ?? 'Entered on this product.' } });
 }
 
 // "Reported by the module": the folder its collector reported is read (read-only here).

@@ -16,7 +16,7 @@ namespace HSMServer.Core.Tests.ProductLogs
     /// parsing, the folder sources composed from them (marked logFilesOnly), each parsing as a program of its own in its kind's file, the
     /// checks the agents mirror and the state of a row.
     /// </summary>
-    public sealed class ModuleFolderPathTests
+    public sealed partial class ModuleFolderPathTests
     {
         // Vector compiles VRL strictly (a fallible call must be handled); the server checks the deny-list only, so a VRL that
         // does not compile is refused by `vector validate` on the host.
@@ -869,7 +869,7 @@ namespace HSMServer.Core.Tests.ProductLogs
 
         private static LogModuleFolder Entered(string module, string folder) => new() { Module = module, Folder = folder };
 
-        // The folder is the administrator's on every host; each host reads the type's kinds there under the ids of an entered
+        // A row without the mark of reporting hosts (stored before it). The folder is the administrator's on every host; each host reads the type's kinds there under the ids of an entered
         // folder and the kinds declared from it, under the ids they have in the reported folder: two hosts with different
         // declarations never mix, and nothing is read in the reported folders.
         [Fact]
@@ -949,19 +949,6 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(["module:Api/counters"], Declared(With(everyHost, perHost with { Folder = "/var/log/hsm" }), type));
         }
 
-        // The conventional folder is refused to a collector's report, not to an administrator: entered by hand, it is read
-        // through the declared kinds as through the type's.
-        [Fact]
-        public void ADeclaredKind_InAConventionalFolderAnAdministratorEntered_IsRead()
-        {
-            var product = ProductWith() with { ModuleFolders = [Entered("Api", "/var/log/hsm/api"), Declaring(Reported("Api", "/var/log/api", "host-a"), EventKind)] };
-
-            var composition = HostConfigurationComposerTests.Compose(InputWith(TypeWithTree(), product));
-
-            Source(composition, "module:Api@host-a/event", out var entry);
-            Assert.True(entry.Included, entry.Skipped);
-        }
-
         // Under the cap the declared kinds of an entered folder are cut after everything an administrator entered, and the
         // entered row says they are not sent, naming the host.
         [Fact]
@@ -1011,12 +998,12 @@ namespace HSMServer.Core.Tests.ProductLogs
             [
                 ("info", false, null, ModuleLogState.Read), ("errors", false, null, ModuleLogState.Read),
                 ("event", true, "host-a", ModuleLogState.Read), ("event", true, "host-b", ModuleLogState.NotAllowed),
-            ], states[0].Kinds.Select(k => (k.Kind, k.Declared, k.DeclaredFrom, k.State)));
+            ], states[0].Kinds.Select(k => (k.Kind, k.Declared, k.ReadOnHost, k.State)));
             Assert.Equal(ModuleLogState.NotAllowed, states[0].State);
             Assert.Contains("/opt/api", states[0].Detail);
 
             // A module the type names no kind for is read through what it declared; one that declared nothing is not read.
-            Assert.Equal(("event", (string)null, ModuleLogState.Waiting), (states[1].Kinds.Single().Kind, states[1].Kinds.Single().DeclaredFrom, states[1].State));
+            Assert.Equal(("event", (string)null, ModuleLogState.Waiting), (states[1].Kinds.Single().Kind, states[1].Kinds.Single().ReadOnHost, states[1].State));
             Assert.Equal(ModuleLogState.NoKinds, states[2].State);
 
             Assert.All(states.Skip(3), s => Assert.Equal((ModuleLogState.NotSent, 0), (s.State, s.Kinds.Count)));

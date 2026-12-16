@@ -112,6 +112,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // The kinds the module declared with its report (#2118 part 5a); null when it declared none, so a row without them
         // is stored as before. A server before it ignores the field and drops it at its next write of the row.
         public List<LogDeclaredKindEntity> Kinds { get; set; }
+
+        // An administrator's row that took the place of folders named hosts had reported (#2118, server 3.46.21): those hosts
+        // read it, under their own source ids. Not written while false, so every other row is stored byte for byte as
+        // before; a server before it ignores the field and drops it at its next write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool OfReportingHosts { get; set; }
     }
 
 
