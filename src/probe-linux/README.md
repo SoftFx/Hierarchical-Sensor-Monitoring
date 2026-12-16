@@ -1158,12 +1158,18 @@ defence is its input.
   `includeImages` or `includeLabels` takes none. A source whose own `excludeContainers` cuts into
   those names (`app-` but `app-worker-x` against `app-worker-`) yields them all instead, convention
   or not, and the other source reads all of them; when the other does not read them whole either,
-  both read them, as before. Then, within each product, a source's `leaveOut` (the containers a
+  both read them. Then, within each product, a source's `leaveOut` (the containers a
   module source of the same product reads) is applied only while that module source is applied on
-  the host (not refused by the policy or by Vector). No container is read twice that one source could
-  read whole, and none is left unread. The probe posts the state of each other product's
-  `docker_logs` source too (`Product logs/Sources/<tag>-src-*`). A host with one product is unchanged
-  but for its `leaveOut`. Not covered: two conventions, folders and journal units.
+  the host (not refused by the policy or by Vector). **A container is read twice rather than by
+  nobody**, and the sources then say `read twice` with the other product and the reason: two
+  conventions that name one container, a narrowed source, more than 256 exact names to leave out, a
+  source whose new file Vector refuses while it keeps the one before. The probe posts the state of
+  each other product's `docker_logs` source too (`Product logs/Sources/<tag>-src-*`), after the own
+  product's; at most 100 sources have a sensor, and the ones left out are named in the probe's log
+  and in the comment of `Product logs/Configuration`. A host with one product is unchanged but for
+  its `leaveOut`. Not covered: folders and journal units. The server and the agent may be upgraded in
+  either order; a server before 3.46.21 does not say when a container was listed, so a container of
+  two products may then be read twice, and says so.
 - **Input**: `/var/lib/hsm-linux-probe/product-logs/host-configuration.json` — the version, files of
   a **structured** description of Vector's work (`{name, version, spec}`; the spec's schema is in
   [the feature doc](../../aicontext/features/integrations/linux-probe/feature.md)), and the log
@@ -1267,7 +1273,7 @@ defence is its input.
 | `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Host` | String | this host's name, as its log lines carry it in `host` (0.18.16, #2118): the server shows it as the host that ships the product's logs, the probe having no computer name in its path by default; no value when the name is empty or cannot be read |
-| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `not applied`, `error`; the file or reason in the comment |
+| `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `read twice` (0.18.18: containers another source reads too), `not applied`, `error`; the file, container or reason in the comment; at most 100 sources, the own product's first |
 
 A missing or stale status (older than 90 s) posts nothing but `Host`, so `Vector running` turns to Timeout.
 
