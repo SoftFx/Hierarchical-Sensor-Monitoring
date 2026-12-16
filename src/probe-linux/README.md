@@ -1172,8 +1172,10 @@ defence is its input.
   the staging copy, with a cleared environment, as `hsm-vector-validate` (a user of its own in
   Vector's group, so the running Vector has no process of its uid to reach), killed after 60 s; a refused file
   keeps the last good one and is reported with its version and Vector's error lines only, with
-  anything Vector quoted (VRL, file contents) cut out. A file in effect that the policy no longer
-  allows stops Vector and is removed. One refused source does not stop the others: inputs that name
+  anything Vector quoted (VRL, file contents) cut out. All changes are tried at once first, and one by
+  one only when that is refused. A file in effect that the policy no longer
+  allows stops Vector and is removed, with the inputs that named it, and Vector starts again with the
+  rest. One refused source does not stop the others: inputs that name
   nothing in effect are taken out of the shared pipeline (and a component left with no input with
   them) before validate, the rest is applied, and the problem sensor says what was taken out; a file
   left with nothing to run is refused and removed. The write logins go to `/var/lib/hsm-vector/shared/secrets.json`
@@ -1253,7 +1255,7 @@ defence is its input.
 | `…/Undelivered bytes` | Int, bytes | complete lines Vector has not had acknowledged (its read position moves on the store's 2xx only); saturates at 2 GiB; Error with `survey incomplete, counts only the files it could see: …` while the survey cannot see every file |
 | `…/Oldest undelivered` | Int, seconds | how long the oldest of them has waited; alert above 3600 s, hourly; Error like `Undelivered bytes` |
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
-| `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included), except the internal metrics the base file's own filter `hsm_metric_series` drops |
+| `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included, and the lines of containers skipped on purpose because only the start of their name matches), except the internal metrics the base file's own filter `hsm_metric_series` drops |
 | `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
 | `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |

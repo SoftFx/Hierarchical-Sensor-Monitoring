@@ -528,7 +528,7 @@ before it is listed and each file before it is opened, and only a regular file i
 folder or blocks on a FIFO or a device; the first thing not trusted ends the check. A trusted folder is validated with the set
 the apply would reach (`--config-dir local`; with no file in it, no validate): the folder is blamed
 only when that set validates without it and fails with it, so a local sink reading a source HSM sends
-in the same configuration is not held, and when HSM's own set fails (new logins that break it) the
+in the same configuration is not held, and when HSM's own set fails without it the
 folder is not judged that pass. When the folder is what fails (not trusted, or the set without it
 validates), nothing is changed: no
 file written, no reload, no restart, so Vector keeps running its last good configuration (it refuses
@@ -629,14 +629,19 @@ Modules:
   Vector's error lines (`x …`, `error[E…]`), every quoted text in them replaced by `…` unless it is
   a plain lower-case name, at most six lines and 600 characters, secret values redacted: Vector
   echoes refused VRL and the content of files it was made to read. A file in effect that the
-  policy no longer allows (`schema::check_rendered`) stops Vector and is removed.
+  policy no longer allows (`schema::check_rendered`) stops Vector and is removed; since 0.18.18 the
+  inputs of the files left that named something of it go too (`prune`), before any change is tried, so
+  Vector starts again with whatever is still allowed, for every product, and a set an earlier helper
+  left broken on disk is mended.
   *One refused source does not stop the others* (`prune`): the server sends one file per source and
   one shared `pipeline.json` whose first transform reads every source's stamp. Before validate, every
   input that names nothing in the set aimed at (a source refused by the schema or policy, one the
   server no longer sends, a typo) is taken out of the component reading it; a transform or sink left
   with no input goes too, and so on to a fixpoint. The outputs counted are a component's id,
   `<route>.<output>`, `<route>._unmatched` unless `rerouteUnmatched: false`, and `<remap>.dropped`
-  with `rerouteDropped: true`. Then every change is tried on top of the set in effect as before; if
+  with `rerouteDropped: true`. Then all the changes are tried at once on top of the set in effect
+  (0.18.18: products removed together while another drops a source each need the others gone), and
+  one by one only when that is refused; if
   Vector refuses a file, the refused files that no other refused file reads from are taken as the
   cause, leave the set aimed at (their last good version, if any, stays in it), and the rest is pruned
   and tried again (rounds, at most one per file). The report carries `pruned` (file → "'<id>' no
@@ -678,11 +683,27 @@ Modules:
   `chmod` of `config` made Vector reload; with a broken `local` file that reload was refused, and the
   next apply took the refusal for its own, CI run 48289393927).
   `applied.json` records what is in effect, with the spec of each file (0.18.18); an incomplete apply
-  is retried every 5 min. Since 0.18.18 files that are no longer sent go together when they can
-  (two products removed at once), a handover that is missing or unreadable when the helper starts
-  leaves what `applied.json` says is in effect (the own product's and the others'), and a product
-  left out for a moment, while the helper looks for the one Vector does not run with, keeps its
-  read positions.
+  is retried every 5 min. Since 0.18.18:
+  - *Logins that go* stay until the last file in effect that names them is gone: a file refused in the
+    pass that changes its product's logins keeps its last good version and the logins of that version,
+    and every other product's change is applied. A file that names a login not sent is refused alone
+    (`it names the login '<key>', not sent`); before, the logins of the whole host were refused.
+  - *A handover that is missing or unreadable when the helper starts* (the own product's missing, or
+    the others' unreadable) changes nothing of those products: each file in effect stays as it is,
+    also when `applied.json` is of an agent before 0.18.18 and holds no specs. Until the handover is
+    back their sources leave no container to another product's, are not listed as `Sources/<id>`, and
+    their files are not deleted. A narrowed policy still takes what it no longer allows. A missing file
+    of the *others'* means there are none, so theirs go, as before.
+  - *What counts as a product's last good configuration* (the one it goes back to when Vector refuses
+    the next) is one all of whose files Vector ran with: not one the `local` folder held, nor one the
+    policy or Vector refused a file of.
+  - *A Vector that does not come up at a start* goes back to the files in effect before, as it
+    does after a restart; with none before, it stops and the files that never ran go, so the other
+    products start without them. Not covered: an own configuration that validates but that
+    Vector exits with, when nothing ran before it: the other products wait for it to be fixed.
+  - A product left out for a moment, while the helper looks for the one Vector does not run with,
+    keeps its read positions.
+
   **Read positions of a source that is gone** (#2102, since 0.18.3; `apply::remove_stale_checkpoints`):
   after an apply that Vector runs (started, reloaded, restarted, stopped or unchanged; never after
   a rollback or a failure), every folder `data/src-<id>` whose source is neither in effect, nor in the
@@ -822,7 +843,8 @@ Modules:
   are not component errors), discarded events (every `component_discarded_events_total` but that
   of the base file's metric filter `hsm_metric_series`, `metrics::METRIC_FILTER_ID`, which drops
   every internal metric the helper does not read — about 10 000 a minute on a field host, no line
-  lost; a class route's unmatched lines, dropped on purpose too, still count), lag (bytes of complete unread lines, age of the oldest
+  lost; a class route's unmatched lines, dropped on purpose too, still count, and so do the lines of
+  a container skipped on purpose because only the start of its name matches), lag (bytes of complete unread lines, age of the oldest
   since it was first seen behind; `lag.incomplete`, the first survey doubt and how many more, when
   the survey could not see every file — the two numbers then count only what it saw), configuration
   version/complete/problem, per-source state, the undelivered files deleted. Problems: a survey
@@ -970,7 +992,9 @@ Modules:
   at `i32::MAX`), `Oldest undelivered` (Int s, Instant alert > 3600 hourly, warning icon; both Error
   with `survey incomplete, counts only the files it could see: …` in the comment while
   `lag.incomplete` is set — field test 2026-12-07: a survey with only doubts posted a confident 0),
-  `Errors` and `Discarded events` (per-minute deltas; none after a helper restart), `Undelivered
+  `Errors` and `Discarded events` (per-minute deltas; none after a helper restart; `Discarded events`
+  also counts the lines of containers skipped on purpose because only the start of their name
+  matches), `Undelivered
   files deleted` (since 0.18.0: Int delta like `Errors`, Error with the last file in the comment
   when above 0, Instant alert > 0 hourly, error icon), `Not read` (since 0.18.4, #2101: Int, how
   many sources and held containers Vector does not read now, status Ok, the comment `<source>:
