@@ -53,8 +53,8 @@ export interface SourceCardOptions {
     // The key of the source in the write, for the field errors of a refused one: "sources[<index>]".
     errorKey: string;
     ownerLabel: string;
+    // The state and its detail, kept up to date by the page.
     state: HTMLElement;
-    stateDetail: string | null;
     // A note under the fields (for a product without a type: parsing is set on a type).
     note: HTMLElement | null;
     onChange: (titleChanged: boolean) => void;
@@ -87,10 +87,10 @@ export function sourceCard(options: SourceCardOptions): HTMLElement {
     renderTitle();
 
     const module = input(source.module ?? '', `${errorKey}.module`, 'Module', { placeholder: 'journal' });
-    module.addEventListener('input', () => { source.module = module.value; renderTitle(); options.onChange(true); });
+    module.addEventListener('input', () => { source.module = module.value.trim(); renderTitle(); options.onChange(true); });
 
     const kind = input(source.logKind ?? '', `${errorKey}.logKind`, 'Category (kind)', { placeholder: 'system', title: 'The value of the field kind of its lines.' });
-    kind.addEventListener('input', () => { source.logKind = kind.value; renderTitle(); options.onChange(true); });
+    kind.addEventListener('input', () => { source.logKind = kind.value.trim(); renderTitle(); options.onChange(true); });
 
     const reads = el('div', { className: 'row g-2 mt-0', attrs: { 'data-pl-own-reads': source.kind } });
 
@@ -146,8 +146,7 @@ export function sourceCard(options: SourceCardOptions): HTMLElement {
         el('div', { className: 'row g-2 mt-0' }, field('Reads', kindControl), field('Set on', el('div', { className: 'pl-readonly', text: options.ownerLabel, attrs: { 'aria-readonly': 'true' } }))),
         reads,
         el('hr', { className: 'my-3' }),
-        el('div', { className: 'd-flex align-items-baseline gap-2 mb-1', attrs: { 'data-pl-own-state': '' } }, el('span', { className: 'pl-label mb-0', text: 'State' }), options.state),
-        options.stateDetail ? el('div', { className: 'pl-muted pl-small text-break mb-2', text: options.stateDetail }) : null,
+        options.state,
         options.note,
         el('div', { className: 'text-end mt-1' },
             el('button', { className: 'btn btn-link btn-sm p-0 text-danger pl-small-link', text: 'Remove the category', attrs: { type: 'button', 'data-pl-own-remove': '' } })));

@@ -132,7 +132,7 @@ test.describe('Product logs page: the sources of a type on "Logs of a type"', ()
     // "State of" is the same with the group gone: the product's hosts still answer (no move notice: it has no own sources).
     await expect(page.locator('#plKindMoveNotice')).toBeHidden();
 
-    // Both links to Advanced settings leave the page: with unsaved changes each asks first, and a "no" keeps them.
+    // Both links to Advanced settings leave the page: with unsaved changes the browser asks first, and a "no" keeps them.
     await page.locator('#plKindAddModuleToggle').click();
     await page.locator('#plKindNewModule').fill('draft');
     await page.locator('#plKindNewModule').press('Enter');
@@ -141,10 +141,10 @@ test.describe('Product logs page: the sources of a type on "Logs of a type"', ()
 
     for (const leave of [link, page.locator('#plKindAdvanced')]) {
       let asked = '';
-      page.once('dialog', dialog => { asked = dialog.message(); void dialog.dismiss(); });
+      page.once('dialog', dialog => { asked = dialog.type(); void dialog.dismiss(); });
       await leave.click();
+      await expect.poll(() => asked).toBe('beforeunload');
       await expect(page.locator('#plKindModules > li[data-pl-module="draft"]')).toBeVisible();
-      expect(asked).toBe('The open type has unsaved changes. Leaving drops them. Go on?');
     }
 
     page.once('dialog', dialog => void dialog.accept());

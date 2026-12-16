@@ -47,6 +47,8 @@
         @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. Laid out as the
            owner's prototype of 2026-12-08: a header line with the product (or type) chosen in place, a short line, and cards. *@
         <div class="tab-pane fade @(Model.Tab == "modules" ? "show active" : null)" id="pl-pane-modules" role="tabpanel" aria-labelledby="pl-tab-modules">
+            <fieldset id="plModTab" class="pl-tab">
+            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
             <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
                 <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
                     <select id="plModProductSelect" class="form-select form-select-sm pl-head-select" aria-label="Product"></select>
@@ -69,6 +71,9 @@
             <p class="pl-lead">Where each module keeps its logs on the product's hosts: its root folder, its containers, or both. What each module's logs are and how they are parsed is set on the product type; its file masks are relative to the module's root folder.</p>
 
             <p id="plModEmpty" class="text-body-secondary">Choose a product.</p>
+
+            @* What of the chosen product could not be read, with Retry: nothing else of it is shown then. *@
+            <div id="plModFailed" class="alert alert-danger d-none" role="alert"></div>
 
             <div id="plMod" class="d-none">
                 <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
@@ -128,9 +133,12 @@
                     </details>
                 </div>
             </div>
+            </fieldset>
         </div>
 
         <div class="tab-pane fade @(Model.Tab == "kinds" ? "show active" : null)" id="pl-pane-kinds" role="tabpanel" aria-labelledby="pl-tab-kinds">
+            <fieldset id="plKindTab" class="pl-tab">
+            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
             <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
                 <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
                     <select id="plKindTypeSelect" class="form-select form-select-sm pl-head-select" aria-label="Product type"></select>
@@ -163,6 +171,7 @@
             </div>
 
             <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
+            <div id="plKindFailed" class="alert alert-danger d-none" role="alert"></div>
             <p id="plKindNoType" class="text-body-secondary">Choose a product type, or a product without a type.</p>
             @* A product with a type has no sources of its own (#2118, owner 2026-12-13): one that still has some is told so here. *@
             <div id="plKindMoveNotice" class="alert alert-warning d-none" role="status">
@@ -302,6 +311,7 @@
                     </div>
                 </div>
             </div>
+            </fieldset>
         </div>
 
         <div class="tab-pane fade @(Model.Tab == "products" ? "show active" : null)" id="pl-pane-products" role="tabpanel" aria-labelledby="pl-tab-products">

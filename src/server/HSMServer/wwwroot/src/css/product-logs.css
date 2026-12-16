@@ -2,6 +2,31 @@
    one short line, and cards of the same quiet style (Bootstrap's own variables, so they follow its colour modes).
    Sizes are in px, as the prototype's: the site's root font is 14px, so rem sizes came out smaller than drawn. */
 
+/* A tab at work (oneAtATime, dom.ts): its fieldset is disabled until the answer is shown, its links with it, and says so. */
+#productLogsPage .pl-tab {
+    position: relative;
+}
+
+#productLogsPage .pl-busy {
+    display: none;
+    position: sticky;
+    top: 8px;
+    z-index: 3;
+    float: right;
+    font-size: 13px;
+    color: var(--bs-secondary-color);
+    background-color: var(--bs-body-bg);
+    padding: 2px 8px;
+}
+
+#productLogsPage .pl-tab:disabled > .pl-busy {
+    display: inline-block;
+}
+
+#productLogsPage .pl-tab:disabled a {
+    pointer-events: none;
+}
+
 /* The header line: the product or type chosen in place, as its title (16px, medium), then " / Logs" muted. */
 #productLogsPage .pl-head-title {
     font-size: 16px;

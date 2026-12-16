@@ -28,18 +28,17 @@ function windowsFolder(root: string): boolean {
 // A file mask with the separator of the folder's platform, as the server composes it: '/' under a Linux folder, '\'
 // under a Windows one (HostConfigurationComposer).
 export function maskFor(root: string, mask: string): string {
-    return windowsFolder(root.trim()) ? mask.replace(/\//g, '\\') : mask.replace(/\\/g, '/');
+    return windowsFolder(root) ? mask.replace(/\//g, '\\') : mask.replace(/\\/g, '/');
 }
 
 // A root folder and a file mask as one path, with the separators of the folder's platform.
 export function joinPath(root: string, mask: string): string {
-    const trimmed = root.trim();
-    const windows = windowsFolder(trimmed);
+    const windows = windowsFolder(root);
     const sep = windows ? '\\' : '/';
     // A Windows folder may end with either separator (D:/Logs/ or D:\Logs\): both are trimmed before the join.
-    const base = windows ? trimmed.replace(/[\\/]+$/, '') : trimmed.replace(/\/+$/, '');
+    const base = windows ? root.replace(/[\\/]+$/, '') : root.replace(/\/+$/, '');
 
-    return trimmed ? `${base}${sep}${maskFor(trimmed, mask)}` : maskFor(trimmed, mask);
+    return root ? `${base}${sep}${maskFor(root, mask)}` : maskFor(root, mask);
 }
 
 // A full path: the root part muted, the mask part bold (mockup v3).

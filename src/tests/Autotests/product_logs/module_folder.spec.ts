@@ -216,11 +216,12 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     const web = rootFolder(page, 'web');
     await expect(web.locator('[data-pl-reported-unused] [data-pl-reported-host]')).toHaveCount(2);
     await expect(web.locator('[data-pl-reported-unused]').getByRole('button', { name: 'Remove' })).toHaveCount(2);
-    // The folder entered here is read through the type's categories and the one the module declared, on its host alone.
+    // The folder entered here is read through the type's categories and the one the module declared, on its host alone. A
+    // local server has no log store, so nothing is sent: the line does not say that the host reads it.
     await expect(web.locator('.pl-where-reads').first().locator('[data-pl-path]')).toHaveCount(2);
     await expect(timingsPath.locator('[data-pl-path]')).toHaveAttribute('data-pl-path', '/srv/shop/web/timings-*.csv');
-    await expect(timingsPath).toContainText(`read on ${host1} only`);
-    await expect(timingsPath).not.toContainText('not read');
+    await expect(timingsPath).toContainText(`not sent to ${host1}`);
+    await expect(timingsPath).not.toContainText('read on');
     // Once, under Root folder; the Module column holds the name only.
     await expect(row(page, 'web').locator('[data-pl-declared-kind="timings"]')).toHaveCount(1);
     await expect(row(page, 'web').locator('td.pl-where-module')).toHaveText('web');
@@ -372,7 +373,29 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
-  test('A folder read on every host: Reset asks first when the module reports from named hosts now', async ({ adminPage: page }) => {
+  // Server 3.46.21: hosts with refused reports only leave the entered folder to every host.
+  test('Remove of the last report that is read says which hosts read the entered folder again', async ({ adminPage: page }) => {
+    await withWeb(page, rows => {
+      const report = { ...rows[0], kinds: [], declaredKinds: [] };
+
+      return [{ ...report, origin: 'administrator', host: null, folder: '/srv/shop/web', readOnHosts: [host1, host2], state: 'read', detail: null },
+        { ...report, host: host1, state: 'notSent' }, { ...report, host: host2, folder: '/var/log/hsm', state: 'refused' }];
+    });
+    await openProduct(page);
+
+    // The refused one is not read: without it nothing changes.
+    for (const [host, says] of [[host1, true], [host2, false]] as const) {
+      let asked = '';
+      page.once('dialog', dialog => { asked = dialog.message(); void dialog.dismiss(); });
+      await rootFolder(page, 'web').locator(`[data-pl-reported-host="${host}"]`).getByRole('button', { name: 'Remove' }).click();
+      expect(asked).toContain(`reported from host ${host}`);
+      expect(asked.includes(`every host then reads the folder entered here, and ${host1}, ${host2} read the type's categories of it again`)).toBe(says);
+    }
+
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+
+  test('A folder read on every host: taking it away asks at Save when the module reports from named hosts now', async ({ adminPage: page }) => {
     // jobs reported nothing when its folder is entered: read on every host, as the page says before and after Save.
     await openProduct(page);
     const jobs = rootFolder(page, 'jobs');
@@ -387,20 +410,29 @@ test.describe('Product logs page: the root folder a module reports, Change and R
     await openProduct(page);
     await expect(jobs.locator('[data-pl-read-on]')).toHaveText('Applies to every host of the product');
 
-    // The module's Reset and its Remove take the same folder away: each asks, and a "no" changes nothing.
-    for (const press of [jobs.locator('button[data-pl-reset-folder]'), row(page, 'jobs').locator('> td').last().getByRole('button', { name: 'Remove' })]) {
+    // Reset, the module's Remove and an emptied input take the same folder away: Save asks, and a "no" writes nothing.
+    const writes: string[] = [];
+    page.on('request', r => { if (r.url().includes('/ProductLogs/SetProductModules')) writes.push(r.url()); });
+
+    for (const takeAway of [
+      () => jobs.locator('button[data-pl-reset-folder]').click(),
+      () => row(page, 'jobs').locator('> td').last().getByRole('button', { name: 'Remove' }).click(),
+      () => jobs.getByLabel('Root folder of jobs').fill(' '),
+    ]) {
+      await openProduct(page);
+      await takeAway();
       let asked = '';
       page.once('dialog', dialog => { asked = dialog.message(); void dialog.dismiss(); });
-      await press.click();
+      await page.locator('#plModSave').click();
+      expect(asked).toContain('The folder of module jobs is read on every host now.');
       expect(asked).toContain(`each host that reported the module (${host1}) reads the type's categories of this module again from the start, so their lines are stored twice`);
-      await expect(jobs.getByLabel('Root folder of jobs')).toHaveValue('/srv/shop/jobs');
-      await expect(page.locator('#plModDirty')).toBeHidden();
+      await expect(page.locator('#plModDirty')).toBeVisible();
     }
 
+    expect(writes).toEqual([]);
     page.once('dialog', dialog => void dialog.accept());
-    await jobs.locator('button[data-pl-reset-folder]').click();
-    await expect(jobs).toHaveAttribute('data-pl-root-folder', 'reported');
     expect((await save(page)).modules).toEqual([]);
+    await expect(jobs).toHaveAttribute('data-pl-root-folder', 'reported');
 
     // Entered again, it is the hosts' that report it; removing the last report says what it does to the entered folder.
     await jobs.locator('button[data-pl-change-folder]').click();
