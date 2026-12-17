@@ -52,8 +52,9 @@ On Linux:
   to run in a terminal of their own. The password does not go into the chat.
 - If `docker ps` answers `permission denied`, the account is not in the `docker` group. Membership
   gives rights equal to root, so the user decides:
-  `sudo usermod -aG docker <user>`. It takes effect at the next sign-in, so your session may have to
-  be restarted.
+  `sudo usermod -aG docker <user>`. It takes effect at the next sign-in. Until then, run the Docker
+  commands as `sg docker -c '<command>'`. If that does not work, the user signs in again, restarts
+  you with the same request and the answers of step 1, and you go on from step 2.
 
 Then run both commands again.
 
