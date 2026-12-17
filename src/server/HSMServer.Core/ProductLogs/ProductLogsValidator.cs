@@ -127,9 +127,28 @@ namespace HSMServer.Core.ProductLogs
         public static bool HasSecretReference(string text) => text is not null && text.Contains(SecretReferenceMarker, StringComparison.Ordinal);
 
         public static string CheckTypeName(string name) =>
-            name is not null && TypeNameRegex().IsMatch(name)
+            name is not null && (TypeNameRegex().IsMatch(name) || CheckTemplateName(name) is null)
                 ? null
                 : "The product type name must be 1 to 64 lowercase letters, digits, '-' or '_', starting with a letter or digit.";
+
+        public const string TemplateSuffix = " template";
+
+        public const int MaxTemplateNameLength = 64;
+
+        /// <summary>
+        /// The name of a template (#2118, mockup v4, owner 2026-12-17): always ends with " template", after a part of its own
+        /// that has no surrounding spaces and no control characters, at most <see cref="MaxTemplateNameLength"/> in all. Every
+        /// new template is named so, through the page and the API; a type named before keeps its name.
+        /// </summary>
+        public static string CheckTemplateName(string name)
+        {
+            var own = name is not null && name.EndsWith(TemplateSuffix, StringComparison.Ordinal) ? name[..^TemplateSuffix.Length] : null;
+
+            return own is { Length: > 0 } && name.Length <= MaxTemplateNameLength && own.Trim() == own && !HasControl(name) && !HasSecretReference(name)
+                ? null
+                : $"A template's name ends with \"template\": up to {MaxTemplateNameLength - TemplateSuffix.Length} characters before it, " +
+                  "no spaces around them, no control characters.";
+        }
 
 
         /// <summary>
@@ -990,6 +1009,15 @@ namespace HSMServer.Core.ProductLogs
 
                     if (kind.Parsing is not null && !parsingNames.Contains(kind.Parsing))
                         errors.Add($"{kindKey}.parsing", $"There is no parsing '{kind.Parsing}' in the type.");
+                }
+
+                // A module reads its folder or its containers, never both (#2118, mockup v4).
+                if (module.Folder is not null)
+                {
+                    if (containerKind is not null)
+                        errors.Add($"{key}.folder", $"The module '{module.Name}' reads a container: it has no folder.");
+                    else
+                        CheckPath(module.Folder, $"{key}.folder", errors);
                 }
 
                 if (module.DefaultContainer is { } container &&

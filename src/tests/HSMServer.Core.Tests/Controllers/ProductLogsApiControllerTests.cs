@@ -1415,7 +1415,7 @@ namespace HSMServer.Core.Tests.Controllers
 
         private Task<ProductModel> AddProductAsync() => _valuesCache.AddProductAsync($"product_{Guid.NewGuid():N}", Guid.Empty);
 
-        private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20];
+        private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20] + " template";
 
         private static int StatusOf(IActionResult result) =>
             result switch

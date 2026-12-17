@@ -165,7 +165,7 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
     /// deleted product's names stay reserved (orphaned) until an administrator releases them.
     /// </summary>
-    public sealed class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
+    public sealed partial class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
     {
         public const string JournalEnviroment = "Product logs";
 
@@ -1702,6 +1702,9 @@ namespace HSMServer.Core.ProductLogs
                 if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
                     return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
+                // The folders of the template's modules are read as rows of the product's own (#2118, mockup v4).
+                model = WithTemplateFolders(model, type);
+
                 if (!model.CollectsLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
 
@@ -2244,6 +2247,7 @@ namespace HSMServer.Core.ProductLogs
             if (!ReadsModules(model, type))
                 yield break;
 
+            model = WithTemplateFolders(model, type);
             taken ??= IdsBeforeModuleSources(model, type);
 
             // The module containers (#2118, server 3.46.19) are an administrator's entries: their sources come after the
@@ -2367,6 +2371,25 @@ namespace HSMServer.Core.ProductLogs
         /// An entry of the product replaces the default; it is not added to it. Without a default that applies, the model
         /// itself is answered, so what a product reads without type defaults is composed exactly as before.
         /// </summary>
+        /// <summary>
+        /// The product's model with a row of its module table for each module of its template that has a folder (#2118, mockup
+        /// v4): an administrator's row for every host, marked <see cref="LogModuleFolder.FromType"/>, unless the product has an
+        /// administrator's row of that module itself (stored before templates: it wins, as a product's own container does). The
+        /// rows the module's collectors reported are then set aside, as by any administrator's row. Never stored.
+        /// </summary>
+        public static ProductLogs WithTemplateFolders(ProductLogs model, LogProductType type)
+        {
+            if (model is null || type is null || model.ProductType != type.Name || model.ModuleFolders.Any(r => r.FromType))
+                return model;
+
+            var rows = type.Modules
+                .Where(m => m.Folder is not null && !model.ModuleFolders.Any(r => r.Module == m.Name && !r.IsReported))
+                .Select(m => new LogModuleFolder { Module = m.Name, Folder = m.Folder, Origin = LogSourceOrigin.Administrator, FromType = true })
+                .ToList();
+
+            return rows.Count == 0 ? model : model with { ModuleFolders = [.. rows, .. model.ModuleFolders] };
+        }
+
         public static ProductLogs EffectiveModel(ProductLogs model, LogProductType type)
         {
             if (model is null || type is null || model.ProductType != type.Name || !type.Modules.Any(m => m.DefaultContainer is not null))

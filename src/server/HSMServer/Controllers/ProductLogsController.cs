@@ -4,6 +4,7 @@ using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Model.ManagementApi;
 using HSMServer.Model.ManagementApi.Alerts;
+using HSMServer.Model.ManagementApi.ChangeSets;
 using HSMServer.Model.ManagementApi.ProductLogs;
 using HSMServer.Model.ProductLogsPage;
 using Microsoft.AspNetCore.Mvc;
@@ -50,6 +51,38 @@ namespace HSMServer.Controllers
 
             return View(new ProductLogsPageViewModel(tab, product, products.Value, [.. types.Value.Select(t => t.Name)], type, section, platform, state));
         }
+
+
+        // === The page (#2118, mockup v4, owner 2026-12-17): the products grid and the templates; the actions below are the former tabs' ===
+
+        [HttpGet]
+        public IActionResult Grid([FromServices] ProductLogsTemplatesService page) => page.GetGrid(Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Details(Guid productId, [FromServices] ProductLogsTemplatesService page) => page.GetDetails(productId, Access).ToActionResult();
+
+        [HttpGet]
+        public IActionResult Template(string name, [FromServices] ProductLogsTemplatesService page) => page.GetTemplate(name, Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SetProductTemplate(Guid productId, [FromBody] SetLogProductTemplateRequest request, [FromServices] ProductLogsTemplatesService page) =>
+            page.SetProductTemplate(productId, request, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult CreateTemplate([FromBody] CreateLogTemplateRequest request, [FromServices] ProductLogsTemplatesService page) =>
+            page.CreateTemplate(request, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult SaveTemplateModule(string name, [FromBody] SaveLogTemplateModuleRequest request, [FromServices] ProductLogsTemplatesService page) =>
+            page.SaveModule(name, request, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
+
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult RemoveTemplateModule(string name, [FromBody] RemoveLogTemplateModuleRequest request, [FromServices] ProductLogsTemplatesService page) =>
+            page.RemoveModule(name, request, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
 
 
         // === Reads ===

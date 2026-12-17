@@ -90,6 +90,7 @@ namespace HSMServer.Core.ProductLogs
                 DefaultContainer = m.DefaultContainer is { } container
                     ? new LogDefaultContainerEntity { Name = container.Name, Prefix = container.Prefix, EnteredTicks = container.EnteredAt.Ticks }
                     : null,
+                Folder = m.Folder,
             })],
             Parsings = type.Parsings.Count == 0 ? null : [.. type.Parsings.Select(p => new LogParsingEntity { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = type.SwitchedOffKinds.Count == 0 ? null : [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindEntity { Module = k.Module, Kind = k.Kind })],
@@ -115,6 +116,7 @@ namespace HSMServer.Core.ProductLogs
                 DefaultContainer = m.DefaultContainer is { } container
                     ? new LogDefaultContainer { Name = container.Name, Prefix = container.Prefix, EnteredAt = new DateTime(container.EnteredTicks, DateTimeKind.Utc) }
                     : null,
+                Folder = m.Folder,
             })],
             Parsings = [.. (entity.Parsings ?? []).Where(p => p is not null).Select(p => new LogParsing { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. (entity.SwitchedOffKinds ?? []).Where(k => k is not null).Select(k => new LogSwitchedOffKind { Module = k.Module, Kind = k.Kind })],

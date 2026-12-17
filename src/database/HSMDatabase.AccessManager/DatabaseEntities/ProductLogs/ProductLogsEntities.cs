@@ -152,6 +152,10 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // stored as before; a server before it ignores it and drops it on its next write of the row.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public LogDefaultContainerEntity DefaultContainer { get; set; }
+
+        // The folder of a module that reads files (#2118, mockup v4). Not written while the module has none.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string Folder { get; set; }
     }
 
 

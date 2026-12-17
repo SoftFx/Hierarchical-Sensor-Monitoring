@@ -201,6 +201,11 @@ namespace HSMServer.Core.ProductLogs
         // every host: read on every host, under the ids without a host.
         public bool OfReportingHosts { get; init; }
 
+        // A row made from the folder of a module of the product's template (#2118, mockup v4): never stored, only in the
+        // product's effective model (ProductLogsService.WithTemplateFolders).
+        [JsonIgnore]
+        public bool FromType { get; init; }
+
         public bool IsReported => Origin == LogSourceOrigin.Collector;
 
 
@@ -377,6 +382,12 @@ namespace HSMServer.Core.ProductLogs
         // the journal's text while null, so a tree without defaults is journaled as before.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public LogDefaultContainer DefaultContainer { get; init; }
+
+        // The folder of a module that reads files (#2118, mockup v4: templates): read on every product of the template, as an
+        // administrator's row of the module table is; a product's own row of the module wins. Null: none. Left out of the
+        // journal's text while null.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string Folder { get; init; }
     }
 
 

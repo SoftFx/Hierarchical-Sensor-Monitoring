@@ -1,0 +1,247 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using HSMServer.Core.TableOfChanges;
+
+namespace HSMServer.Core.ProductLogs
+{
+    /// <summary>
+    /// A file source of a template's module as the page edits it (#2118, mockup v4): its name (stored with each line as
+    /// <c>kind</c>), the mask of its files in the module's folder and its own parsing. <see cref="OldName"/>: the name it had,
+    /// null for a new one. A Docker module has one source, without a name or a mask.
+    /// </summary>
+    public sealed record LogTemplateSource(string OldName, string Name, string Mask, string StartPattern, string Vrl);
+
+
+    /// <summary>
+    /// A module of a template as the page edits it (#2118, mockup v4): Docker with the exact name of its container, or Folder
+    /// with its folder (<see cref="Place"/>), and its sources.
+    /// </summary>
+    public sealed record LogTemplateModule(string Name, bool Docker, string Place, IReadOnlyList<LogTemplateSource> Sources);
+
+
+    /// <summary>
+    /// Templates (#2118, mockup v4, owner 2026-12-17): a product type is a template, every product has one. Stored as the
+    /// type's tree: a Docker module is a module with one container category and its default container, read exactly; a Folder
+    /// module has its folder and one file category per source. Each Docker module and each file source has a parsing of its
+    /// own; parsings no category uses any more are dropped with the write.
+    /// </summary>
+    public sealed partial class ProductLogsService
+    {
+        /// <summary>The kind of a Docker module's lines: the container category's name when the page adds one.</summary>
+        public const string DockerKindName = "app";
+
+
+        /// <summary>The template a product gets when it has none: "&lt;product&gt; template", cut to the length of a template's name.</summary>
+        public static string OwnTemplateName(string productName)
+        {
+            var own = new string((productName ?? string.Empty).Where(c => !char.IsControl(c)).ToArray()).Trim();
+            var max = ProductLogsValidator.MaxTemplateNameLength - ProductLogsValidator.TemplateSuffix.Length;
+
+            own = own.Length > max ? own[..max].TrimEnd() : own;
+
+            return (own.Length == 0 ? "Product" : own) + ProductLogsValidator.TemplateSuffix;
+        }
+
+        /// <summary>
+        /// The product's own template, created on first need (#2118, mockup v4): a product without a type gets a new empty
+        /// template named after it ("&lt;product&gt; 2 template" when that name is taken) and uses it. A product with a type keeps it.
+        /// </summary>
+        public ProductLogsResult<ProductLogsView> TakeOwnTemplate(Guid productId, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<ProductLogsView>.NotFound();
+
+                if (ModelOf(product).ProductType is not null)
+                    return ProductLogsResult<ProductLogsView>.Ok(ViewOf(product));
+
+                var name = FreeOwnTemplateName(product.DisplayName);
+                var created = CreateTemplate(name, null, initiator);
+
+                return created.Success ? SetProductType(productId, name, initiator) : Fail<ProductLogsView, LogProductType>(created);
+            }
+        }
+
+        /// <summary>The name <see cref="TakeOwnTemplate"/> would give the product's template now: its own, or with a number when that is taken.</summary>
+        public string FreeOwnTemplateName(string productName)
+        {
+            var name = OwnTemplateName(productName);
+
+            lock (_lock)
+                for (var i = 2; _types.ContainsKey(name) || _unreadableRows.Contains(TypeRowKey(name)); i++)
+                    name = OwnTemplateName($"{OwnTemplateName(productName)[..^ProductLogsValidator.TemplateSuffix.Length]} {i}");
+
+            return name;
+        }
+
+        /// <summary>A new template: empty, or a copy of <paramref name="copyOf"/>'s modules, parsings and rules. Used by no product.</summary>
+        public ProductLogsResult<LogProductType> CreateTemplate(string name, string copyOf, InitiatorInfo initiator)
+        {
+            if (ProductLogsValidator.CheckTemplateName(name) is { } problem)
+                return ProductLogsResult<LogProductType>.Invalid("name", problem);
+
+            lock (_lock)
+            {
+                if (UnreadableType(name) is { } unreadable)
+                    return unreadable;
+
+                if (_types.ContainsKey(name))
+                    return ProductLogsResult<LogProductType>.Invalid("name", $"The template '{name}' exists already.");
+
+                var template = new LogProductType { Name = name };
+
+                if (copyOf is not null)
+                {
+                    if (RefusedType(copyOf, null, out var source) is { } refused)
+                        return refused;
+
+                    template = source with { Name = name, Revision = 0 };
+                }
+
+                return SaveType(template, initiator, [new("Product type", "", copyOf is null ? name : $"{name} (a copy of {copyOf})")]);
+            }
+        }
+
+        /// <summary>The modules of a template as the page shows them.</summary>
+        public static IReadOnlyList<LogTemplateModule> TemplateModules(LogProductType type) =>
+            [.. (type?.Modules ?? []).Select(m =>
+            {
+                LogParsing ParsingOf(LogTypeKind kind) => kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
+                LogTemplateSource SourceOf(LogTypeKind kind) => new(kind.Name, kind.Name, kind.Mask, ParsingOf(kind)?.StartPattern, ParsingOf(kind)?.Vrl);
+
+                return m.Kinds.FirstOrDefault(k => k.ReadsContainer) is { } container
+                    ? new LogTemplateModule(m.Name, true, m.DefaultContainer?.Name, [SourceOf(container)])
+                    : new LogTemplateModule(m.Name, false, m.Folder, [.. m.Kinds.Select(SourceOf)]);
+            })];
+
+        /// <summary>
+        /// Writes one module of a template (#2118, mockup v4): replaces the module named <paramref name="oldName"/>, or adds
+        /// one (null). A Docker module reads exactly the container it names; a Folder module reads its sources' files in its
+        /// folder. Each source gets a parsing of its own when its pattern or VRL changed, so no other source changes with it.
+        /// </summary>
+        public ProductLogsResult<LogProductType> SaveTemplateModule(string template, string oldName, LogTemplateModule module, long? expectedRevision,
+            InitiatorInfo initiator)
+        {
+            if (module is null)
+                return ProductLogsResult<LogProductType>.Invalid("module", "A module is required.");
+
+            if (module.Docker && string.IsNullOrWhiteSpace(module.Place))
+                return ProductLogsResult<LogProductType>.Invalid("place", "Enter the container's name.");
+
+            if (module.Docker && module.Place.IndexOfAny(['*', '?']) >= 0)
+                return ProductLogsResult<LogProductType>.Invalid("place", "One container per module: add a module for each container.");
+
+            lock (_lock)
+            {
+                if (RefusedType(template, expectedRevision, out var current) is { } refused)
+                    return refused;
+
+                var index = oldName is null ? -1 : IndexOfModule(current.Modules, oldName);
+
+                if (oldName is not null && index < 0)
+                    return ProductLogsResult<LogProductType>.Conflict($"The template '{template}' has no module '{oldName}' any more: reload the page.");
+
+                var old = index < 0 ? null : current.Modules[index];
+                var others = current.Modules.Where((_, i) => i != index).ToList();
+                var parsings = current.Parsings.ToList();
+                var taken = others.SelectMany(m => m.Kinds).Select(k => k.Parsing).Where(p => p is not null).ToHashSet(StringComparer.Ordinal);
+
+                string ParsingFor(string kind, LogTemplateSource source)
+                {
+                    var start = string.IsNullOrEmpty(source.StartPattern) ? null : source.StartPattern;
+                    var vrl = string.IsNullOrWhiteSpace(source.Vrl) ? null : source.Vrl.Replace("\r\n", "\n");
+
+                    if (start is null && vrl is null)
+                        return null;
+
+                    var had = old?.Kinds.FirstOrDefault(k => k.Name == source.OldName)?.Parsing;
+
+                    if (had is not null && parsings.FirstOrDefault(p => p.Name == had) is { } same && same.StartPattern == start && same.Vrl == vrl)
+                    {
+                        taken.Add(had);
+                        return had;
+                    }
+
+                    var name = Cut($"{module.Name}/{kind}");
+
+                    for (var i = 2; taken.Contains(name); i++)
+                        name = Cut($"{module.Name}/{kind} {i}");
+
+                    taken.Add(name);
+                    parsings.RemoveAll(p => p.Name == name);
+                    parsings.Add(new LogParsing { Name = name, StartPattern = start, Vrl = vrl });
+
+                    return name;
+                }
+
+                var sources = module.Sources ?? [];
+                LogTypeModule written;
+
+                if (module.Docker)
+                {
+                    var kind = old?.Kinds.FirstOrDefault(k => k.ReadsContainer)?.Name ?? DockerKindName;
+                    var source = sources.FirstOrDefault() ?? new LogTemplateSource(kind, kind, null, null, null);
+
+                    written = new LogTypeModule
+                    {
+                        Name = module.Name,
+                        Kinds = [new LogTypeKind { Name = kind, ReadsFrom = LogKindReadsFrom.Container, Parsing = ParsingFor(kind, source with { OldName = kind }) }],
+                        DefaultContainer = new LogDefaultContainer { Name = string.IsNullOrEmpty(module.Place) ? null : module.Place, Prefix = false },
+                    };
+                }
+                else
+                {
+                    written = new LogTypeModule
+                    {
+                        Name = module.Name,
+                        Kinds = [.. sources.Select(s => new LogTypeKind { Name = s?.Name, Mask = s?.Mask, Parsing = s is null ? null : ParsingFor(s.Name, s) })],
+                        Folder = string.IsNullOrEmpty(module.Place) ? null : module.Place,
+                    };
+                }
+
+                List<LogTypeModule> modules = index < 0 ? [.. others, written] : [.. others.Take(index), written, .. others.Skip(index)];
+
+                if (!module.Docker && written.Folder is null)
+                    return ProductLogsResult<LogProductType>.Invalid($"modules[{IndexOfModule(modules, module.Name)}].folder", "Enter the folder.");
+
+                return SetTypeModules(template, modules, Used(modules, parsings), expectedRevision, initiator, current.SwitchedOffKinds);
+            }
+        }
+
+        /// <summary>Removes a module from a template (#2118, mockup v4), and the parsings only it used.</summary>
+        public ProductLogsResult<LogProductType> RemoveTemplateModule(string template, string module, long? expectedRevision, InitiatorInfo initiator)
+        {
+            lock (_lock)
+            {
+                if (RefusedType(template, expectedRevision, out var current) is { } refused)
+                    return refused;
+
+                if (IndexOfModule(current.Modules, module) < 0)
+                    return ProductLogsResult<LogProductType>.Ok(current);
+
+                var modules = current.Modules.Where(m => m.Name != module).ToList();
+
+                return SetTypeModules(template, modules, Used(modules, current.Parsings), expectedRevision, initiator, current.SwitchedOffKinds);
+            }
+        }
+
+
+        private static IReadOnlyList<LogParsing> Used(IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings)
+        {
+            var used = modules.SelectMany(m => m.Kinds).Select(k => k?.Parsing).Where(p => p is not null).ToHashSet(StringComparer.Ordinal);
+
+            return [.. parsings.Where(p => used.Contains(p.Name))];
+        }
+
+        private static string Cut(string name) => name.Length <= ProductLogsValidator.MaxParsingNameLength ? name : name[..ProductLogsValidator.MaxParsingNameLength].TrimEnd();
+
+        private static ProductLogsResult<T> Fail<T, TOther>(ProductLogsResult<TOther> failed) => failed.Outcome switch
+        {
+            ProductLogsOutcome.NotFound => ProductLogsResult<T>.NotFound(failed.Message),
+            ProductLogsOutcome.Invalid => ProductLogsResult<T>.Invalid(failed.Errors),
+            _ => ProductLogsResult<T>.Conflict(failed.Message),
+        };
+    }
+}

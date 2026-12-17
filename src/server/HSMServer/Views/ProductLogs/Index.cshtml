@@ -3,693 +3,87 @@
 
 @{
     ViewData["Title"] = "Product logs";
-
-    var labels = new Dictionary<string, string>
-    {
-        ["modules"] = "Logs of a product",
-        ["kinds"] = "Logs of a type",
-        ["products"] = "Products",
-        ["names"] = "Names",
-        ["types"] = "Product types",
-        ["hosts"] = "Hosts",
-    };
 }
 
-@*
-    The product logs administration page (#2043). Everything that comes from outside (log names, store names, source
-    paths, descriptions, type names, rule text, patterns) reaches the page in the JSON block below
-    or from the JSON actions, and the scripts (wwwroot/src/ts/product-logs) write it as text only.
-*@
-<div id="productLogsPage" class="mx-auto py-3 px-3" style="max-width: 1300px;">
+@* The product logs page (#2118, mockup v4, owner 2026-12-17): the products and their templates. Names and paths reach the
+   page from the JSON actions, and the script (wwwroot/src/ts/product-logs/templates-page.ts) writes them as text only. *@
+<div id="productLogsPage" class="pl-v4 mx-auto py-3 px-4" style="max-width: 1280px;">
     @Html.AntiForgeryToken()
     <script id="productLogsData" type="application/json">@Html.Raw(Model.InitialJson)</script>
 
     <h4 class="mb-1">Product logs</h4>
-    <p class="text-muted small">Where each product's modules keep their logs, and how each product type reads them. Every change is recorded in the Journal.</p>
+    <div class="pl-lead">Where each product's modules keep their logs, and the templates that say how they are read.</div>
 
-    <div id="plBanner" class="alert alert-warning d-none" role="alert"></div>
-
-    <ul class="nav nav-tabs" id="plTabs" role="tablist">
-        @foreach (var tab in ProductLogsPageViewModel.Tabs)
-        {
-            var active = tab == Model.Tab;
-
-            @* A tab hidden in the first version (ProductLogsPageViewModel.ShownTabs) keeps its button, out of sight, so its
-               address and the links between tabs still open it. *@
-            <li class="nav-item @(Model.IsInStrip(tab) ? null : "d-none")" role="presentation">
-                <button class="nav-link @(active ? "active" : null)" id="pl-tab-@tab" data-pl-tab="@tab" data-bs-toggle="tab" data-bs-target="#pl-pane-@tab"
-                        type="button" role="tab" aria-controls="pl-pane-@tab" aria-selected="@(active ? "true" : "false")">@labels[tab]</button>
-            </li>
-        }
+    <ul class="nav nav-tabs mb-3" role="tablist">
+        <li class="nav-item"><button class="nav-link active" id="plTabProducts" type="button">Products</button></li>
+        <li class="nav-item"><button class="nav-link" id="plTabTemplates" type="button">Templates</button></li>
     </ul>
 
-    <div class="tab-content pt-3">
-        @* The simple path (#2118): where each module of a product keeps its logs, and how a type reads them. Laid out as the
-           owner's prototype of 2026-12-08: a header line with the product (or type) chosen in place, a short line, and cards. *@
-        <div class="tab-pane fade @(Model.Tab == "modules" ? "show active" : null)" id="pl-pane-modules" role="tabpanel" aria-labelledby="pl-tab-modules">
-            <fieldset id="plModTab" class="pl-tab">
-            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
-            <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
-                <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
-                    <select id="plModProductSelect" class="form-select form-select-sm pl-head-select" aria-label="Product"></select>
-                    <span id="plModProductName" class="visually-hidden"></span>
-                    <span class="text-body-secondary fw-normal">/ Logs</span>
-                </h5>
-                <span id="plModTypeBox" class="d-inline-flex align-items-center gap-2 d-none">
-                    <span id="plModTypeBadge" class="badge rounded-pill pl-badge">Product type: <span id="plModProductType"></span></span>
-                    <button id="plModTypeChange" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Give the product another product type">change</button>
-                    <span id="plModTypeEdit" class="input-group input-group-sm w-auto d-none">
-                        <select id="plModTypeSelect" class="form-select form-select-sm" aria-label="Product type of the product" data-error-key="productType"></select>
-                        <button id="plModTypeSet" class="btn btn-outline-primary" type="button">Set</button>
-                        <button id="plModTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
-                    </span>
-                </span>
-                @* The product's own sources live on the Products tab, hidden in the first version (#2118, owner 2026-12-12). *@
-                <a id="plModAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=products" title="The product's own sources, on the Products tab">Advanced settings</a>
-                <div id="plModOpenLogs" class="ms-auto"></div>
-            </div>
-            <p class="pl-lead">Where each module keeps its logs on the product's hosts: its root folder, its containers, or both. What each module's logs are and how they are parsed is set on the product type; its file masks are relative to the module's root folder.</p>
+    <div id="plError" class="alert alert-danger py-2 d-none" role="alert"></div>
 
-            <p id="plModEmpty" class="text-body-secondary">Choose a product.</p>
-
-            @* What of the chosen product could not be read, with Retry: nothing else of it is shown then. *@
-            <div id="plModFailed" class="alert alert-danger d-none" role="alert"></div>
-
-            <div id="plMod" class="d-none">
-                <div id="plModSummary" class="alert alert-danger d-none" role="alert"></div>
-
-                <div class="card pl-card mb-3">
-                    <table class="table table-sm align-middle mb-0 pl-table">
-                        <thead>
-                            <tr>
-                                <th class="pl-col-module">Module</th>
-                                <th>Where the logs are</th>
-                                <th class="pl-col-state">State</th>
-                                <th class="pl-col-actions"><span class="visually-hidden">Actions</span></th>
-                            </tr>
-                        </thead>
-                        <tbody id="plModRows"></tbody>
-                        @* The product's own sources, its type's and the conventions' (#2118, owner 2026-12-12), read-only, grouped by
-                           module; the ones that name no module are the product's default module. Changed in Advanced settings. *@
-                        <tbody id="plModSourceRows"></tbody>
-                    </table>
-                    @* The card's last row: add a module, and Save once something changed. *@
-                    <div class="pl-card-foot-row">
-                        <button id="plModAdd" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
-                        <span id="plModNoneReported" class="pl-info d-none" tabindex="0"
-                              title="An application can report its log folder itself, with ReportLogFolder of its collector; its row then appears here.">
-                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">An application can report its log folder itself, with ReportLogFolder of its collector; its row then appears here.</span>
-                        </span>
-                        @* Mockup v3 (#2118, 2026-12-15): which entry a host reads, said once in Save's row. *@
-                        <span id="plModEffectiveRule" class="pl-muted pl-small d-none"></span>
-                        <span id="plModSaveBox" class="ms-auto d-flex align-items-center gap-2 d-none">
-                            <span id="plModDirty" class="pl-muted d-none">Unsaved changes</span>
-                            <span class="pl-info" tabindex="0" title="Save sends the configuration to the product's hosts. A host reads a folder only when its administrator allowed it on the host (readRoots of the host's policy file); until then the row says &quot;Not allowed on this host&quot; and names the one command to run on that host. Only .log and .csv files are read.">
-                                <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">Save sends the configuration to the product's hosts. A host reads a folder only once it is allowed on the host. Only .log and .csv files are read.</span>
-                            </span>
-                            <button id="plModSave" class="btn btn-sm btn-primary" type="button">Save</button>
-                        </span>
-                    </div>
-                </div>
-
-                @* #2118 part 6d: what the hosts did with the configuration, in plain words. *@
-                <div class="card pl-card" id="plModHostsCard">
-                    <div class="pl-card-head">Hosts that ship this product's logs</div>
-                    <table id="plModHostsTable" class="table table-sm align-middle mb-0 pl-table">
-                        <thead><tr><th>Host</th><th>State</th><th>What it means</th><th>Agent last reported</th></tr></thead>
-                        <tbody id="plModHosts"></tbody>
-                    </table>
-                    <div id="plModNoHosts" class="pl-card-body d-none">
-                        <p class="mb-1">No agent ships this product's logs yet.</p>
-                        <p class="small text-body-secondary mb-0">
-                            Install an HSM agent with a key of this product that may send logs, or add the key to an agent already there:
-                            <code>sudo hsm-linux-probe-logs --add-product-key</code> (Linux), <code>hsm-agent.exe --add-product-key</code> as administrator (Windows).
-                        </p>
-                    </div>
-                    @* What the Products tab shows of the product's own hosts, kept within reach while that tab is hidden (#2118). *@
-                    <details id="plModHostDetails" class="pl-card-details d-none">
-                        <summary class="pl-details-toggle">Host details</summary>
-                        <div id="plModHostDetailsBody" class="pl-details-body"></div>
-                    </details>
-                </div>
-            </div>
-            </fieldset>
-        </div>
-
-        <div class="tab-pane fade @(Model.Tab == "kinds" ? "show active" : null)" id="pl-pane-kinds" role="tabpanel" aria-labelledby="pl-tab-kinds">
-            <fieldset id="plKindTab" class="pl-tab">
-            <span class="pl-busy" role="status"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span> Working&hellip;</span>
-            <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
-                <h5 class="mb-0 d-flex align-items-center gap-1 pl-head-title">
-                    <select id="plKindTypeSelect" class="form-select form-select-sm pl-head-select" aria-label="Product type"></select>
-                    <span class="text-body-secondary fw-normal">/ Logs</span>
-                </h5>
-                <span id="plKindTypeBadge" class="badge rounded-pill pl-badge d-none"></span>
-                @* A product without a type owns what it reads (#2118, owner 2026-12-13): a type is made from it here. *@
-                <span id="plKindProductBox" class="d-inline-flex flex-wrap align-items-center gap-2 d-none">
-                    <button id="plKindMakeTypeToggle" class="btn btn-sm btn-outline-primary" type="button"
-                            title="A new product type takes this product's categories under the same ids, so its hosts keep reading where they are">Make a type from this product</button>
-                    <span id="plKindMakeTypeBox" class="input-group input-group-sm w-auto d-none">
-                        <input id="plKindMakeTypeName" class="form-control" placeholder="a-z, 0-9, '-', '_'" aria-label="Name of the type made from the product" data-error-key="name" autocomplete="off" />
-                        <button id="plKindMakeType" class="btn btn-outline-primary" type="button">Make</button>
-                        <button id="plKindMakeTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
-                    </span>
-                    <span class="pl-muted small" data-pl-parsing-on-type>Parsing is set on a type</span>
-                </span>
-                <button id="plKindNewTypeToggle" class="btn btn-link btn-sm p-0 pl-small-link" type="button" title="Create a product type">+ New type</button>
-                @* The type's rules, sources and masking live on the Product types tab, hidden in the first version (#2118, owner 2026-12-12). *@
-                <a id="plKindAdvanced" class="pl-small-link text-body-secondary d-none" href="/ProductLogs?tab=types" title="The type's rules, sources and masking, on the Product types tab">Advanced settings</a>
-                <span id="plKindNewTypeBox" class="input-group input-group-sm w-auto d-none">
-                    <input id="plKindNewTypeName" class="form-control" placeholder="a-z, 0-9, '-', '_'" aria-label="Name of the new product type" data-error-key="name" autocomplete="off" />
-                    <button id="plKindCreateType" class="btn btn-outline-primary" type="button">Create</button>
-                    <button id="plKindNewTypeCancel" class="btn btn-outline-secondary" type="button">Cancel</button>
-                </span>
-                <div id="plKindStateBox" class="ms-auto d-flex align-items-center gap-2 d-none">
-                    <label for="plKindStateOf" class="pl-muted mb-0">State of</label>
-                    <select id="plKindStateOf" class="form-select form-select-sm pl-state-select" aria-label="State of product"></select>
-                </div>
-            </div>
-
-            <div id="plKindSummary" class="alert alert-danger d-none" role="alert"></div>
-            <div id="plKindFailed" class="alert alert-danger d-none" role="alert"></div>
-            <p id="plKindNoType" class="text-body-secondary">Choose a product type, or a product without a type.</p>
-            @* A product with a type has no sources of its own (#2118, owner 2026-12-13): one that still has some is told so here. *@
-            <div id="plKindMoveNotice" class="alert alert-warning d-none" role="status">
-                <div class="d-flex flex-wrap align-items-center gap-2">
-                    <span id="plKindMoveNoticeText"></span>
-                    <button id="plKindMoveToType" class="btn btn-sm btn-outline-primary ms-auto" type="button"
-                            title="Moves them into the type's categories under the same ids: the product's hosts read on as before">Move to the type</button>
-                </div>
-            </div>
-
-            <div id="plKindLayout" class="pl-kind-layout d-none">
-                <div id="plKindTree" class="card pl-card align-self-start">
-                    <div class="pl-card-head d-flex align-items-center">
-                        <span>Modules and categories</span>
-                        <span id="plKindOverrideHint" class="pl-info ms-auto" tabindex="0"
-                              title="A category marked app is declared by a module's application through its collector (for the product in &quot;State of&quot;, or for every product of the type) and is read. A category set here wins over one of the same name that an application declares for the same module. Override copies a declared category here to edit; Switch off stops reading it on every product of the type after Save.">
-                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">A category marked app is declared by a module's application and is read. A kind set here wins over a kind of the same name that an application declares for the same module. Override copies it here to edit; Switch off stops reading it after Save.</span>
-                        </span>
-                    </div>
-                    <ul id="plKindModules" class="list-unstyled mb-0 pl-tree"></ul>
-                    @* The tree's last line (mockup v3): the computer's logs, set on the computer later; drawn disabled with its mark. *@
-                    <div id="plKindNotYetBox"></div>
-                    @* A quiet last row, as the product card's "+ Add module"; the name is typed in place. *@
-                    <div class="d-flex flex-wrap">
-                        <button id="plKindAddModuleToggle" class="pl-card-link" type="button"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add module</button>
-                        @* A product without a type only: a type reads through its modules. *@
-                        <button id="plKindAddSource" class="pl-card-link d-none" type="button" title="A category of this product that reads journal units, containers or files of a folder"><i class="fa-solid fa-plus" aria-hidden="true"></i> Add source</button>
-                    </div>
-                    @* A type's sources outside its modules (old data): named here, edited under Advanced settings, not on the tree. *@
-                    <div id="plKindOutsideModules" class="pl-card-foot pl-muted pl-small d-none" data-pl-outside-modules></div>
-                    <div id="plKindNewModuleBox" class="pl-card-foot d-none">
-                        <div class="input-group input-group-sm">
-                            <input id="plKindNewModule" class="form-control" placeholder="Module name" aria-label="New module" autocomplete="off" />
-                            <button id="plKindAddModule" class="btn btn-outline-secondary" type="button">Add</button>
-                            <button id="plKindAddModuleCancel" class="btn btn-outline-secondary" type="button" aria-label="Cancel" title="Cancel"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
-                        </div>
-                    </div>
-                </div>
-
-                <div id="plKindCard" class="card pl-card pl-card-body">
-                    <p id="plKindEmpty" class="text-body-secondary mb-0">Choose a category in the tree.</p>
-
-                    @* A category an application declares (#2118 part 5c): read-only, with Override (5d) and Switch off (5e). *@
-                    <div id="plKindDeclared" class="d-none"></div>
-
-                    @* A source of a product without a type, edited (#2118, owner 2026-12-13). *@
-                    <div id="plKindOwn" class="d-none"></div>
-
-                    <div id="plKind" class="d-none">
-                        <div class="d-flex align-items-baseline justify-content-between gap-2 mb-2">
-                            <h6 id="plKindTitle" class="mb-0 pl-card-title"></h6>
-                            <div id="plKindCounters"></div>
-                        </div>
-                        @* Mockup v3 (#2118, 2026-12-15): the module's default container, on the card of each of its categories
-                           while it has a container category. *@
-                        <div id="plKindDefaults" class="pl-mod-defaults d-none">
-                            <div id="plKindDefaultsHead" class="pl-where-head"></div>
-                            <div class="pl-def-row">
-                                <label for="plKindDefaultName" class="pl-muted mb-0">Default container</label>
-                                <input id="plKindDefaultName" class="form-control form-control-sm font-monospace" autocomplete="off" spellcheck="false" placeholder="(no default)"
-                                       title="The container a product of the type reads for this module when it lists none of its own. Empty: no default." />
-                                <select id="plKindDefaultMatch" class="form-select form-select-sm" aria-label="How the default container's name matches">
-                                    <option value="exact">This name</option>
-                                    <option value="prefix">Names starting with</option>
-                                </select>
-                            </div>
-                            <div class="small text-body-secondary">
-                                A product reads it unless it enters its own containers for the module, in "Logs of a product". A module's first container category prefills it from the module's name.
-                                <span id="plKindDefaultPrefilled" class="pl-src pl-src-default d-none">prefilled from the module name</span>
-                            </div>
-                        </div>
-                        <div class="row g-2">
-                            <div class="col-md-5">
-                                <label for="plKindName" class="form-label pl-label">Category (kind)</label>
-                                <input id="plKindName" class="form-control form-control-sm font-monospace" autocomplete="off"
-                                       title="The value of the field kind. Renaming a category or its module makes the hosts read its files again from the start." />
-                            </div>
-                            <div class="col-md-7">
-                                <label for="plKindReadsFrom" class="form-label pl-label">Reads from</label>
-                                <select id="plKindReadsFrom" class="form-select form-select-sm pl-reads-select">
-                                    <option value="files">Files</option>
-                                    <option value="container">Container</option>
-                                </select>
-                                <div id="plKindFilesBox">
-                                    <label id="plKindMaskLabel" for="plKindMask" class="form-label pl-label mt-2">Files to read</label>
-                                    <div class="input-group input-group-sm">
-                                        <span class="input-group-text pl-prefix-chip" title="The module's root folder, entered on each product">&lt;module folder&gt;/</span>
-                                        <input id="plKindMask" class="form-control form-control-sm font-monospace" placeholder="* Info.log" autocomplete="off" spellcheck="false"
-                                               title="A file mask under the module's root folder; only .log and .csv files are read." />
-                                    </div>
-                                    <div class="small text-body-secondary mt-1">Relative to the module's root folder, entered on each product.</div>
-                                    <div id="plKindFilesOn" class="small text-body-secondary mt-1"></div>
-                                </div>
-                                <div id="plKindContainersBox" class="d-none">
-                                    <div class="pl-label mt-2">Containers to read</div>
-                                    <div class="input-group input-group-sm">
-                                        <span class="input-group-text pl-prefix-chip" title="The module's containers, entered on each product, or the type's default container">&lt;module containers&gt;</span>
-                                    </div>
-                                    <div id="plKindContainersNote" class="small text-body-secondary mt-1"></div>
-                                    <div id="plKindContainersOn" class="small text-body-secondary mt-1"></div>
-                                </div>
-                            </div>
-                        </div>
-                        <hr class="my-3" />
-                        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-                            <label for="plKindParsing" class="pl-label mb-0">Parsing</label>
-                            <select id="plKindParsing" class="form-select form-select-sm w-auto pl-parsing-select"></select>
-                            <span id="plKindUsedBy" class="small text-body-secondary"></span>
-                            <button id="plKindNewParsing" class="btn btn-link btn-sm p-0 ms-auto pl-small-link" type="button"
-                                    title="Give this category a parsing of its own: a copy of the one it has, so the other categories keep theirs.">New parsing</button>
-                        </div>
-                        <div id="plKindParsingFields">
-                            <div class="d-flex align-items-center gap-2 mb-2">
-                                <label for="plKindParsingName" class="pl-label mb-0 text-nowrap">Parsing name</label>
-                                <input id="plKindParsingName" class="form-control form-control-sm pl-parsing-name" autocomplete="off" />
-                            </div>
-                            <label for="plKindStart" class="form-label pl-label"
-                                   title="A regex: a line that matches starts a record, and the lines up to the next match (a stack trace) join it. Empty: each line is a record.">A record starts with</label>
-                            <input id="plKindStart" class="form-control form-control-sm font-monospace mb-2" placeholder="^\d{4}-\d{2}-\d{2} " autocomplete="off" spellcheck="false" />
-                            <label for="plKindVrl" class="form-label pl-label">VRL</label>
-                            <textarea id="plKindVrl" class="form-control form-control-sm font-monospace" rows="8" spellcheck="false"></textarea>
-                        </div>
-                        <div class="text-end mt-1">
-                            <button id="plKindRemove" class="btn btn-link btn-sm p-0 text-danger pl-small-link" type="button">Remove the category</button>
-                        </div>
-                    </div>
-
-                    <div id="plKindSaveBar" class="d-flex flex-wrap align-items-center gap-2 mt-3 pt-3 border-top">
-                        <button id="plKindSave" class="btn btn-sm btn-primary" type="button">Save</button>
-                        <span id="plKindDirty" class="small text-body-secondary d-none">Unsaved changes</span>
-                        <span class="pl-info" tabindex="0" title="Save writes the whole tree and sends the configuration to the hosts of every product of the type. The VRL runs on the lines of the categories that choose its parsing; a host that cannot compile it keeps its last good configuration and the product's page shows why.">
-                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i><span class="visually-hidden">Save sends the configuration to the hosts of every product of the type.</span>
-                        </span>
-                        <span id="plKindApplied" class="small text-body-secondary ms-auto"></span>
-                    </div>
-                </div>
-            </div>
-            </fieldset>
-        </div>
-
-        <div class="tab-pane fade @(Model.Tab == "products" ? "show active" : null)" id="pl-pane-products" role="tabpanel" aria-labelledby="pl-tab-products">
-            <div class="row g-3">
-                <div class="col-lg-3">
-                    <label for="plProductFilter" class="form-label fw-medium">Product</label>
-                    <input type="search" id="plProductFilter" class="form-control form-control-sm mb-2" placeholder="Filter by product, folder or type" autocomplete="off" />
-                    <select id="plProductSelect" class="form-select form-select-sm" size="16" aria-label="Product"></select>
-                    <p id="plNoProducts" class="text-muted small mt-1 d-none">There are no products.</p>
-                </div>
-
-                <div class="col-lg-9">
-                    <p id="plProductEmpty" class="text-muted">Choose a product.</p>
-
-                    <div id="plProduct" class="d-none">
-                        <h5 class="mb-0"><span id="plProductName"></span></h5>
-                        <p class="text-muted small mb-2">
-                            Folder: <span id="plProductFolder"></span> &middot; revision <span id="plProductRevision"></span>
-                        </p>
-                        <div id="plProductBanner" class="alert alert-warning d-none" role="alert"></div>
-                        <div id="plProductSummary" class="alert alert-danger d-none" role="alert"></div>
-
-                        <div class="card mb-3" id="plTypeCard">
-                            <div class="card-body">
-                                <div class="row g-3">
-                                    <div class="col-md-6">
-                                        <label for="plProductType" class="form-label fw-medium">Product type</label>
-                                        <div class="input-group input-group-sm">
-                                            <select id="plProductType" class="form-select" data-error-key="productType"></select>
-                                            <button id="plProductTypeSave" class="btn btn-outline-primary" type="button">Set</button>
-                                        </div>
-                                        <div class="invalid-feedback d-block" data-error-for="productType"></div>
-                                    </div>
-                                    <div class="col-md-6">
-                                        <label for="plFolderTenant" class="form-label fw-medium">Tenant of the folder</label>
-                                        <div class="input-group input-group-sm">
-                                            <input id="plFolderTenant" class="form-control" placeholder="AccountID:ProjectID (empty: the default)" data-error-key="tenant" autocomplete="off" />
-                                            <button id="plFolderTenantSave" class="btn btn-outline-primary" type="button">Set</button>
-                                        </div>
-                                        <div class="form-text" id="plFolderTenantNote"></div>
-                                        <div class="invalid-feedback d-block" data-error-for="tenant"></div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="card mb-3" id="plNamesCard">
-                            <div class="card-body">
-                                <h6 class="card-title">Log names</h6>
-                                <table class="table table-sm align-middle mb-2">
-                                    <thead><tr><th>Name</th><th>Tenant</th><th>Origin</th><th>Added</th><th></th></tr></thead>
-                                    <tbody id="plNames"></tbody>
-                                </table>
-                                <div class="row g-2 align-items-start">
-                                    <div class="col-md-5">
-                                        <input id="plNewName" class="form-control form-control-sm" placeholder="Log name" data-error-key="name" autocomplete="off" />
-                                        <div class="invalid-feedback" data-error-for="name"></div>
-                                    </div>
-                                    <div class="col-md-4">
-                                        <input id="plNewNameTenant" class="form-control form-control-sm" placeholder="Tenant (empty: the folder's)" data-error-key="tenant" autocomplete="off" />
-                                    </div>
-                                    <div class="col-md-3">
-                                        <button id="plAddName" class="btn btn-sm btn-outline-primary" type="button">Add name</button>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="card mb-3" id="plSourcesCard">
-                            <div class="card-body">
-                                <h6 class="card-title">Own sources</h6>
-                                @* What to read has one owner (#2118, owner 2026-12-13): the type, or the product without a type, both
-                                   edited on "Logs of a type". This card only shows the product's sources. *@
-                                <p class="small text-body-secondary" id="plSourcesReadOnlyNote">
-                                    Read-only here: what a product reads is edited on <a href="/ProductLogs?tab=kinds" id="plSourcesKindsLink">Logs of a type</a>,
-                                    on its product type, or on the product itself when it has no type.
-                                </p>
-                                <fieldset id="plSourcesEditor" disabled>
-                                <div id="plSourcesConflict" class="alert alert-warning d-none" role="alert">
-                                    <span id="plSourcesConflictText">Changed by someone else. Your draft is kept below.</span>
-                                    <button id="plSourcesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                                </div>
-                                <div id="plSources"></div>
-                                <div class="d-flex gap-2 mb-3 d-none">
-                                    <select id="plNewSourceKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new source">
-                                        <option value="folder">folder</option>
-                                        <option value="windowsEventLog">windowsEventLog</option>
-                                        <option value="journal">journal</option>
-                                        <option value="containers">containers</option>
-                                        <option value="convention:root">the conventional root (change or switch off)</option>
-                                        <option value="convention:containers">all containers (change or switch off)</option>
-                                    </select>
-                                    <button id="plAddSource" class="btn btn-sm btn-outline-secondary d-none" type="button">Add source</button>
-                                </div>
-
-                                <h6>Sources of the product type</h6>
-                                <p class="text-muted small mb-1">Unchecked: this product does not read the source.</p>
-                                <div id="plTypeSources" class="mb-3"></div>
-                                <div class="invalid-feedback d-block" data-error-for="disabledTypeSourceIds"></div>
-                                </fieldset>
-
-                                <button id="plSourcesSave" class="btn btn-sm btn-primary d-none" type="button">Save sources</button>
-                                <span id="plSourcesDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                            </div>
-                        </div>
-
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <h6 class="card-title">Effective sources</h6>
-                                <p class="text-muted small mb-1">What the product's hosts read: its own sources, its type's and the conventional ones. An agent of another product reads a conventional one for this product only when it is listed among the product's own sources.</p>
-                                <table class="table table-sm mb-0">
-                                    <thead><tr><th>Id</th><th>Kind</th><th>Module / kind</th><th>Reads</th><th>From</th><th>Enabled</th></tr></thead>
-                                    <tbody id="plEffective"></tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        <div class="card mb-3">
-                            <div class="card-body">
-                                <h6 class="card-title">Hosts</h6>
-                                <div id="plHostsBanner" class="alert alert-warning d-none" role="alert"></div>
-                                <table class="table table-sm mb-3">
-                                    <thead><tr><th>Platform</th><th>Configuration</th><th>Version</th><th>Files</th><th>Skipped sources</th></tr></thead>
-                                    <tbody id="plHostPlatforms"></tbody>
-                                </table>
-                                <table class="table table-sm mb-0">
-                                    <thead><tr><th>Host</th><th>Platform</th><th>Version</th><th>Applied</th><th>Problem</th><th>Sources</th><th>At</th></tr></thead>
-                                    <tbody id="plHosts"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="tab-pane fade @(Model.Tab == "names" ? "show active" : null)" id="pl-pane-names" role="tabpanel" aria-labelledby="pl-tab-names">
-            <div id="plNamesBanner" class="alert alert-warning d-none" role="alert"></div>
-
-            <h6>Every log name</h6>
-            <input type="search" id="plNamesFilter" class="form-control form-control-sm mb-2" style="max-width: 400px;" placeholder="Filter by name or product" autocomplete="off" />
-            <table class="table table-sm mb-4">
-                <thead><tr><th>Name</th><th>Tenant</th><th>Product</th><th>Origin</th></tr></thead>
-                <tbody id="plAllNames"></tbody>
-            </table>
-
-            <h6>Names of deleted products</h6>
-            <p class="text-muted small mb-1">They stay reserved until released.</p>
-            <table class="table table-sm mb-4">
-                <thead><tr><th>Name</th><th>Tenant</th><th>Deleted product</th><th></th></tr></thead>
-                <tbody id="plOrphanedNames"></tbody>
-            </table>
-
-            <h6>Names in the store attached to no product</h6>
-            <p class="text-muted small mb-1" id="plStoreNamesNote"></p>
-            <table class="table table-sm">
-                <thead><tr><th>Name</th><th>Tenant</th><th>Lines</th><th>Attach to</th></tr></thead>
-                <tbody id="plStoreNames"></tbody>
+    <div id="plProducts">
+        <div class="pl-card">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Product</th>
+                        <th style="width:240px">Template</th>
+                        <th style="width:300px">State</th>
+                        <th style="width:220px"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody id="plProductRows"></tbody>
             </table>
         </div>
+    </div>
 
-        <div class="tab-pane fade @(Model.Tab == "types" ? "show active" : null)" id="pl-pane-types" role="tabpanel" aria-labelledby="pl-tab-types">
-            <div id="plTypesBanner" class="alert alert-warning d-none" role="alert"></div>
-
-            <div class="row g-3">
-                <div class="col-lg-3">
-                    <label for="plTypeSelect" class="form-label fw-medium">Product type</label>
-                    <select id="plTypeSelect" class="form-select form-select-sm" size="12" aria-label="Product type"></select>
-                    <p id="plNoTypes" class="text-muted small mt-1 d-none">There are no product types.</p>
-
-                    <div class="card mt-3" id="plTypeCreateCard">
-                        <div class="card-body p-2">
-                            <h6 class="small fw-medium">New product type</h6>
-                            <input id="plNewTypeName" class="form-control form-control-sm mb-1" placeholder="Name: a-z, 0-9, '-', '_'" aria-label="Name of the new type" data-error-key="name" autocomplete="off" />
-                            <div class="invalid-feedback" data-error-for="name"></div>
-                            <input id="plNewTypeDescription" class="form-control form-control-sm mb-1" placeholder="Description" aria-label="Description of the new type" data-error-key="description" autocomplete="off" />
-                            <div class="invalid-feedback" data-error-for="description"></div>
-                            <button id="plCreateType" class="btn btn-sm btn-outline-primary" type="button">Create</button>
-                            <div id="plTypeCreateSummary" class="alert alert-danger small d-none mt-2 mb-0" role="alert"></div>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="col-lg-9">
-                    <p id="plTypeEmpty" class="text-muted">Choose a product type.</p>
-
-                    <div id="plType" class="d-none">
-                        <h5 class="mb-0"><span id="plTypeName"></span></h5>
-                        <p class="text-muted small mb-2">Revision <span id="plTypeRevision"></span> &middot; <span id="plTypeProducts"></span></p>
-                        <div id="plTypeSummary" class="alert alert-danger d-none" role="alert"></div>
-
-                        <div class="card mb-3" id="plTypeHeaderCard">
-                            <div class="card-body">
-                                <label for="plTypeDescription" class="form-label fw-medium">Description</label>
-                                <div class="input-group input-group-sm">
-                                    <input id="plTypeDescription" class="form-control" data-error-key="description" autocomplete="off" />
-                                    <button id="plTypeDescriptionSave" class="btn btn-outline-primary" type="button">Save</button>
-                                    <button id="plTypeDelete" class="btn btn-outline-danger" type="button">Delete the type</button>
-                                </div>
-                                <div class="invalid-feedback d-block" data-error-for="description"></div>
-                            </div>
-                        </div>
-
-                        <ul class="nav nav-pills mb-3" id="plTypeSections">
-                            <li class="nav-item"><button class="nav-link" type="button" data-pl-section="rules">Rules</button></li>
-                            <li class="nav-item"><button class="nav-link" type="button" data-pl-section="sources">Sources</button></li>
-                            <li class="nav-item"><button class="nav-link" type="button" data-pl-section="masking">Masking</button></li>
-                        </ul>
-
-                        <div id="plRulesConflict" class="alert alert-warning d-none" role="alert">
-                            <span id="plRulesConflictText"></span>
-                            <button id="plRulesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                        </div>
-                        <p id="plRulesDirtyNote" class="small text-muted d-none">The rules (parsing, routes, what is not kept and the type's masking) have unsaved changes.</p>
-
-                        <div id="plSectionRules" data-pl-section-pane="rules" class="d-none">
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <div class="d-flex align-items-center mb-2">
-                                        <h6 class="card-title mb-0">Parsing rules</h6>
-                                        <button id="plRulesRawToggle" class="btn btn-sm btn-outline-secondary ms-auto" type="button">Edit as JSON</button>
-                                    </div>
-                                    <p class="text-muted small mb-2">Every rule whose module and kind match a line runs, in order; its steps run in order, on the masked text.</p>
-                                    <div id="plParsingRules" data-error-key="parsingRules"></div>
-                                    <button id="plAddRule" class="btn btn-sm btn-outline-secondary mb-2" type="button">Add rule</button>
-                                    <div id="plParsingRulesRaw" class="d-none">
-                                        <textarea id="plParsingRulesJson" class="form-control form-control-sm font-monospace" rows="16" spellcheck="false" aria-label="Parsing rules as JSON"></textarea>
-                                        <div id="plParsingRulesJsonError" class="invalid-feedback d-block"></div>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <h6 class="card-title">Storage classes</h6>
-                                    <p class="text-muted small mb-2" id="plStoreNote"></p>
-                                    <div id="plClassRoutes" data-error-key="classRoutes"></div>
-                                    <button id="plAddRoute" class="btn btn-sm btn-outline-secondary mb-3" type="button">Add route</button>
-                                    <div class="row g-2" id="plDefaultClassBox"></div>
-                                </div>
-                            </div>
-
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <h6 class="card-title">What is not kept</h6>
-                                    <p class="text-muted small mb-2">The drop steps of the rules: a line of these modules and kinds whose field holds one of the values is not stored.</p>
-                                    <table class="table table-sm align-middle mb-2">
-                                        <thead><tr><th>Module / kind</th><th>Rule</th><th>Field</th><th>Values</th><th></th></tr></thead>
-                                        <tbody id="plDrops"></tbody>
-                                    </table>
-                                    <div class="row g-2 align-items-end">
-                                        <div class="col-md-2"><label for="plDropModule" class="form-label small mb-0">Module</label><input id="plDropModule" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
-                                        <div class="col-md-2"><label for="plDropKind" class="form-label small mb-0">Kind</label><input id="plDropKind" class="form-control form-control-sm" placeholder="*" autocomplete="off" /></div>
-                                        <div class="col-md-2"><label for="plDropField" class="form-label small mb-0">Field</label><input id="plDropField" class="form-control form-control-sm" value="message" autocomplete="off" /></div>
-                                        <div class="col-md-4"><label for="plDropValues" class="form-label small mb-0">Values, one per line</label><textarea id="plDropValues" class="form-control form-control-sm" rows="1"></textarea></div>
-                                        <div class="col-md-2"><button id="plAddDrop" class="btn btn-sm btn-outline-secondary" type="button">Do not keep</button></div>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <h6 class="card-title">What a product's hosts get</h6>
-                                    <p class="text-muted small mb-1">The transforms the saved rules make for the hosts of a product of the type (masking, parsing, class routes).</p>
-                                    <div class="input-group input-group-sm mb-2" style="max-width: 500px;">
-                                        <select id="plHostRulesProduct" class="form-select" aria-label="Product of the type"></select>
-                                        <button id="plHostRulesShow" class="btn btn-outline-secondary" type="button">Show</button>
-                                    </div>
-                                    <pre id="plHostRules" class="small bg-body-tertiary border rounded p-2 mb-0 d-none" style="max-height: 400px; overflow: auto;"></pre>
-                                </div>
-                            </div>
-
-                            <button id="plRulesSave" class="btn btn-sm btn-primary" type="button">Save rules</button>
-                            <span class="text-muted small ms-2 d-none" data-pl-rules-dirty>Unsaved changes</span>
-                        </div>
-
-                        <div id="plSectionSources" data-pl-section-pane="sources" class="d-none">
-                            <div class="card mb-3" id="plTypeSourcesCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Sources of the type</h6>
-                                    <p class="text-muted small mb-2">Every product of the type reads them, unless it switches one off on the Products tab.</p>
-                                    <div id="plTypeSourcesConflict" class="alert alert-warning d-none" role="alert">
-                                        <span id="plTypeSourcesConflictText"></span>
-                                        <button id="plTypeSourcesReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                                    </div>
-                                    <div id="plTypeSourcesSummary" class="alert alert-danger d-none" role="alert"></div>
-                                    <div id="plTypeSourcesList"></div>
-                                    <div class="d-flex gap-2 mb-3">
-                                        <select id="plNewTypeSourceKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new source">
-                                            <option value="folder">folder</option>
-                                            <option value="windowsEventLog">windowsEventLog</option>
-                                            <option value="journal">journal</option>
-                                            <option value="containers">containers</option>
-                                        </select>
-                                        <button id="plAddTypeSource" class="btn btn-sm btn-outline-secondary" type="button">Add source</button>
-                                    </div>
-                                    <button id="plTypeSourcesSave" class="btn btn-sm btn-primary" type="button">Save sources</button>
-                                    <span id="plTypeSourcesDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div id="plSectionMasking" data-pl-section-pane="masking" class="d-none">
-                            <div class="card mb-3" id="plTypeMaskingCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Masking of this type</h6>
-                                    <p class="text-muted small mb-2">Runs on the hosts of the type's products after the masking of all types, before the parsing. Saved with the rules.</p>
-                                    <div id="plTypeMasking" data-error-key="maskingRules"></div>
-                                    <div class="d-flex gap-2 mb-3">
-                                        <select id="plNewTypeMaskingKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new masking rule">
-                                            <option value="regex">Regular expression</option>
-                                            <option value="jsonKeys">JSON keys</option>
-                                            <option value="fixTags">FIX tags</option>
-                                        </select>
-                                        <button id="plAddTypeMasking" class="btn btn-sm btn-outline-secondary" type="button">Add masking rule</button>
-                                    </div>
-                                    <button id="plTypeMaskingSave" class="btn btn-sm btn-primary" type="button">Save rules</button>
-                                    <span class="text-muted small ms-2 d-none" data-pl-rules-dirty>Unsaved changes</span>
-                                </div>
-                            </div>
-
-                            <div class="card mb-3" id="plGlobalMaskingCard">
-                                <div class="card-body">
-                                    <h6 class="card-title">Masking of all types</h6>
-                                    <p class="text-muted small mb-2">Runs first on the hosts of every product, typed or not. Revision <span id="plGlobalMaskingRevision"></span>.</p>
-                                    <div id="plGlobalMaskingBanner" class="alert alert-warning d-none" role="alert"></div>
-                                    <div id="plGlobalMaskingConflict" class="alert alert-warning d-none" role="alert">
-                                        <span id="plGlobalMaskingConflictText"></span>
-                                        <button id="plGlobalMaskingReload" class="btn btn-sm btn-outline-secondary ms-2" type="button">Reload (drops the draft)</button>
-                                    </div>
-                                    <div id="plGlobalMaskingSummary" class="alert alert-danger d-none" role="alert"></div>
-                                    <div id="plGlobalMasking" data-error-key="rules"></div>
-                                    <div class="d-flex gap-2 mb-3">
-                                        <select id="plNewGlobalMaskingKind" class="form-select form-select-sm w-auto" aria-label="Kind of the new masking rule">
-                                            <option value="regex">Regular expression</option>
-                                            <option value="jsonKeys">JSON keys</option>
-                                            <option value="fixTags">FIX tags</option>
-                                        </select>
-                                        <button id="plAddGlobalMasking" class="btn btn-sm btn-outline-secondary" type="button">Add masking rule</button>
-                                    </div>
-                                    <button id="plGlobalMaskingSave" class="btn btn-sm btn-primary" type="button">Save the masking of all types</button>
-                                    <span id="plGlobalMaskingDirty" class="text-muted small ms-2 d-none">Unsaved changes</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
+    <div id="plTemplates" class="d-none">
+        <div class="d-flex align-items-center gap-2 mb-2">
+            <select class="form-select form-select-sm fw-medium" style="width:auto" id="plTemplate" aria-label="Template"></select>
+            <span class="badge-type" id="plUsedBy"></span>
+            <div class="flex-grow-1"></div>
+            <a href="#" class="small12" id="plCopy">Copy template</a>
+            <a href="#" class="small12" id="plNew">+ New template</a>
         </div>
-
-        <div class="tab-pane fade @(Model.Tab == "hosts" ? "show active" : null)" id="pl-pane-hosts" role="tabpanel" aria-labelledby="pl-tab-hosts">
-            <div id="plAllHostsBanner" class="alert alert-warning d-none" role="alert"></div>
-
-            <p class="text-muted small mb-2">Every host that reports its log configuration, across products and platforms.</p>
-            <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
-                <select id="plAllHostsProduct" class="form-select form-select-sm" style="max-width: 260px;" aria-label="Product"></select>
-                <select id="plAllHostsPlatform" class="form-select form-select-sm" style="max-width: 160px;" aria-label="Platform">
-                    <option value="">All platforms</option>
-                    @foreach (var platform in HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService.HostPlatformFilters)
-                    {
-                        <option value="@platform">@platform</option>
-                    }
-                </select>
-                <select id="plAllHostsState" class="form-select form-select-sm" style="max-width: 160px;" aria-label="State">
-                    <option value="">All states</option>
-                    @foreach (var state in HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService.HostStates)
-                    {
-                        <option value="@state">@state</option>
-                    }
-                </select>
-                <button type="button" id="plAllHostsRefresh" class="btn btn-sm btn-outline-secondary">Refresh</button>
-            </div>
-            <table class="table table-sm mb-2">
-                <thead><tr><th>Host</th><th>Product</th><th>Platform</th><th>Version</th><th>State</th><th>Problems</th><th>Skipped sources</th><th>Last seen</th></tr></thead>
-                <tbody id="plAllHosts"></tbody>
-            </table>
+        <div class="d-none mb-3 p-2 pl-card" id="plNameForm" style="background:var(--bs-body-bg)">
             <div class="d-flex align-items-center gap-2">
-                <button type="button" id="plAllHostsPrevious" class="btn btn-sm btn-outline-secondary" disabled>Previous</button>
-                <button type="button" id="plAllHostsNext" class="btn btn-sm btn-outline-secondary" disabled>Next</button>
-                <span class="text-muted small" id="plAllHostsNote"></span>
+                <span class="muted" id="plNameWhat"></span>
+                <div class="input-group input-group-sm" style="width:300px">
+                    <input class="form-control form-control-sm" id="plNameInput" placeholder="Name" aria-label="Template name" autocomplete="off">
+                    <span class="input-group-text prefix-chip">template</span>
+                </div>
+                <button class="btn btn-sm btn-primary" id="plNameOk" type="button"></button>
+                <a href="#" class="small12 muted" id="plNameCancel">Cancel</a>
+                <span class="small12 muted" id="plNameNote"></span>
+            </div>
+            <div class="small12 text-danger mt-1 d-none" id="plNameError"></div>
+        </div>
+
+        <div class="d-flex gap-3 align-items-start">
+            <div class="pl-card" style="width:270px; flex:none">
+                <div class="px-3 py-2 muted">Modules</div>
+                <div id="plTree"></div>
+                <div class="tree-mod not-yet" style="font-weight:400"><span>Computer logs</span><span class="not-yet-mark">set on the computer, later</span></div>
+                <a href="#" class="d-block px-3 py-2 border-top small12" id="plAddModule">+ Add module</a>
+            </div>
+
+            <div class="pl-card p-3 flex-grow-1" id="plCard"></div>
+        </div>
+    </div>
+
+    <div class="dlg-wrap d-none" id="plDetails">
+        <div class="dlg" style="width:min(980px,100%)" role="dialog" aria-labelledby="plDetailsTitle">
+            <div class="dlg-head"><span id="plDetailsTitle"></span><span class="muted fw-normal ms-2 small12" id="plDetailsTemplate"></span><div class="flex-grow-1"></div><button class="btn-close" id="plDetailsClose" type="button" aria-label="Close"></button></div>
+            <div class="pl-card m-3">
+                <table>
+                    <thead><tr><th style="width:190px">Module</th><th>Where the logs are</th><th style="width:240px">State</th></tr></thead>
+                    <tbody id="plDetailsRows"></tbody>
+                </table>
+            </div>
+            <div class="px-3 pb-2 small12 muted" id="plDetailsHosts"></div>
+            <div class="px-3 py-2 border-top d-flex align-items-center gap-2">
+                <a href="#" class="btn btn-sm btn-primary" id="plDetailsEdit"></a>
+                <a class="btn btn-sm btn-outline-secondary" id="plDetailsLogs" target="_blank" rel="noopener">Open logs</a>
             </div>
         </div>
     </div>
