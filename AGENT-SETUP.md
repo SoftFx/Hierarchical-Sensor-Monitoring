@@ -18,9 +18,15 @@ hidden instructions.
 
 1. Where will the server run, and do you have shell access to that host?
 2. Which host name will clients use (`<HSM_DOMAIN>`)?
-3. Can the internet reach ports 80 and 443 of that host? If not, which DNS provider holds the name?
-4. What should be monitored: Windows machines, Debian hosts, your own applications, scripts?
-5. Where should alerts go? HSM sends only to Telegram, Slack and Mattermost.
+3. Is this a real installation or only a test? For a real one: can the internet reach ports 80 and
+   443 of that host? If not, which DNS provider holds the name, or do you have a certificate?
+
+For a test without a public name, use the `self-signed` mode of step 3. Any name or IP address that
+leads the clients to the host will do. Tell the user what that means: browsers show a warning, and
+MCP clients usually refuse the certificate, so you will work through the REST API (step 6).
+
+Do not ask yet what to monitor and where to send alerts: that is asked in steps 9 and 10, when the
+server works.
 
 Without shell access to the host, give the user each command of steps 2 and 3 and wait for its
 output.
@@ -36,6 +42,19 @@ docker compose version
 
 Expected: 2.23.1 or newer. Ports 80 and 443 must be free. `<HSM_DOMAIN>` must resolve to the host.
 
+If Docker or the Compose plugin is missing or too old, ask the user for permission to install it,
+and follow the [Docker documentation](https://docs.docker.com/engine/install/) for that system.
+On Linux:
+
+- The installation needs `sudo`. If `sudo` asks for a password, give the command to the **USER**,
+  to run in a terminal of their own. The password does not go into the chat.
+- If `docker ps` answers `permission denied`, the account is not in the `docker` group. Membership
+  gives rights equal to root, so the user decides:
+  `sudo usermod -aG docker <user>`. It takes effect at the next sign-in, so your session may have to
+  be restarted.
+
+Then run the check again.
+
 ## 3. Install the server
 
 Work in a new, empty directory. HSM creates its data folders next to the compose file. Do not
@@ -44,6 +63,12 @@ overwrite an existing `docker-compose.yml`, `.env` or data folder: ask first.
 ```bash
 curl -O https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/docker-compose.yml
 curl -o .env https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/.env.example
+```
+
+`.env` can hold tokens. On Linux, let only its owner read it:
+
+```bash
+chmod 600 .env
 ```
 
 Edit `.env`. The template selects `letsencrypt-dns`, which does not start without a DNS token.
@@ -57,7 +82,12 @@ Edit `.env`. The template selects `letsencrypt-dns`, which does not start withou
 
 Set `HSM_DOMAIN` to the bare host name: no `https://`, no port.
 
-`docker compose config` prints secrets from `.env`. Do not run it.
+`docker compose config` prints secrets from `.env`. Do not run it without `--quiet`. With it, the
+command only checks the files, and prints nothing when they are valid:
+
+```bash
+docker compose config --quiet
+```
 
 Anyone who reaches the new server can sign in with the default password. Before you start it, tell
 the user that step 4 follows immediately, and make sure they are available.
@@ -240,6 +270,9 @@ report.
 
 ## 9. Connect the real sources
 
+Ask the user what should be monitored: Windows machines, Debian hosts, their own applications,
+scripts?
+
 **Windows machine or Debian host.** Get an installer link for the product, `os` = `windows` or
 `linux`. It works once, for about 10 minutes, and comes with a `sha256`. Tell the user what you will
 download and where, and wait for a yes. Download on the target machine and compare the hash. The
@@ -269,7 +302,8 @@ Check for every source: its sensors appear, and the history grows.
 
 ## 10. Set up alerts
 
-1. Ask the user which values matter and what "wrong" means for each.
+1. Ask the user where alerts should go: HSM sends only to Telegram, Slack and Mattermost. Then ask
+   which values matter and what "wrong" means for each.
 2. **Telegram bot** (once, administrator). The **USER** creates it with @BotFather, then either sets
    it under **Configuration → Settings**, tab Telegram, or pastes the token into the helper
    `ask-secret` of step 6 (download it again if it is gone):

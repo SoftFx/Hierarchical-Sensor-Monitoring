@@ -7,9 +7,10 @@ decide, enter the secrets yourself, and confirm the result. To do it by hand ins
 **Before you start:**
 
 - an AI agent that can read web pages and run commands, such as Claude Code;
-- a host with Docker and Docker Compose 2.23.1 or newer. The agent needs shell access to it, or you run
-  its commands there;
-- a host name for the server, such as `hsm.example.com`, that points to the host;
+- a host with Docker and Docker Compose 2.23.1 or newer. If Docker is missing, the agent helps you
+  install it. The agent needs shell access to the host, or you run its commands there;
+- a host name for the server, such as `hsm.example.com`, that points to the host. For a test, a name
+  inside your network or an IP address is enough: say that it is a test;
 - an account in Telegram, Slack or Mattermost, where the alerts should go.
 
 ## Start
@@ -26,13 +27,13 @@ Ask me what you need before you change anything.
 
 | Step | The agent | You |
 |---|---|---|
-| 1. Plan | Asks where the server runs, how it gets its certificate, what to monitor, where alerts go | Answer |
-| 2. Server | Checks the host, writes `.env`, starts the containers, checks the address | Write the DNS token into `.env`, if one is needed |
+| 1. Plan | Asks where the server runs, and how it gets its certificate or that it is a test | Answer |
+| 2. Server | Checks the host, writes `.env`, starts the containers, checks the address | Run the commands that need your `sudo` password; write the DNS token into `.env`, if one is needed |
 | 3. Password | Waits | Sign in as `default` / `default` and **change the password at once** |
 | 4. Token | Starts a small helper that asks you for the token | Create the token under **Personal tokens** and paste it into the helper, not into the chat |
 | 5. First value | Creates a product and an access key, sends a value, reads it back | |
-| 6. Sources | Installs the agent on a machine, or adds the collector to your application | Allow the download and the installation |
-| 7. Alerts | Creates the chat and the rules, sends a test message | Create the Telegram bot or the webhook, accept the invitation, confirm that the message arrived |
+| 6. Sources | Asks what to monitor, installs the agent on a machine, or adds the collector to your application | Allow the download and the installation |
+| 7. Alerts | Asks where alerts go, creates the chat and the rules, sends a test message | Create the Telegram bot or the webhook, accept the invitation, confirm that the message arrived |
 | 8. Report | Lists what it created, what it checked and how to undo it | Read it |
 
 ## Keep the secrets out of the chat
