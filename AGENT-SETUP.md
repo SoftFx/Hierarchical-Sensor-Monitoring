@@ -38,9 +38,11 @@ to step 5. If not, go to step 4.
 
 ```bash
 docker compose version
+docker ps
 ```
 
-Expected: 2.23.1 or newer. Ports 80 and 443 must be free. `<HSM_DOMAIN>` must resolve to the host.
+Expected: 2.23.1 or newer, and a list of containers, even an empty one. Ports 80 and 443
+must be free. `<HSM_DOMAIN>` must resolve to the host.
 
 If Docker or the Compose plugin is missing or too old, ask the user for permission to install it,
 and follow the [Docker documentation](https://docs.docker.com/engine/install/) for that system.
@@ -53,7 +55,7 @@ On Linux:
   `sudo usermod -aG docker <user>`. It takes effect at the next sign-in, so your session may have to
   be restarted.
 
-Then run the check again.
+Then run both commands again.
 
 ## 3. Install the server
 
