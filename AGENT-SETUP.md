@@ -91,12 +91,15 @@ Edit `.env`. The template selects `letsencrypt-dns`, which does not start withou
 
 Set `HSM_DOMAIN` to the bare host name: no `https://`, no port.
 
-`docker compose config` prints secrets from `.env`. Do not run it without `--quiet`. With it, the
-command only checks the files, and prints nothing when they are valid:
+`docker compose config` prints secrets from `.env`. With `--quiet` it only checks the files, but an
+error message can still quote a value. So check them with the output hidden, in exactly this form:
 
 ```bash
-docker compose config --quiet
+docker compose config --quiet >/dev/null 2>&1 && echo valid || echo "not valid"
 ```
+
+If the answer is `not valid`, the **USER** runs `docker compose config --quiet` in a terminal of
+their own and corrects the line it names. The message does not go into the chat.
 
 Anyone who reaches the new server can sign in with the default password. Before you start it, tell
 the user that step 4 follows immediately, and make sure they are available.

@@ -43,8 +43,9 @@ You download two files, set the host name and the certificate mode, and start th
    ```
 
    Keep `.env` private: on Linux, run `chmod 600 .env`. To check the files, run
-   `docker compose config --quiet`: it prints nothing when they are valid. Without `--quiet` the
-   command prints the values of `.env`, tokens included.
+   `docker compose config --quiet`: it prints nothing when they are valid. An error message can
+   quote a value of `.env`, so do not share it. Without `--quiet` the command prints all the values,
+   tokens included.
 
 3. **Start the stack.**
 
