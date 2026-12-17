@@ -311,6 +311,9 @@ namespace HSMServer.Core.Tests.LargeFiles.DumpPasswords
         [InlineData("short", true, DumpPasswordSetOutcome.TooShort)]
         [InlineData("password-with-я-letter", true, DumpPasswordSetOutcome.NotPrintableAscii)]
         [InlineData("abcdefghijklmnopqrstuvwx", true, DumpPasswordSetOutcome.Set)]
+        [InlineData("                    ", false, DumpPasswordSetOutcome.Blank)]
+        [InlineData("                        ", true, DumpPasswordSetOutcome.Blank)]
+        [InlineData("        x           ", false, DumpPasswordSetOutcome.Set)]
         public void SetPassword_Validates_Typed_Passwords(string password, bool generated, DumpPasswordSetOutcome expected)
         {
             var service = _context.CreateService();
@@ -338,6 +341,47 @@ namespace HSMServer.Core.Tests.LargeFiles.DumpPasswords
 
             Assert.Equal(DumpPasswordSetOutcome.TooLong, result.Outcome);
             Assert.Equal(1, service.GetCurrent(_context.Product.Id).Version);
+        }
+
+        // #2135: 7-Zip opens a WinZip AES zip only under a password of at most 99 characters, so no longer one is accepted.
+        [Theory]
+        [InlineData(99, DumpPasswordSetOutcome.Set)]
+        [InlineData(100, DumpPasswordSetOutcome.TooLong)]
+        [InlineData(256, DumpPasswordSetOutcome.TooLong)]
+        public void A_Typed_Password_Is_At_Most_99_Characters_The_Limit_Of_7Zip(int length, DumpPasswordSetOutcome expected)
+        {
+            var service = _context.CreateService();
+
+            var result = service.SetPassword(_context.Product.Id, new string('a', length), false, Manager);
+
+            Assert.Equal(expected, result.Outcome);
+            Assert.Equal(expected == DumpPasswordSetOutcome.Set, service.HasPassword(_context.Product.Id));
+        }
+
+        // #2135: the limit applies to a new password only; a longer one stored before keeps working for its archives.
+        [Fact]
+        public void A_Stored_Password_Over_The_Limit_Is_Loaded_Shown_And_Kept_When_A_New_One_Is_Set()
+        {
+            var stored = new string('L', 256);
+
+            _context.Database.PutDumpPasswords(new HSMDatabase.AccessManager.DatabaseEntities.ProductDumpPasswordsEntity
+            {
+                ProductId = _context.Product.Id,
+                Versions = [new() { Version = 1, Password = stored, SetTicks = _context.Now.Ticks, SetBy = "manager" }],
+            });
+
+            var service = _context.CreateService();
+
+            Assert.False(service.IsUnreadable(_context.Product.Id));
+            Assert.Equal(stored, service.GetCurrent(_context.Product.Id).Password);
+
+            Assert.True(service.SetPassword(_context.Product.Id, TypedPassword, false, Manager).IsOk);
+            service.MarkRetired(_context.Product.Id, 1, _context.Now);
+
+            var reloaded = _context.CreateService();
+
+            Assert.Equal(stored, reloaded.GetVersion(_context.Product.Id, 1).Password);
+            Assert.Equal(2, reloaded.GetCurrent(_context.Product.Id).Version);
         }
 
         [Fact]

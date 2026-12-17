@@ -70,7 +70,8 @@ namespace HSMServer.Model.LargeFiles
             "The stored dump passwords of this product cannot be read, so a new password is not saved over them. " +
             "An administrator must look at the configuration database.";
 
-        internal static readonly string TooLongMessage = $"The password is too long: at most {DumpPasswordRules.MaxLength} characters.";
+        internal static readonly string TooLongMessage =
+            $"The password is too long: at most {DumpPasswordRules.MaxLength} characters, the longest password 7-Zip opens an encrypted zip with.";
 
         private readonly ITreeValuesCache _cache;
         private readonly IDumpPasswordService _passwords;
@@ -151,6 +152,8 @@ namespace HSMServer.Model.LargeFiles
                     $"The password is too short: a typed password needs at least {DumpPasswordRules.MinTypedLength} characters."),
                 DumpPasswordSetOutcome.NotPrintableAscii => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid,
                     "The password may contain only printable ASCII characters: Latin letters, digits, punctuation and spaces."),
+                DumpPasswordSetOutcome.Blank => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid,
+                    "The password is blank: a typed password needs at least one character that is not a space."),
                 DumpPasswordSetOutcome.TooLong => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid, TooLongMessage),
                 DumpPasswordSetOutcome.StoredRowUnreadable => DumpPasswordPageResult<int>.Fail(DumpPasswordPageOutcome.Invalid, UnreadableMessage),
                 // ProductUnknown (removed meanwhile) and NotRootProduct (cannot happen: the root id is passed) answer 404.
