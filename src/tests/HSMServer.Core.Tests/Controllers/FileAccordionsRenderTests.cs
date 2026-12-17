@@ -168,6 +168,49 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(state == LargeFileRowState.WaitingForCollector, html.Contains("large-file-stalled"));
         }
 
+        // #2133, #2095: "No data" is the list's to say, only for a sensor with neither a value nor an upload; an upload of a
+        // sensor without a value is listed and polled.
+        [Fact]
+        public async Task No_data_is_said_only_by_an_empty_list_and_never_beside_an_upload()
+        {
+            var empty = await RenderAsync(new FileValuesPageViewModel { EncodedId = "s", ShowNoData = true });
+            var uploading = await RenderAsync(new FileValuesPageViewModel
+            {
+                EncodedId = "s",
+                Uploads = [new LargeFileUploadRowViewModel { Name = "first.dmp", Size = "5.00 GB", State = LargeFileRowState.Uploading, StateText = "uploading, 30%", Percent = 30 }],
+            });
+
+            Assert.Contains(">No data<", empty);
+            Assert.DoesNotContain("large-file-upload", empty);
+
+            Assert.DoesNotContain("No data", uploading);
+            Assert.Contains("large-file-upload", uploading);
+            Assert.Contains("data-live=\"true\"", uploading);
+        }
+
+        // The tab of a sensor without a value holds no "No data" of its own: the list it loads decides (#2133).
+        [Fact]
+        public async Task The_files_tab_of_a_sensor_without_a_value_leaves_no_data_to_the_list()
+        {
+            var sensor = HSMServer.Core.Tests.Infrastructure.SensorModelFactory.Build(
+                HSMServer.Core.Tests.Infrastructure.EntitiesFactory.BuildSensorEntity(name: "big", type: (byte)SensorType.File)
+                    with { Id = Guid.NewGuid().ToString() });
+
+            var model = new HSMServer.Model.TreeViewModel.SensorNodeViewModel(sensor);
+            Assert.Null(model.LastValue);
+
+            // Rendered as the Home controller does, so its partials (the Journal pane) are found under Views/Home.
+            var html = await HSMServer.Core.Tests.Infrastructure.ViewRenderer.RenderAsync(
+                "~/Views/Home/Sensor/History/_SensorFileContent.cshtml", model, new HSMServer.Model.Authentication.User("admin") { IsAdmin = true });
+
+            // The Files pane, from its start to the list container (the Journal pane after it has a "No data" of its own).
+            var start = html.IndexOf("id='files_link'", StringComparison.Ordinal);
+            var list = html.IndexOf($"id=\"recentValues_{model.EncodedId}\"", StringComparison.Ordinal);
+
+            Assert.True(start >= 0 && list > start, html);
+            Assert.DoesNotContain("No data", html[start..list]);
+        }
+
         [Fact]
         public async Task The_downloads_of_a_file_say_when_the_log_cannot_be_read()
         {

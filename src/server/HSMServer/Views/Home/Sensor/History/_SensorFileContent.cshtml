@@ -127,12 +127,7 @@
                 </div>
             </div>
         }
-        else
-        {
-            <div hidden class="d-flex justify-content-center align-items-center noData-label">
-                <label>No data</label>
-            </div>
-        }
+        @* Without a value the list loaded into recentValues says "No data", or shows the uploads in progress (#2133). *@
         <div id="recentValues_@sensorId"></div>
     </div>
     @await Html.PartialAsync("Sensor/History/_SensorJournalTabContent", Model)

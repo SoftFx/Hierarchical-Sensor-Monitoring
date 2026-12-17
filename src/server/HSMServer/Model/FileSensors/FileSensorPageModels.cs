@@ -208,5 +208,11 @@ namespace HSMServer.Model.FileSensors
 
         /// <summary>The user may set the password (a Manager of the product or an admin): the notice links the settings.</summary>
         public string PasswordSettingsUrl { get; init; }
+
+        /// <summary>
+        /// The first page of a sensor with neither a value nor an upload: the list says "No data". A sensor without a value
+        /// but with an upload lists the upload instead (#2133).
+        /// </summary>
+        public bool ShowNoData { get; init; }
     }
 }
