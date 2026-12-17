@@ -614,7 +614,10 @@ function buildContextMenu(node) {
             }
         }
 
-        if (isSensor && !(isMutedState === "True")) {
+        // A table sensor (#2156) has no value to edit and nothing Grafana can read.
+        let isTableSensor = isSensor && node.data.jstree.isTableSensor === "True";
+
+        if (isSensor && !isTableSensor && !(isMutedState === "True")) {
             contextMenu["ChangeStatus"] = {
                 "label": `Edit last value`,
                 "icon": "/dist/edit.svg",
@@ -632,7 +635,7 @@ function buildContextMenu(node) {
                 "action": _ => grafanaRequest(node, disableGrafanaAction),
             };
         }
-        else {
+        else if (!isTableSensor) {
             contextMenu["Grafana enable"] = {
                 "label": `Enable Grafana`,
                 "icon": "/dist/grafana.svg",

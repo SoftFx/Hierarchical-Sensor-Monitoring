@@ -124,6 +124,9 @@ namespace HSMServer.SensorApi.Sessions
         private readonly ITableBlockService _tables;
         private readonly TableBlockLimits _tableLimits;
 
+        // The Warn lines of invalid blocks, one per key and reason a window (#2159).
+        private readonly RepeatedFaultLog _invalidBlockLog = new();
+
         // Blocks stored at once by all table connections (TableSensors.MaxConcurrentPuts).
         private readonly SemaphoreSlim _putGate;
 
@@ -960,10 +963,12 @@ namespace HSMServer.SensorApi.Sessions
 
             if (header.ProducerId == Guid.Empty || header.ProducerSequence < 0)
             {
+                var producerError = header.ProducerId == Guid.Empty ? "invalid producer: the producer id is empty" : "invalid producer: the producer sequence is negative";
+
                 session.CountBlockInvalid();
                 session.CountRequestRefused();
-                SessionProtocol.WriteAck(output, id, SessionProtocol.StatusBadRequest,
-                    header.ProducerId == Guid.Empty ? "invalid producer: the producer id is empty" : "invalid producer: the producer sequence is negative");
+                WarnInvalidBlock(session, caller, header, producerError, null);
+                SessionProtocol.WriteAck(output, id, SessionProtocol.StatusBadRequest, producerError);
                 return;
             }
 
@@ -1035,11 +1040,29 @@ namespace HSMServer.SensorApi.Sessions
                     break;
 
                 default:
+                    var blockError = $"invalid block: {result.FormatError}";
+
                     session.CountBlockInvalid();
                     session.CountRequestRefused();
-                    SessionProtocol.WriteAck(output, id, SessionProtocol.StatusBadRequest, $"invalid block: {result.FormatError}");
+                    WarnInvalidBlock(session, caller, header, blockError, result.Message);
+                    SessionProtocol.WriteAck(output, id, SessionProtocol.StatusBadRequest, blockError);
                     break;
             }
+        }
+
+        // A block refused as invalid is counted (the connection's close line, Database/Tables/Invalid blocks) and said in a
+        // Warn line naming the product, the connection and the reason (#2159), so an operator can find the sender. A
+        // collector does not send a refused block again, but a broken one sends every block broken: the same reason of the
+        // same key is one line a window, the next one counting those held back.
+        private void WarnInvalidBlock(CollectorSession session, PublicApiRequestInfo caller, TableFrame header, string error, string detail)
+        {
+            if (!_invalidBlockLog.IsDue(caller.Key.Id, typeof(TableBlockPutOutcome), error, out var unlogged))
+                return;
+
+            _logger.Warn($"Collector table connection {session.ShortId} from {session.RemoteIP} (client \"{CollectorSession.Printable(session.ClientName)}\") " +
+                         $"of product \"{CollectorSession.Printable(caller.Product.DisplayName)}\" sent an invalid table block (frame {header.Id}, producer {header.ProducerId}): " +
+                         $"{error}{(string.IsNullOrEmpty(detail) ? string.Empty : $" ({CollectorSession.Printable(detail, 300)})")}." +
+                         RepeatedFaultLog.Unlogged(unlogged));
         }
 
         private async Task HandleListAsync(CollectorSession session, PublicApiRequestInfo caller, SessionRequest request, long id, ArrayBufferWriter<byte> output)

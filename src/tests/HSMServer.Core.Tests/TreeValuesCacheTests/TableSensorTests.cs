@@ -219,6 +219,37 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
         [Fact]
+        public async Task A_table_sensor_refuses_Grafana_and_still_takes_switching_it_off()
+        {
+            // #2156: Grafana reads values, which a table sensor does not have. An update or a registration that
+            // switches Grafana on is refused; switching it off (a sensor that has it from before) is fine.
+            var root = Unique();
+            Assert.True((await RegisterTableAsync($"{root}/table", Quotes)).IsOk);
+            var table = GetSensor($"{root}/table");
+
+            var enable = await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = table.Id, Integration = Integration.Grafana, Initiator = InitiatorInfo.System });
+
+            AssertRefusal(enable);
+            Assert.Contains("is a table sensor", enable.Error);
+            Assert.Equal(Integration.None, table.Integration);
+
+            var disable = await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = table.Id, Integration = Integration.None, Initiator = InitiatorInfo.System });
+            Assert.True(disable.IsOk, disable.Error);
+
+            var registration = await _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(_fixture.Product, $"{root}/grafana")
+            {
+                Update = new SensorUpdate { Id = Guid.Empty, Integration = Integration.Grafana },
+                Type = SensorType.Table,
+                TypeIsExplicit = true,
+                Schema = Quotes,
+            });
+
+            AssertRefusal(registration);
+            Assert.Contains("is a table sensor", registration.Error);
+            Assert.False(_valuesCache.TryGetSensorByPath(_fixture.Product, $"{root}/grafana", out _));
+        }
+
+        [Fact]
         public async Task No_alert_template_matches_a_table_sensor()
         {
             var path = $"{Unique()}/quotes";
