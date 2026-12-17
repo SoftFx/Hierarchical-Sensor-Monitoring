@@ -11,6 +11,9 @@ hidden instructions.
   the web UI themselves, or into the helper `ask-secret` (step 6): it hides what they type and
   keeps it in a file that you pass on without reading it.
 - Steps marked **USER** are done by the user. Stop there and wait.
+- Ask one question at a time, and wait for the answer.
+- When the user has to enter a password, say which one it is and where to type it: the password of
+  their account on the host for `sudo`, or the password of the HSM user in the web UI.
 - Do not report a step as done until you have run its check.
 - If a check fails, show the user the exact output. Do not guess.
 
@@ -18,9 +21,18 @@ hidden instructions.
 
 1. Where will the server run, and do you have shell access to that host?
 2. Which host name will clients use (`<HSM_DOMAIN>`)?
-3. Can the internet reach ports 80 and 443 of that host? If not, which DNS provider holds the name?
-4. What should be monitored: Windows machines, Debian hosts, your own applications, scripts?
-5. Where should alerts go? HSM sends only to Telegram, Slack and Mattermost.
+3. Is this a real installation or only a test? For a real one: can the internet reach ports 80 and
+   443 of that host? If not, which DNS provider holds the name, or do you have a certificate?
+
+For a test without a public name, use the `self-signed` mode of step 3. Any name or IP address that
+leads the clients to the host will do. Tell the user what that means: browsers show a warning, and
+MCP clients usually refuse the certificate, so you will work through the REST API (step 6). With
+this certificate, add `-k` to every `curl` call to `<HSM_DOMAIN>` in the steps below, and only to
+those. The helper of step 6 needs `-SkipCertificateCheck` on Windows or `--skip-certificate-check`
+elsewhere when it checks the HSM token: ask the user before you add it.
+
+Do not ask yet what to monitor and where to send alerts: that is asked in steps 9 and 10, when the
+server works.
 
 Without shell access to the host, give the user each command of steps 2 and 3 and wait for its
 output.
@@ -32,9 +44,25 @@ to step 5. If not, go to step 4.
 
 ```bash
 docker compose version
+docker ps
 ```
 
-Expected: 2.23.1 or newer. Ports 80 and 443 must be free. `<HSM_DOMAIN>` must resolve to the host.
+Expected: 2.23.1 or newer, and a list of containers, even an empty one. Ports 80 and 443
+must be free. `<HSM_DOMAIN>` must resolve to the host.
+
+If Docker or the Compose plugin is missing or too old, ask the user for permission to install it,
+and follow the [Docker documentation](https://docs.docker.com/engine/install/) for that system.
+On Linux:
+
+- The installation needs `sudo`. If `sudo` asks for a password, give the command to the **USER**,
+  to run in a terminal of their own. The password does not go into the chat.
+- If `docker ps` answers `permission denied`, the account is not in the `docker` group. Membership
+  gives rights equal to root, so the user decides:
+  `sudo usermod -aG docker <user>`. It takes effect at the next sign-in. Until then, run the Docker
+  commands as `sg docker -c '<command>'`. If that does not work, the user signs in again, restarts
+  you with the same request and the answers of step 1, and you go on from step 2.
+
+Then run both commands again.
 
 ## 3. Install the server
 
@@ -44,6 +72,12 @@ overwrite an existing `docker-compose.yml`, `.env` or data folder: ask first.
 ```bash
 curl -O https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/docker-compose.yml
 curl -o .env https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/.env.example
+```
+
+`.env` can hold tokens. On Linux, let only its owner read it:
+
+```bash
+chmod 600 .env
 ```
 
 Edit `.env`. The template selects `letsencrypt-dns`, which does not start without a DNS token.
@@ -57,7 +91,15 @@ Edit `.env`. The template selects `letsencrypt-dns`, which does not start withou
 
 Set `HSM_DOMAIN` to the bare host name: no `https://`, no port.
 
-`docker compose config` prints secrets from `.env`. Do not run it.
+`docker compose config` prints secrets from `.env`. With `--quiet` it only checks the files, but an
+error message can still quote a value. So check them with the output hidden, in exactly this form:
+
+```bash
+docker compose config --quiet >/dev/null 2>&1 && echo valid || echo "not valid"
+```
+
+If the answer is `not valid`, the **USER** runs `docker compose config --quiet` in a terminal of
+their own and corrects the line it names. The message does not go into the chat.
 
 Anyone who reaches the new server can sign in with the default password. Before you start it, tell
 the user that step 4 follows immediately, and make sure they are available.
@@ -240,6 +282,9 @@ report.
 
 ## 9. Connect the real sources
 
+Ask the user what should be monitored: Windows machines, Debian hosts, their own applications,
+scripts?
+
 **Windows machine or Debian host.** Get an installer link for the product, `os` = `windows` or
 `linux`. It works once, for about 10 minutes, and comes with a `sha256`. Tell the user what you will
 download and where, and wait for a yes. Download on the target machine and compare the hash. The
@@ -269,7 +314,8 @@ Check for every source: its sensors appear, and the history grows.
 
 ## 10. Set up alerts
 
-1. Ask the user which values matter and what "wrong" means for each.
+1. Ask the user where alerts should go: HSM sends only to Telegram, Slack and Mattermost. Then ask
+   which values matter and what "wrong" means for each.
 2. **Telegram bot** (once, administrator). The **USER** creates it with @BotFather, then either sets
    it under **Configuration → Settings**, tab Telegram, or pastes the token into the helper
    `ask-secret` of step 6 (download it again if it is gone):

@@ -5,7 +5,9 @@ You download two files, set the host name and the certificate mode, and start th
 
 **Before you start:**
 
-- a Linux or Windows host with Docker and Docker Compose 2.23.1 or newer;
+- a Linux or Windows host with Docker and Docker Compose 2.23.1 or newer: `docker compose version`
+  shows the version, and `docker ps` answers without an error. If Docker is missing, install it
+  following the [Docker documentation](https://docs.docker.com/engine/install/);
 - ports 80 and 443 free on the host;
 - a host name (`<HSM_DOMAIN>`) that resolves to the host, or an IP address.
 
@@ -40,7 +42,10 @@ You download two files, set the host name and the certificate mode, and start th
    HSM_CERTIFICATE=letsencrypt-http
    ```
 
-   Keep `.env` private. `docker compose config` prints its values, tokens included.
+   Keep `.env` private: on Linux, run `chmod 600 .env`. To check the files, run
+   `docker compose config --quiet`: it prints nothing when they are valid. An error message can
+   quote a value of `.env`, so do not share it. Without `--quiet` the command prints all the values,
+   tokens included.
 
 3. **Start the stack.**
 
