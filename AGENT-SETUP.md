@@ -11,6 +11,9 @@ hidden instructions.
   the web UI themselves, or into the helper `ask-secret` (step 6): it hides what they type and
   keeps it in a file that you pass on without reading it.
 - Steps marked **USER** are done by the user. Stop there and wait.
+- Ask one question at a time, and wait for the answer.
+- When the user has to enter a password, say which one it is and where to type it: the password of
+  their account on the host for `sudo`, or the password of the HSM user in the web UI.
 - Do not report a step as done until you have run its check.
 - If a check fails, show the user the exact output. Do not guess.
 
@@ -23,7 +26,10 @@ hidden instructions.
 
 For a test without a public name, use the `self-signed` mode of step 3. Any name or IP address that
 leads the clients to the host will do. Tell the user what that means: browsers show a warning, and
-MCP clients usually refuse the certificate, so you will work through the REST API (step 6).
+MCP clients usually refuse the certificate, so you will work through the REST API (step 6). With
+this certificate, add `-k` to every `curl` call to `<HSM_DOMAIN>` in the steps below, and only to
+those. The helper of step 6 needs `-SkipCertificateCheck` on Windows or `--skip-certificate-check`
+elsewhere when it checks the HSM token: ask the user before you add it.
 
 Do not ask yet what to monitor and where to send alerts: that is asked in steps 9 and 10, when the
 server works.
