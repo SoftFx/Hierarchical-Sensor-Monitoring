@@ -126,7 +126,7 @@ export function initTemplatesPage(data: PageData): void {
             details.addEventListener('click', event => { event.preventDefault(); void openDetails(row.productId); });
 
             const edit = el('a', { className: 'btn btn-sm btn-outline-primary ms-2 py-0', text: 'Edit template', attrs: { role: 'button', tabindex: '0' } });
-            edit.addEventListener('click', event => { event.preventDefault(); void editTemplate(row.template); });
+            edit.addEventListener('click', event => { event.preventDefault(); void editTemplate(row.template, row.templateNotMade ? row.productId : undefined); });
 
             body.append(el('tr', { attrs: { 'data-pl-product': row.productName } },
                 el('td', { text: row.productName }),
@@ -200,7 +200,7 @@ export function initTemplatesPage(data: PageData): void {
 
         const edit = byId<HTMLAnchorElement>('plDetailsEdit');
         setText(edit, `Edit ${details.template}`);
-        edit.onclick = event => { event.preventDefault(); closeDetails(); void editTemplate(details.template); };
+        edit.onclick = event => { event.preventDefault(); closeDetails(); void editTemplate(details.template, details.productId); };
 
         const logs = byId<HTMLAnchorElement>('plDetailsLogs');
 
@@ -231,18 +231,26 @@ export function initTemplatesPage(data: PageData): void {
 
     chooser.addEventListener('change', () => void loadTemplate(chooser.value));
 
-    async function editTemplate(name: string): Promise<void> {
+    // productId: the product whose own template, not made yet, this is (two products may get the same name).
+    async function editTemplate(name: string, productId?: string): Promise<void> {
         showTab(true);
         chooser.value = name;
-        await loadTemplate(name);
+        await loadTemplate(name, undefined, productId);
         window.scrollTo(0, 0);
     }
 
-    async function loadTemplate(name: string, keep?: { module: string; source: string | null }): Promise<void> {
+    // Each load is numbered: an answer that comes after a later load was asked for is not shown.
+    let loads = 0;
+
+    async function loadTemplate(name: string, keep?: { module: string; source: string | null }, productId?: string): Promise<void> {
         if (!name)
             return;
 
-        const result = await get<Template>('Template', { name });
+        const load = ++loads;
+        const result = await get<Template>('Template', productId ? { name, productId } : { name });
+
+        if (load !== loads)
+            return;
 
         if (failed(result))
             return report(result);
@@ -385,11 +393,17 @@ export function initTemplatesPage(data: PageData): void {
             show(fileFields, !docker);
             show(removeLine, !docker && !isNew && selection!.source >= 0 && module.sources.length > 0);
             setText(where, `Module ${moduleName}: where its logs are`);
-            clear(title);
-            title.append(isNew ? name : el('span', { text: module.name }));
+            // A new module's name is typed in the title: it stays there, so typing keeps the focus.
+            if (isNew) {
+                if (title.firstChild !== name)
+                    title.replaceChildren(name);
+            } else {
+                clear(title);
+                title.append(el('span', { text: module.name }));
 
-            if (!docker && !isNew)
-                title.append(el('span', { className: 'muted fw-normal', text: ' / ' }), el('span', { text: sourceName.value || 'new source' }));
+                if (!docker)
+                    title.append(el('span', { className: 'muted fw-normal', text: ' / ' }), el('span', { text: sourceName.value || 'new source' }));
+            }
         }
 
         const where = el('div', { className: 'where-head' });
@@ -454,13 +468,14 @@ export function initTemplatesPage(data: PageData): void {
             const written: Module = { name: (isNew ? name.value : module.name).trim(), docker, place: place.value.trim(), sources };
             saveButton.disabled = true;
             const result = await post<Template>('SaveTemplateModule', { name: template!.name },
-                { oldName: isNew ? null : module.name, module: written, expectedRevision: template!.notMade ? null : template!.revision });
+                { oldName: isNew ? null : module.name, module: written, expectedRevision: template!.notMade ? null : template!.revision, productId: template!.notMade ? template!.productId : null });
             saveButton.disabled = false;
 
             if (failed(result))
                 return showWrong(result);
 
             await refreshGridQuietly();
+            ++loads; // a load asked for before this write is not shown over it
             applyTemplate(result.data, { module: written.name, source: docker || removing ? null : edited.name });
             chooser.value = result.data.name;
         }
@@ -496,6 +511,7 @@ export function initTemplatesPage(data: PageData): void {
         if (failed(result))
             return report(result);
 
+        ++loads; // a load asked for before this write is not shown over it
         applyTemplate(result.data);
     }
 
@@ -542,6 +558,7 @@ export function initTemplatesPage(data: PageData): void {
         show(byId('plNameForm'), false);
         await refreshGridQuietly();
         chooser.value = result.data.name;
+        ++loads; // a load asked for before this write is not shown over it
         applyTemplate(result.data);
     }
 

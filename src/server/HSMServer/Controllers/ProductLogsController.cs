@@ -62,7 +62,7 @@ namespace HSMServer.Controllers
         public IActionResult Details(Guid productId, [FromServices] ProductLogsTemplatesService page) => page.GetDetails(productId, Access).ToActionResult();
 
         [HttpGet]
-        public IActionResult Template(string name, [FromServices] ProductLogsTemplatesService page) => page.GetTemplate(name, Access).ToActionResult();
+        public IActionResult Template(string name, Guid? productId, [FromServices] ProductLogsTemplatesService page) => page.GetTemplate(name, productId, Access).ToActionResult();
 
         [HttpPost]
         [ValidateAntiForgeryToken]

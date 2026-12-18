@@ -149,6 +149,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // The module's name before this write; null for a new module.
         public string OldName { get; init; }
 
+        // The product whose own template, not made yet, this write makes; null for a template that is made.
+        public Guid? ProductId { get; init; }
+
         public LogTemplateModuleDto Module { get; init; }
 
         public long? ExpectedRevision { get; init; }
@@ -230,7 +233,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             });
         }
 
-        public ManagementReadResult<LogTemplateDto> GetTemplate(string name, IProductLogsAccess access)
+        public ManagementReadResult<LogTemplateDto> GetTemplate(string name, Guid? productId, IProductLogsAccess access)
         {
             if (!access.CanRead)
                 return ManagementReadResult<LogTemplateDto>.Fail(ManagementReadOutcome.Forbidden);
@@ -238,7 +241,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (model.GetProductType(name) is { Success: true } type)
                 return ManagementReadResult<LogTemplateDto>.Ok(TemplateDto(type.Value));
 
-            return NotMadeOwner(name) is { } owner
+            return NotMadeOwner(name, productId) is { } owner
                 ? ManagementReadResult<LogTemplateDto>.Ok(new LogTemplateDto { Name = name, NotMade = true, ProductId = owner.ProductId, UsedBy = [owner.ProductName] })
                 : ManagementReadResult<LogTemplateDto>.Fail(ManagementReadOutcome.NotFound, message: $"There is no template '{name}'.");
         }
@@ -249,7 +252,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 return PolicyWriteResult<LogProductRowDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 
             var name = request?.Template;
-            var result = NotMadeOwner(name)?.ProductId == productId ? model.TakeOwnTemplate(productId, initiator) : model.SetProductType(productId, name, initiator);
+            var result = NotMadeOwner(name, productId)?.ProductId == productId ? model.TakeOwnTemplate(productId, initiator) : model.SetProductType(productId, name, initiator);
 
             return result.Success
                 ? PolicyWriteResult<LogProductRowDto>.Ok(new LogProductRowDto { ProductId = productId, ProductName = result.Value.ProductName, Template = result.Value.Model.ProductType })
@@ -277,7 +280,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 [.. (given.Sources ?? []).Select(s => new LogTemplateSource(s?.OldName, s?.Name, s?.Mask?.Trim(), s?.StartPattern, s?.Vrl))]);
 
             // A write to a template not made yet makes it, for its product, only when the module is accepted.
-            return NotMadeOwner(template) is { } owner
+            if (NotMadeOwners(template).Count > 1 && NotMadeOwner(template, request?.ProductId) is null)
+                return PolicyWriteResult<LogTemplateDto>.Fail(PolicyWriteOutcome.Conflict,
+                    message: $"Two products get the template '{template}': open it from the product's row to write to it.");
+
+            return NotMadeOwner(template, request?.ProductId) is { } owner
                 ? Answer(model.SaveOwnTemplateModule(owner.ProductId, module, initiator), FieldOf)
                 : Answer(model.SaveTemplateModule(template, request?.OldName, module, request?.ExpectedRevision, initiator), FieldOf);
         }
@@ -293,10 +300,18 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // === Templates not made yet ===
 
-        // The product whose own template, not made yet, has this name.
-        private ProductLogsSummary NotMadeOwner(string name) =>
-            name is null || model.GetProductType(name).Success ? null
-                : model.GetProducts().FirstOrDefault(p => p.ProductType is null && model.FreeOwnTemplateName(p.ProductName) == name);
+        // The product whose own template, not made yet, has this name: the one given when it has it, else the only one.
+        private ProductLogsSummary NotMadeOwner(string name, Guid? productId)
+        {
+            var owners = NotMadeOwners(name);
+
+            return productId is { } id ? owners.FirstOrDefault(p => p.ProductId == id) : owners.Count == 1 ? owners[0] : null;
+        }
+
+        // Every product whose own template, not made yet, has this name (two products whose names start alike may share it).
+        private IReadOnlyList<ProductLogsSummary> NotMadeOwners(string name) =>
+            name is null || model.GetProductType(name).Success ? []
+                : [.. model.GetProducts().Where(p => p.ProductType is null && model.FreeOwnTemplateName(p.ProductName) == name)];
 
 
         // === Answers ===

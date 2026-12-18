@@ -171,5 +171,46 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(name, service.GetProduct(product.Id).Value.Model.ProductType);
             Assert.Equal("importer", Assert.Single(service.GetProductType(name).Value.Modules).Name);
         }
+    
+        // Codex review: the numbered own template of a long name, and the parsing of a long module's second source, each got
+        // the same cut name on every try and never ended (under the service's lock).
+        [Fact]
+        public async Task LongNames_AreNumberedWithinTheirLength()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var longName = new string('p', 80);
+
+            Assert.True(service.CreateTemplate(ProductLogsService.OwnTemplateName(longName), null, Admin).Success);
+            var numbered = service.FreeOwnTemplateName(longName);
+            Assert.EndsWith(" 2 template", numbered);
+            Assert.True(numbered.Length <= ProductLogsValidator.MaxTemplateNameLength);
+
+            var name = service.TakeOwnTemplate(product.Id, Admin).Value.Model.ProductType;
+            var module = new string('m', 64);
+            Assert.True(service.SaveTemplateModule(name, null, Folder(module, "logs", ("requests", "requests-*.log", ".a = 1"), ("errors", "errors-*.log", ".b = 2")), null, Admin).Success);
+
+            var parsings = service.GetProductType(name).Value.Parsings.Select(p => p.Name).ToList();
+            Assert.Equal(2, parsings.Distinct().Count());
+            Assert.All(parsings, p => Assert.True(p.Length <= ProductLogsValidator.MaxParsingNameLength));
+        }
+
+        // Codex review: a first write refused against the product itself (a container it lists) made the template anyway.
+        [Fact]
+        public async Task AFirstWriteRefusedForTheProductsOwnContainer_LeavesNothing()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var name = service.FreeOwnTemplateName(product.DisplayName);
+
+            Assert.True(service.SetModuleFolders(product.Id, [], Admin, containers: [new LogModuleContainer { Module = "worker", Name = "shop-api" }]).Success);
+            var before = service.GetProduct(product.Id).Value.Model;
+
+            // Refused by the template's write, after the template was made for the product: the collision with its own container.
+            Assert.Equal("modules[0].defaultContainer.name", Assert.Single(service.SaveOwnTemplateModule(product.Id, Docker("api", "shop-api"), Admin).Errors).Key);
+            Assert.Null(service.GetProduct(product.Id).Value.Model.ProductType);
+            Assert.Equal(before.ModuleContainers, service.GetProduct(product.Id).Value.Model.ModuleContainers);
+            Assert.False(service.GetProductType(name).Success);
+        }
     }
 }

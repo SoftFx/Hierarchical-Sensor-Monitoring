@@ -33,15 +33,19 @@ namespace HSMServer.Core.ProductLogs
         public const string DockerKindName = "app";
 
 
-        /// <summary>The template a product gets when it has none: "&lt;product&gt; template", cut to the length of a template's name.</summary>
-        public static string OwnTemplateName(string productName)
+        /// <summary>
+        /// The template a product gets when it has none: "&lt;product&gt; template", or "&lt;product&gt; N template" for a
+        /// <paramref name="number"/> above 1; the product's name is cut so the whole fits the length of a template's name.
+        /// </summary>
+        public static string OwnTemplateName(string productName, int number = 1)
         {
             var own = new string((productName ?? string.Empty).Where(c => !char.IsControl(c)).ToArray()).Trim();
-            var max = ProductLogsValidator.MaxTemplateNameLength - ProductLogsValidator.TemplateSuffix.Length;
+            var tail = (number > 1 ? $" {number}" : string.Empty) + ProductLogsValidator.TemplateSuffix;
+            var max = ProductLogsValidator.MaxTemplateNameLength - tail.Length;
 
             own = own.Length > max ? own[..max].TrimEnd() : own;
 
-            return (own.Length == 0 ? "Product" : own) + ProductLogsValidator.TemplateSuffix;
+            return (own.Length == 0 ? "Product" : own) + tail;
         }
 
         /// <summary>
@@ -61,7 +65,16 @@ namespace HSMServer.Core.ProductLogs
                 var name = FreeOwnTemplateName(product.DisplayName);
                 var created = CreateTemplate(name, null, initiator);
 
-                return created.Success ? SetProductType(productId, name, initiator) : Fail<ProductLogsView, LogProductType>(created);
+                if (!created.Success)
+                    return Fail<ProductLogsView, LogProductType>(created);
+
+                var taken = SetProductType(productId, name, initiator);
+
+                // A product that cannot take it leaves no template behind.
+                if (!taken.Success)
+                    DeleteType(name, initiator);
+
+                return taken;
             }
         }
 
@@ -72,7 +85,7 @@ namespace HSMServer.Core.ProductLogs
 
             lock (_lock)
                 for (var i = 2; _types.ContainsKey(name) || _unreadableRows.Contains(TypeRowKey(name)); i++)
-                    name = OwnTemplateName($"{OwnTemplateName(productName)[..^ProductLogsValidator.TemplateSuffix.Length]} {i}");
+                    name = OwnTemplateName(productName, i);
 
             return name;
         }
@@ -171,12 +184,23 @@ namespace HSMServer.Core.ProductLogs
                 if (errors.Any)
                     return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
 
+                var before = ModelOf(product);
                 var taken = TakeOwnTemplate(productId, initiator);
 
                 if (!taken.Success)
                     return Fail<LogProductType, ProductLogsView>(taken);
 
-                return SaveTemplateModule(taken.Value.Model.ProductType, null, module, null, initiator);
+                var saved = SaveTemplateModule(name, null, module, null, initiator);
+
+                // Refused against the product (a container it lists itself, the cap of its sources): the product goes back to
+                // no template and the template made for it is removed, so a refused first write leaves nothing.
+                if (!saved.Success && TryGetRoot(productId, out product))
+                {
+                    SaveSources(product, before, initiator, [new("Product type", name, "")]);
+                    DeleteType(name, initiator);
+                }
+
+                return saved;
             }
         }
 
@@ -226,8 +250,9 @@ namespace HSMServer.Core.ProductLogs
 
                 var name = Cut($"{module.Name}/{kind}");
 
+                // The number is kept when the name is cut, so each try is another name.
                 for (var i = 2; taken.Contains(name); i++)
-                    name = Cut($"{module.Name}/{kind} {i}");
+                    name = Cut($"{module.Name}/{kind}", $" {i}");
 
                 taken.Add(name);
                 parsings.RemoveAll(p => p.Name == name);
@@ -305,7 +330,12 @@ namespace HSMServer.Core.ProductLogs
             return [.. parsings.Where(p => used.Contains(p.Name))];
         }
 
-        private static string Cut(string name) => name.Length <= ProductLogsValidator.MaxParsingNameLength ? name : name[..ProductLogsValidator.MaxParsingNameLength].TrimEnd();
+        private static string Cut(string name, string tail = "")
+        {
+            var max = ProductLogsValidator.MaxParsingNameLength - tail.Length;
+
+            return (name.Length <= max ? name : name[..max].TrimEnd()) + tail;
+        }
 
         private static ProductLogsResult<T> Fail<T, TOther>(ProductLogsResult<TOther> failed) => failed.Outcome switch
         {

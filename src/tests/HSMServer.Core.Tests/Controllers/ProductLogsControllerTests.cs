@@ -603,7 +603,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.Names), false, c => c.Names()),
             new(nameof(ProductLogsController.Grid), false, c => c.Grid(_page)),
             new(nameof(ProductLogsController.Details), false, c => c.Details(product, _page)),
-            new(nameof(ProductLogsController.Template), false, c => c.Template(type, _page)),
+            new(nameof(ProductLogsController.Template), false, c => c.Template(type, null, _page)),
             new(nameof(ProductLogsController.SetProductTemplate), true, c => c.SetProductTemplate(product, new SetLogProductTemplateRequest { Template = type }, _page)),
             new(nameof(ProductLogsController.CreateTemplate), true, c => c.CreateTemplate(new CreateLogTemplateRequest { Name = UniqueType() }, _page)),
             new(nameof(ProductLogsController.SaveTemplateModule), true, c => c.SaveTemplateModule(type,
