@@ -99,9 +99,10 @@ impl ReadErrors {
         {
             return;
         }
-        let Some(source) = label("component_id") else {
+        let Some(id) = label("component_id") else {
             return;
         };
+        let source = crate::topology::configured_source(&id).to_string();
         let Some(kind) = label("error_code").or_else(|| label("error_type")) else {
             return;
         };

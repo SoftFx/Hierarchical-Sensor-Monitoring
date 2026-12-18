@@ -67,7 +67,7 @@ use crate::prune::{self, Pruned};
 use crate::schema;
 use crate::service::VectorService;
 use crate::status::LocalStatus;
-use crate::topology::Topology;
+use crate::topology::{configured_source, Topology};
 
 pub mod local;
 #[cfg(target_os = "linux")]
@@ -603,6 +603,24 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             }
         }
         products
+    }
+
+    /// The container names each source of the files in effect reads through the Docker socket, as an
+    /// agent before 0.19.0 rendered them.
+    pub fn read_through_docker(&self) -> BTreeMap<String, Vec<String>> {
+        let mut names = BTreeMap::new();
+        for text in read_set(&self.layout.config_dir())
+            .unwrap_or_default()
+            .values()
+        {
+            let file: Value = serde_json::from_str(text).unwrap_or_default();
+            for (id, source) in file["sources"].as_object().into_iter().flatten() {
+                if let Ok(read) = serde_json::from_value(source["include_containers"].clone()) {
+                    names.insert(id.clone(), read);
+                }
+            }
+        }
+        names
     }
 
     fn save_applied(&self, state: &AppliedState) -> Result<(), String> {
@@ -1484,6 +1502,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             &self.layout.data_dir(),
             |name| {
                 !keep.contains(name)
+                    && !keep.contains(configured_source(name))
                     && if additional::tag_of_name(name).is_some() {
                         report.additional.may_sweep(name)
                     } else {

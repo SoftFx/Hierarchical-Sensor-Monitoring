@@ -26,6 +26,15 @@ use serde_json::{Map, Value};
 
 use crate::fingerprint::{FingerprintSettings, DEFAULT_MAX_LINE_BYTES};
 
+/// What the id of the `file` source that reads a container source's log files adds to the
+/// source's own (`crate::docker_files`).
+pub const CONTAINER_FILES: &str = "__files";
+
+/// The source of the configuration a source of Vector's is of.
+pub fn configured_source(id: &str) -> &str {
+    id.strip_suffix(CONTAINER_FILES).unwrap_or(id)
+}
+
 /// What kind of component an id names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -157,12 +166,15 @@ impl Topology {
         Ok(())
     }
 
-    /// Every `file` source, with what blocks deletion for it.
+    /// Every `file` source, with what blocks deletion for it. Not those of containers
+    /// ([`CONTAINER_FILES`]): Docker rotates and deletes its files, the agent never does.
     pub fn file_sources(&self) -> Vec<FileSource> {
         self.components
             .values()
             .filter(|component| {
-                component.kind == Kind::Source && component.component_type == "file"
+                component.kind == Kind::Source
+                    && component.component_type == "file"
+                    && !component.id.ends_with(CONTAINER_FILES)
             })
             .map(|component| self.file_source(component))
             .collect()

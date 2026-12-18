@@ -3,7 +3,7 @@
 //! source. The Linux helper (`crate::helper`) and the Windows agent (`crate::win::agent`) build
 //! their status with these.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::apply::{ApplyReport, FileOutcome, VectorOutcome};
@@ -210,14 +210,8 @@ pub struct NotReadJudge {
 }
 
 impl NotReadJudge {
-    /// The sources Vector does not read after `pass`, the errors of the `handled` containers (held,
-    /// reported on their own) left out.
-    pub fn judge(
-        &mut self,
-        pass: &PassReadErrors,
-        handled: &BTreeSet<String>,
-        now: Instant,
-    ) -> Vec<NotRead> {
+    /// The sources Vector does not read after `pass`.
+    pub fn judge(&mut self, pass: &PassReadErrors, now: Instant) -> Vec<NotRead> {
         let mut kept_failing = BTreeMap::new();
         for (key, &count) in &pass.0 {
             match self.before.get(key) {
@@ -231,7 +225,7 @@ impl NotReadJudge {
             }
         }
         self.before.clone_from(&pass.0);
-        for entry in not_read_sources(&PassReadErrors(kept_failing), handled) {
+        for entry in not_read_sources(&PassReadErrors(kept_failing)) {
             self.found.insert(entry.source.clone(), (entry, now));
         }
         self.found
@@ -243,19 +237,11 @@ impl NotReadJudge {
     }
 }
 
-/// One entry per source of `pass` (#2101): how many read errors, of which kinds, and the
-/// containers named. The errors of `handled` containers (those the agent reports on their own) are
-/// left out; a source left with none is not listed. [`NotReadJudge`] decides which errors count.
-pub fn not_read_sources(pass: &PassReadErrors, handled: &BTreeSet<String>) -> Vec<NotRead> {
+/// One entry per source of `pass` (#2101): how many read errors, and of which kinds.
+/// [`NotReadJudge`] decides which errors count.
+pub fn not_read_sources(pass: &PassReadErrors) -> Vec<NotRead> {
     let mut by_source: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
     for (key, &count) in &pass.0 {
-        if key
-            .container
-            .as_ref()
-            .is_some_and(|id| handled.contains(id))
-        {
-            continue;
-        }
         let kind = match &key.container {
             Some(id) => format!("{} (container {})", key.kind, short_id(id)),
             None => key.kind.clone(),
@@ -880,37 +866,32 @@ mod tests {
                     .collect(),
             )
         };
-        let none = BTreeSet::new();
         let start = Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
         let mut judge = NotReadJudge::default();
 
         // Once each, in different series and passes: nothing.
         assert!(judge
-            .judge(&pass(&[("src-docker", "parser_failed", 1)]), &none, at(0))
+            .judge(&pass(&[("src-docker", "parser_failed", 1)]), at(0))
             .is_empty());
         assert!(judge
-            .judge(
-                &pass(&[("src-docker", "connection_failed", 1)]),
-                &none,
-                at(30)
-            )
+            .judge(&pass(&[("src-docker", "connection_failed", 1)]), at(30))
             .is_empty());
-        assert!(judge.judge(&pass(&[]), &none, at(60)).is_empty());
+        assert!(judge.judge(&pass(&[]), at(60)).is_empty());
         // Ten at once: found.
-        let found = judge.judge(&pass(&[("src-app", "globbing", 10)]), &none, at(90));
+        let found = judge.judge(&pass(&[("src-app", "globbing", 10)]), at(90));
         assert_eq!(found.len(), 1);
         assert!(found[0]
             .detail
             .starts_with("Vector reported 10 read errors for it recently"));
         // Kept for the probe's period, then gone.
-        assert_eq!(judge.judge(&pass(&[]), &none, at(150)), found);
-        assert!(judge.judge(&pass(&[]), &none, at(151)).is_empty());
+        assert_eq!(judge.judge(&pass(&[]), at(150)), found);
+        assert!(judge.judge(&pass(&[]), at(151)).is_empty());
         // Two passes in a row: found, with both passes' errors.
         assert!(judge
-            .judge(&pass(&[("src-app", "globbing", 1)]), &none, at(180))
+            .judge(&pass(&[("src-app", "globbing", 1)]), at(180))
             .is_empty());
-        let found = judge.judge(&pass(&[("src-app", "globbing", 2)]), &none, at(210));
+        let found = judge.judge(&pass(&[("src-app", "globbing", 2)]), at(210));
         assert_eq!(found.len(), 1);
         assert!(found[0]
             .detail
@@ -976,7 +957,7 @@ mod tests {
             2000
         );
 
-        let not_read = not_read_sources(&pass, &BTreeSet::new());
+        let not_read = not_read_sources(&pass);
         assert_eq!(
             not_read,
             vec![
@@ -997,9 +978,6 @@ mod tests {
                 },
             ]
         );
-        // The held container is reported on its own: its source has no line left.
-        let handled = BTreeSet::from([id.to_string()]);
-        assert_eq!(not_read_sources(&pass, &handled).len(), 1);
 
         let mut status = Status::new(1, 2);
         status.sources.insert(

@@ -110,8 +110,8 @@ fn the_servers_host_configuration_is_what_the_helper_takes() {
 /// source per module, with the container names, the category's start pattern and what the product
 /// lists (`module`), its stamp and the category's parsing chain, and an administrator's source
 /// `shop` that leaves out what the modules read (`leaveOut`), is taken as every other file. After
-/// the claims (`claims::decide`, one product) the source `shop` leaves the modules' prefixes
-/// out through `excludeContainers` and their exact names through its stamp.
+/// the claims (`claims::decide`, one product) the source `shop` itself drops the
+/// modules' containers. Vector is given files only (#2208).
 #[test]
 fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
     let (path, text) = golden_file(
@@ -171,19 +171,22 @@ fn the_servers_module_containers_configuration_is_what_the_helper_takes() {
         serde_json::from_str(&schema::render(&file.spec, &policy).unwrap()).unwrap()
     };
     let shop = render("src-shop");
-    let stamp = shop["transforms"]["stamp-shop"]["source"].as_str().unwrap();
-    assert!(
-        stamp.starts_with(&schema::exact_names_guard(&[
-            "shop-api".to_string(),
-            "shop-cron".to_string()
-        ])),
-        "{stamp}"
-    );
+    let source = shop["transforms"]["src-shop"]["source"].as_str().unwrap();
+    for test in [
+        "hsm_c == \"shop-api\"",
+        "hsm_c == \"shop-cron\"",
+        "starts_with(hsm_c, \"shop-job-\")",
+        "starts_with(hsm_c, \"shop-worker-\")",
+    ] {
+        assert!(source.contains(test), "{test}: {source}");
+    }
     let api = render("src-container-api-out-8ea92975");
-    assert!(api["sources"]["src-container-api-out-8ea92975"]["multiline"].is_object());
-    assert!(api["sources"]["src-container-api-out-8ea92975"]
-        .get("module")
-        .is_none());
+    assert!(api["transforms"]["src-container-api-out-8ea92975__lines"].is_object());
+    assert_eq!(api["sources"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        api["sources"]["src-container-api-out-8ea92975__files"]["type"],
+        "file"
+    );
 }
 
 /// The tag of the standard product's additional answer: `p` and the first 8 hex digits of its id.

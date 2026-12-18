@@ -124,7 +124,7 @@ impl InEffect {
                 let own_missing = own.is_none() && self.own_last.is_none();
                 let own = match own {
                     Some(own) => for_host(&own),
-                    None => self.own_last.clone().unwrap_or_default(),
+                    None => self.own_last.as_ref().map(for_host).unwrap_or_default(),
                 };
                 let products: Vec<Product> = handover
                     .products
@@ -143,7 +143,12 @@ impl InEffect {
                             if *held == p.configuration
                                 && mono.saturating_duration_since(*at) < retry_period =>
                         {
-                            self.last_good(p)
+                            self.last_good(p).map(|mut good| {
+                                // Its containers may have been made again since.
+                                let configuration = &mut good.product.configuration;
+                                *configuration = for_host(configuration);
+                                good
+                            })
                         }
                         _ => Some(Wanted {
                             product: p.clone(),

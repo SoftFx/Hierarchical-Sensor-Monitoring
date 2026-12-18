@@ -1,6 +1,6 @@
-//! One pass of the helper: read what Vector failed to read since the last pass (and hold the
-//! containers whose log Docker cannot read, `crate::containers`), apply the host configuration
-//! when it changed, survey the log files, track the lag, run the deletion rule when it is due, read
+//! One pass of the helper: read what Vector failed to read since the last pass, find the
+//! containers the sources name (`crate::containers`), apply the host configuration when it or
+//! they changed, survey the log files, track the lag, run the deletion rule when it is due, read
 //! Vector's metrics, and build the status the probe posts.
 
 use std::io;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::additional;
 use crate::apply::{policies_of, Applier, StateFs, Validator};
 use crate::configure::{InEffect, Inputs};
-use crate::containers::{ContainerGuard, DEFAULT_DOCKER_ROOT, STATE_FILE as HELD_CONTAINERS};
+use crate::containers::{Before, Containers};
 use crate::deletion::{Deleter, PassReport};
 use crate::files::Survey;
 use crate::host_config::{this_host_names, HostConfiguration, SourcePolicy};
@@ -64,8 +64,10 @@ pub struct Helper<V, S, M> {
     read_errors: ReadErrorTracker,
     /// Which sources Vector does not read, kept for the probe's period (#2101).
     not_read: NotReadJudge,
-    /// The containers not read because Docker cannot read their log (#2101).
-    pub containers: ContainerGuard,
+    /// Docker's containers on this host (#2208).
+    pub containers: Containers,
+    /// Docker's folder Vector was restarted for, to see it.
+    shown: Option<(u64, u64)>,
     /// The names this host goes by for a source marked with a `host` (#2118, part 4): `None`
     /// reads them every pass ([`this_host_names`]); the tests set them.
     pub host_names: Option<Vec<String>>,
@@ -73,10 +75,7 @@ pub struct Helper<V, S, M> {
 
 impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
     pub fn new(applier: Applier<V, S, M>, deleter: Deleter, settings: Settings) -> Self {
-        let containers = ContainerGuard::new(
-            applier.layout.state_dir().join(HELD_CONTAINERS),
-            DEFAULT_DOCKER_ROOT.into(),
-        );
+        let containers = Containers::new(applier.layout.state_dir());
         Self {
             applier,
             deleter,
@@ -91,6 +90,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             read_errors: ReadErrorTracker::default(),
             not_read: NotReadJudge::default(),
             containers,
+            shown: None,
             host_names: None,
         }
     }
@@ -111,7 +111,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
     ) {
         // 0. The host's policy. Without a good one nothing is applied and nothing deleted.
         let policy = match Policy::read_from(&self.settings.policy) {
-            Ok(policy) => Some(policy),
+            Ok(mut policy) => {
+                let platform = &mut policy.platform;
+                platform.containers.clone_from(&self.containers.folder);
+                platform.unpacked = self.applier.layout.shared_dir().join("unpacked");
+                Some(policy)
+            }
             Err(error) => {
                 let problem = format!("{error}: nothing is applied or deleted");
                 status.handover = Some(problem.clone());
@@ -135,20 +140,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status.problems.extend(crate::view::root_problems(policy));
         }
 
-        // What Vector failed to read since the last pass, and the containers it re-reads an error
-        // line of in a loop: those are held (left out of their sources) before the configuration
-        // is applied (#2101). Without a reading nothing is measured or changed: the errors are one
-        // reading of their own, so a connection that closes after a scrape is not taken for an
-        // empty one, and the next reading is measured from the last there was.
-        let now_ms = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        // What Vector failed to read since the last pass. Without a reading nothing is measured: the
+        // errors are one reading of their own, so a connection that closes after a scrape is not
+        // taken for an empty one, and the next reading is measured from the last there was.
+        let now_ms = unix_ms(now);
         let read_errors = match self.applier.metrics.read_errors() {
             Ok(errors) => self.read_errors.measure(&errors),
             Err(_) => PassReadErrors::default(),
         };
-        let held = self.containers.update(&read_errors, now_ms);
-        self.notes.extend(held);
 
         // 1. The configuration: the own one and the additional products' beside it (#2118 part
         // 6c), the step both agents share (`crate::configure`). A product refused alone never
@@ -174,10 +173,24 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         // out (`HostConfiguration::for_host`). Read once, when there is something to apply.
         let names = std::cell::OnceCell::new();
         let host_names = &self.host_names;
+        // Then the containers of this host are written into the sources that name them (#2208).
+        let applier = &mut self.applier;
+        let products = handover.iter().flatten().flat_map(|h| &h.products);
+        self.containers.learn(
+            own.iter()
+                .flatten()
+                .chain(products.map(|product| &product.configuration)),
+            matches!(own, Ok(Some(_))) && handover.is_ok(),
+            || Before {
+                names: applier.read_through_docker(),
+                stopped_ms: applier.service.last_stop().map(unix_ms),
+            },
+            now_ms,
+        );
         let containers = &self.containers;
         let for_host = |c: &HostConfiguration| {
             let names = names.get_or_init(|| host_names.clone().unwrap_or_else(this_host_names));
-            containers.exclude_in(&c.for_host(names), now_ms)
+            containers.fill(&c.for_host(names))
         };
         self.in_effect.step(
             &mut self.applier,
@@ -192,6 +205,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status,
             &mut self.notes,
         );
+        self.show_containers();
         let policies: Vec<SourcePolicy> = self
             .in_effect
             .applied
@@ -273,25 +287,41 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             self.deletion.as_ref().map(|(report, _)| report),
         );
 
-        // 6. What Vector does not read: the containers held, the sources it reported read errors
-        // for (#2101); and what the container sources say of one another (#2118).
-        // A hold outlives its source: one that is gone says nothing, or it would keep its place
-        // among the sensors.
-        let sent = |entry: &NotRead| match &self.in_effect.applied {
-            Some((_, _, report, _)) => report.sources.contains_key(&entry.source),
-            None => true,
+        // 6. What is not read: containers the sources name (#2208), the sources Vector reported read
+        // errors for (#2101); and what the container sources say of one another (#2118).
+        let mut not_read: Vec<NotRead> = match &self.in_effect.applied {
+            Some((configuration, _, _, _)) => self.containers.not_read(configuration, running),
+            None => Vec::new(),
         };
-        let mut not_read: Vec<NotRead> = self.containers.not_read(now_ms);
-        not_read.retain(sent);
-        not_read.extend(
-            self.not_read
-                .judge(&read_errors, &self.containers.held_ids(now_ms), mono),
-        );
+        not_read.extend(self.not_read.judge(&read_errors, mono));
         mark(status, self.in_effect.claims.clone(), not_read);
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
         }
     }
+
+    /// Restart a running Vector that does not see Docker's folder as it is now (Docker came after
+    /// Vector started): its view is made when it starts. Once for each folder.
+    fn show_containers(&mut self) {
+        let folder = self.containers.not_in_view();
+        if folder.is_none() || folder == self.shown {
+            return;
+        }
+        if !matches!(self.applier.service.is_active(), Ok(true)) {
+            return;
+        }
+        self.shown = folder;
+        self.applier.metrics.forget();
+        self.notes.push(match self.applier.service.restart() {
+            Ok(()) => "Vector restarted to see Docker's folder".into(),
+            Err(error) => format!("cannot restart Vector to see Docker's folder: {error}"),
+        });
+    }
+}
+
+fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn not_found(path: &Path) -> bool {

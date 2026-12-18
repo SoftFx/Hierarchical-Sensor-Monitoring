@@ -297,7 +297,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
             &survey,
             self.deletion.as_ref().map(|(report, _)| report),
         );
-        let not_read = self.not_read.judge(&read_errors, &Default::default(), mono);
+        let not_read = self.not_read.judge(&read_errors, mono);
         mark(&mut status, Default::default(), not_read);
         status
     }

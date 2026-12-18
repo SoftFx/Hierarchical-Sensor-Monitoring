@@ -922,6 +922,10 @@ mod linux {
                     eprintln!("hsm-linux-probe-logs: stopping");
                     return ExitCode::SUCCESS;
                 }
+                // A container that came, went or was made again does not wait for the next pass.
+                if helper.containers.changed() {
+                    break;
+                }
                 std::thread::sleep(TICK);
             }
         }

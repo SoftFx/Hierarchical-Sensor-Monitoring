@@ -103,7 +103,7 @@ pub fn open_root(root: &Path) -> Result<Option<OwnedFd>, String> {
 }
 
 /// [`open_root`] with `trusted` standing for root (see [`replaceable_trusting`]).
-fn open_root_trusting(root: &Path, trusted: &[u32]) -> Result<Option<OwnedFd>, String> {
+pub fn open_root_trusting(root: &Path, trusted: &[u32]) -> Result<Option<OwnedFd>, String> {
     if !is_plain_absolute(root) || root == Path::new("/") {
         return Err("not a plain absolute folder below /".into());
     }

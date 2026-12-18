@@ -86,6 +86,8 @@ pub mod configure;
 pub mod containers;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
+#[cfg(feature = "helper")]
+pub mod docker_files;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod explain;
 #[cfg(all(any(target_os = "linux", windows), feature = "helper"))]

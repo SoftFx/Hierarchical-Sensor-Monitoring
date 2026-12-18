@@ -12,7 +12,8 @@
 //!   `readRoots`; a source marked `logFilesOnly`, a module's folder of #2118, reads only the
 //!   extensions of [`LOG_FILE_EXTENSIONS`]; a `startPattern`, a regex the helper compiles, becomes
 //!   Vector's `multiline`), `journald` (units only, at least one), `docker_logs` (name, image and label
-//!   filters only: the default socket, no TLS);
+//!   filters only: the helper finds the containers and renders Vector's `file` source of Docker's own
+//!   log files, `crate::docker_files`);
 //! * a Windows agent's sources instead (#2040, part W2; the policy's [`Platform`] says which,
 //!   [`FileSpec::parse_for`]): `file` with a `root` (`convention`, the agent's
 //!   `%ProgramData%\HSM\logs`, or a drive-letter folder) and masks relative to it, and
@@ -42,9 +43,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::docker_files;
 use crate::host_config::SourcePolicy;
 use crate::platform::{self, PathFlavor, Platform};
 use crate::policy::{is_plain_absolute, Policy};
+use crate::topology::{configured_source, CONTAINER_FILES};
 
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
 /// `reverse_dns`), read the environment (`get_env_var`), read or change secrets (`get_secret`,
@@ -181,14 +184,16 @@ pub struct DockerLogsSourceSpec {
     pub include_images: Vec<String>,
     #[serde(default)]
     pub include_labels: Vec<String>,
+    /// The containers of this host it reads (#2208). The helper writes it
+    /// (`crate::containers`), whatever a server sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<FoundContainer>,
     /// The containers another source reads instead of this one (#2118, 0.18.18). The helper writes
-    /// it itself ([`crate::claims`]) and takes out what a server sent. Vector's own filters match
-    /// by prefix only, so an exact name is dropped by the remap that reads the source, its stamp
-    /// ([`exact_names_guard`]).
+    /// it itself ([`crate::claims`]) and takes out what a server sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
-    /// The regex a record starts with (#2118, 0.18.18): rendered as Vector's `multiline`, as on a
-    /// `file` source ([`check_start_pattern`]).
+    /// The regex a record starts with (#2118, 0.18.18), as on a `file` source
+    /// ([`check_start_pattern`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_pattern: Option<String>,
     /// The source of a product's module (#2118, 0.18.18): what the product lists for it, for the
@@ -200,6 +205,24 @@ pub struct DockerLogsSourceSpec {
     /// ([`crate::claims`]). Never rendered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leave_out: Vec<LeaveOut>,
+}
+
+/// A container the helper found for a source (#2208): what its log files are read and its records
+/// are described by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FoundContainer {
+    pub id: String,
+    pub name: String,
+    /// When it was created, as Docker writes it.
+    pub created: String,
+    pub image: String,
+    pub labels: BTreeMap<String, String>,
+    /// How many rotated files Docker keeps of its log, and whether it compresses them.
+    pub rotated: u32,
+    pub compressed: bool,
+    /// Its lines from before this time (Unix, ms) are not this source's.
+    pub since_ms: i64,
 }
 
 /// What a product lists for the module a `docker_logs` source reads (#2118, 0.18.18).
@@ -241,17 +264,6 @@ pub struct LeaveOut {
 pub struct LeftOut {
     pub container: NamedContainer,
     pub to: String,
-}
-
-impl DockerLogsSourceSpec {
-    /// The names left out, the prefixes or the exact ones.
-    fn left_out_names(&self, prefix: bool) -> Vec<String> {
-        self.left_out
-            .iter()
-            .filter(|left| left.container.prefix == prefix)
-            .map(|left| left.container.name.clone())
-            .collect()
-    }
 }
 
 /// A container name, exact or a prefix (#2118, 0.18.18).
@@ -753,20 +765,9 @@ pub fn check_start_pattern(what: &str, pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The VRL line that drops the lines of the containers named exactly `names` (#2118, 0.18.18):
-/// Vector sets `container_name` without Docker's leading `/`, and the remap drops an event it
-/// aborts on (`drop_on_abort`, Vector's default, which [`check_docker_extras`] holds).
-pub fn exact_names_guard(names: &[String]) -> String {
-    let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
-    format!(
-        "if includes([{}], replace(string(.container_name) ?? \"\", r'^/', \"\")) {{ abort }}\n",
-        quoted.join(", ")
-    )
-}
-
 /// A container name as the policy takes a filter: 1 to 128 of `A-Z a-z 0-9 _ . -`, starting with
-/// a letter or digit. Nothing else may go into the VRL of [`exact_names_guard`].
-fn check_container_name(what: &str, name: &str) -> Result<(), String> {
+/// a letter or digit.
+pub(crate) fn check_container_name(what: &str, name: &str) -> Result<(), String> {
     let valid = (1..=128).contains(&name.len())
         && name
             .bytes()
@@ -803,15 +804,8 @@ fn product_id_pattern() -> &'static Regex {
 
 /// What a `docker_logs` source carries for the module containers (#2118, 0.18.18): its start
 /// pattern, the module it reads (each name once, the names of `includeContainers`, each with the
-/// time it was listed), what it leaves out for its product's modules, and the exact names it
-/// leaves out, which one remap of its file must read it to drop (its stamp, which drops what it
-/// aborts on).
-fn check_docker_extras(
-    what: &str,
-    id: &str,
-    docker: &DockerLogsSourceSpec,
-    spec: &FileSpec,
-) -> Result<(), String> {
+/// time it was listed), what it leaves out for its product's modules, and what the helper wrote.
+fn check_docker_extras(what: &str, id: &str, docker: &DockerLogsSourceSpec) -> Result<(), String> {
     if let Some(pattern) = &docker.start_pattern {
         check_start_pattern(&format!("{what}: startPattern"), pattern)?;
     }
@@ -873,38 +867,18 @@ fn check_docker_extras(
     for left in &docker.left_out {
         check_container_name(&format!("{what}: leftOut"), &left.container.name)?;
     }
-    if docker.left_out.iter().any(|left| !left.container.prefix) {
-        let read_by_a_sink = spec.sinks.values().any(|sink| {
-            let SinkSpec::Http(http) = sink;
-            http.inputs.iter().any(|input| input == id)
-        });
-        let readers: Vec<&TransformSpec> = spec
-            .transforms
-            .values()
-            .filter(|transform| {
-                let inputs = match transform {
-                    TransformSpec::Remap(remap) => &remap.inputs,
-                    TransformSpec::Route(route) => &route.inputs,
-                    TransformSpec::Filter(filter) => &filter.inputs,
-                };
-                inputs.iter().any(|input| input == id)
-            })
-            .collect();
-        let dropping = matches!(
-            readers.as_slice(),
-            [TransformSpec::Remap(RemapSpec {
-                drop_on_abort: None | Some(true),
-                reroute_dropped: None | Some(false),
-                ..
-            })]
-        );
-        if !dropping || read_by_a_sink {
-            return Err(format!(
-                "{what}: leftOut needs one remap of the file to read the source and drop what it aborts on"
-            ));
+    for found in &docker.found {
+        if !is_container_id(&found.id) {
+            return Err(format!("{what}: found: not a container id"));
         }
+        check_container_name(&format!("{what}: found"), &found.name)?;
     }
     Ok(())
+}
+
+/// Whether `id` is a whole container id as Docker writes it: the name of the container's folder.
+pub(crate) fn is_container_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The folder a pattern reads under: the part before its first wildcard, up to its last `/`.
@@ -1006,6 +980,9 @@ impl FileSpec {
             if !ids.insert(id) {
                 return Err(format!("component id '{id}' is given twice"));
             }
+            if docker_files::SUFFIXES.iter().any(|s| id.ends_with(s)) {
+                return Err(format!("component id '{id}' is one the agent generates"));
+            }
         }
         for (id, source) in &self.sources {
             let what = format!("source '{id}'");
@@ -1094,7 +1071,7 @@ impl FileSpec {
                     {
                         plain(&format!("{what}: filter"), filter, 256)?;
                     }
-                    check_docker_extras(&what, id, docker, self)?;
+                    check_docker_extras(&what, id, docker)?;
                 }
             }
         }
@@ -1165,6 +1142,7 @@ impl FileSpec {
     /// policy of that platform: a Windows source's masks become absolute patterns under its root.
     pub fn render_for(&self, platform: &Platform) -> String {
         let mut sources = Map::new();
+        let mut transforms = Map::new();
         for (id, source) in &self.sources {
             let table = match source {
                 SourceSpec::File(file) => {
@@ -1210,29 +1188,8 @@ impl FileSpec {
                     "exclude_units": journald.exclude_units,
                 }),
                 SourceSpec::DockerLogs(docker) => {
-                    let mut table = json!({"type": "docker_logs"});
-                    let mut excluded = docker.exclude_containers.clone();
-                    excluded.extend(docker.left_out_names(true));
-                    for (key, list) in [
-                        ("include_containers", &docker.include_containers),
-                        ("exclude_containers", &excluded),
-                        ("include_images", &docker.include_images),
-                        ("include_labels", &docker.include_labels),
-                    ] {
-                        if !list.is_empty() {
-                            table[key] = json!(list);
-                        }
-                    }
-                    if let Some(pattern) = &docker.start_pattern {
-                        // As on a `file` source: each container's lines are joined per stream.
-                        table["multiline"] = json!({
-                            "start_pattern": pattern,
-                            "condition_pattern": pattern,
-                            "mode": "halt_before",
-                            "timeout_ms": MULTILINE_TIMEOUT_MS,
-                        });
-                    }
-                    table
+                    docker_files::render(id, docker, platform, &mut sources, &mut transforms);
+                    continue;
                 }
                 SourceSpec::WindowsEventLog(events) => {
                     // Only new events on the first subscription (owner decision 8 of W2).
@@ -1249,27 +1206,13 @@ impl FileSpec {
             };
             sources.insert(id.clone(), table);
         }
-        let mut transforms = Map::new();
         for (id, transform) in &self.transforms {
             let table = match transform {
                 TransformSpec::Remap(remap) => {
-                    // The exact names a container source it reads leaves out (checked: one remap
-                    // reads such a source), dropped before anything else runs.
-                    let guards: String = remap
-                        .inputs
-                        .iter()
-                        .filter_map(|input| match self.sources.get(input) {
-                            Some(SourceSpec::DockerLogs(docker)) => {
-                                let names = docker.left_out_names(false);
-                                (!names.is_empty()).then(|| exact_names_guard(&names))
-                            }
-                            _ => None,
-                        })
-                        .collect();
                     let mut table = json!({
                         "type": "remap",
                         "inputs": remap.inputs,
-                        "source": format!("{guards}{}", remap.source),
+                        "source": remap.source,
                     });
                     for (key, value) in [
                         ("drop_on_abort", remap.drop_on_abort),
@@ -1451,6 +1394,33 @@ pub fn render(spec: &Value, policy: &Policy) -> Result<String, String> {
     Ok(spec.render_for(&policy.platform))
 }
 
+/// A container source's files (`crate::docker_files`) are in Docker's folder or the helper's copies,
+/// and its containers are the policy's.
+fn check_container_files(
+    id: &str,
+    source: &Value,
+    file: &Value,
+    policy: &Policy,
+) -> Result<(), String> {
+    for pattern in source["include"].as_array().into_iter().flatten() {
+        let pattern = pattern.as_str().ok_or("an include that is not text")?;
+        check_pattern("include", pattern)?;
+        let platform = &policy.platform;
+        if !Path::new(pattern).starts_with(&platform.containers)
+            && !Path::new(pattern).starts_with(&platform.unpacked)
+        {
+            return Err(format!("'{pattern}' is no container log"));
+        }
+    }
+    let names = docker_files::filters_of(file, configured_source(id)).unwrap_or_default();
+    if names.is_empty() {
+        return Err("no container names".into());
+    }
+    names
+        .iter()
+        .try_for_each(|name| policy.check_container(name))
+}
+
 /// A file already in effect still keeps to `policy` (which may have been narrowed since it was
 /// applied): its sinks post to allowed hosts and its `file` sources read under `readRoots`, its
 /// journal units, containers and Event Log channels are the policy's. Only files this module
@@ -1468,6 +1438,10 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
     let table = |section: &str| object.get(section).and_then(Value::as_object);
     for (id, source) in table("sources").into_iter().flatten() {
         match source.get("type").and_then(Value::as_str) {
+            Some("file") if id.ends_with(CONTAINER_FILES) && flavor == PathFlavor::Posix => {
+                check_container_files(id, source, &value, policy)
+                    .map_err(|error| format!("source '{id}': {error}"))?;
+            }
             Some("file") => {
                 for pattern in source
                     .get("include")
@@ -1503,6 +1477,7 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                         .map_err(|error| format!("source '{id}': {error}"))?;
                 }
             }
+            // `docker_logs`: as an agent before 0.19.0 rendered it, until the next apply.
             Some(kind @ ("journald" | "docker_logs")) if flavor == PathFlavor::Posix => {
                 let key = if kind == "journald" {
                     "include_units"
@@ -1533,7 +1508,8 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
     }
     for (id, transform) in table("transforms").into_iter().flatten() {
         match transform.get("type").and_then(Value::as_str) {
-            Some("remap" | "route" | "filter") => {}
+            // `reduce`: the helper's own, of a container source.
+            Some("remap" | "route" | "filter" | "reduce") => {}
             other => return Err(format!("transform '{id}': type {other:?} is not allowed")),
         }
     }
@@ -2205,6 +2181,8 @@ mod tests {
                 flavor: PathFlavor::Windows,
                 conventional_root: conventional.into(),
                 policy_file: format!(r"{program_data}\HSM\logs-policy.json"),
+                containers: Default::default(),
+                unpacked: Default::default(),
             };
             let policy = Policy {
                 sink_hosts: vec!["logs.example.com".into()],
@@ -2677,14 +2655,16 @@ mod tests {
     fn a_module_container_source_renders_without_what_the_claims_read() {
         let text = render(&module_containers(), &policy()).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            value["sources"]["ctr"],
-            json!({"type": "docker_logs", "include_containers": ["app-api", "app-worker-"]})
-        );
+        let sources: Vec<&String> = value["sources"].as_object().unwrap().keys().collect();
+        assert_eq!(sources, ["ctr__files"]);
+        assert_eq!(value["sources"]["ctr__files"]["type"], "file");
+        assert_eq!(value["transforms"]["stamp"]["inputs"], json!(["ctr"]));
         assert_eq!(
             value["transforms"]["stamp"]["source"],
             ".module = \"api\"\n"
         );
+        assert!(!text.contains("docker_logs\","), "{text}");
+        assert!(!text.contains("0a1b2c3d-"), "{text}");
         check_rendered(&text, &policy()).unwrap();
     }
 
@@ -2721,22 +2701,6 @@ mod tests {
             ("leaving out nothing", |s| {
                 s["sources"]["ctr"]["leaveOut"][0]["containers"] = json!([])
             }),
-            ("exact names on a source a sink reads", |s| {
-                s["sources"]["ctr"]["leftOut"] =
-                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
-                s["sinks"]["out"]["inputs"] = json!(["stamp", "ctr"]);
-            }),
-            ("exact names on a source no remap reads", |s| {
-                s["sources"]["ctr"]["leftOut"] =
-                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
-                s["transforms"]["stamp"] =
-                    json!({"type": "filter", "inputs": ["ctr"], "condition": "true"});
-            }),
-            ("exact names on a remap that keeps what it aborts on", |s| {
-                s["sources"]["ctr"]["leftOut"] =
-                    json!([{"container": {"name": "app-api"}, "to": "other"}]);
-                s["transforms"]["stamp"]["dropOnAbort"] = json!(false);
-            }),
             ("an exact name that is not a container's", |s| {
                 s["sources"]["ctr"]["leftOut"] =
                     json!([{"container": {"name": "\"]) { x } #"}, "to": "other"}]);
@@ -2762,43 +2726,99 @@ mod tests {
         }
     }
 
-    /// An exact name a source leaves out (the claims, #2118 0.18.18) is dropped by the remap that
-    /// reads it before anything else runs: Vector's own filter is a prefix, and takes the prefixes.
+    /// What a source leaves out to another (the claims, #2118 0.18.18) is dropped by the last
+    /// transform of the source itself, whatever reads it; its files are read all the same, so
+    /// taking the container back goes on where it is.
     #[test]
-    fn exact_names_a_source_leaves_out_are_dropped_by_its_stamp() {
+    fn names_a_source_leaves_out_are_dropped_by_the_source_itself() {
         let mut spec = module_containers();
         spec["sources"]["ctr"]["leftOut"] = json!([
             {"container": {"name": "app-api"}, "to": "other"},
-            {"container": {"name": "app-web-", "prefix": true}, "to": "other"},
-            {"container": {"name": "app-worker-9"}, "to": "other"}
+            {"container": {"name": "app-web-", "prefix": true}, "to": "other"}
         ]);
         let text = render(&spec, &policy()).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            value["transforms"]["stamp"]["source"],
-            "if includes([\"app-api\", \"app-worker-9\"], replace(string(.container_name) ?? \"\", r'^/', \"\")) { abort }\n.module = \"api\"\n"
+        let last = value["transforms"]["ctr"]["source"].as_str().unwrap();
+        assert!(
+            last.contains(
+                "\nif hsm_c == \"app-api\" || starts_with(hsm_c, \"app-web-\") { abort }\n"
+            ),
+            "{last}"
         );
         assert_eq!(
-            value["sources"]["ctr"]["exclude_containers"],
-            json!(["app-web-"])
+            value["transforms"]["stamp"]["source"],
+            ".module = \"api\"\n"
         );
         check_rendered(&text, &policy()).unwrap();
     }
 
+    /// The containers the helper found are read by their files, oldest first: the rotated ones
+    /// Docker may keep and the copies of the compressed ones. Only ids make paths.
+    #[test]
+    fn a_found_container_is_read_from_its_own_files() {
+        let id = "5d20c97e41ab".repeat(6)[..64].to_string();
+        let mut spec = module_containers();
+        spec["sources"]["ctr"]["found"] = json!([{
+            "id": id, "name": "app-api", "created": "2026-12-01T10:00:00.5Z", "image": "img:1",
+            "labels": {"a": "b\" }} { abort } SECRET[x] {{ y }} $HOME"}, "rotated": 2, "compressed": true,
+            "sinceMs": 1_764_000_000_000_i64
+        }]);
+        let text = render(&spec, &policy()).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let log = format!("/var/lib/docker/containers/{id}/{id}-json.log");
+        assert_eq!(
+            value["sources"]["ctr__files"]["include"],
+            json!([
+                format!("{log}.2"),
+                format!("{log}.1"),
+                log,
+                format!("/var/lib/hsm-vector/shared/unpacked/{id}/*.log")
+            ])
+        );
+        assert!(
+            !text.contains("SECRET[x]") && !text.contains("$HOME"),
+            "{text}"
+        );
+        assert!(text.contains("1764000000000"), "{text}");
+        check_rendered(&text, &policy()).unwrap();
+
+        for (what, bad) in [
+            ("a path for an id", json!("../../../etc")),
+            ("a short id", json!("5d20c97e41ab")),
+            ("an upper-case id", json!("A".repeat(64))),
+        ] {
+            let mut spec = spec.clone();
+            spec["sources"]["ctr"]["found"][0]["id"] = bad;
+            assert!(render(&spec, &policy()).is_err(), "{what}");
+        }
+    }
+
+    /// Ids the rendering makes are not the server's to use.
+    #[test]
+    fn an_id_the_rendering_makes_is_refused() {
+        let text = module_containers().to_string();
+        for suffix in crate::docker_files::SUFFIXES {
+            let spec = text.replace("\"ctr\"", &format!("\"ctr{suffix}\""));
+            let spec: Value = serde_json::from_str(&spec).unwrap();
+            assert!(render(&spec, &policy()).is_err(), "{suffix}: accepted");
+        }
+    }
+
     /// A container source takes a start pattern as a file source does (#2118, 0.18.18).
     #[test]
-    fn a_start_pattern_renders_as_multiline_on_a_container_source() {
+    fn a_start_pattern_joins_the_lines_of_a_container_source() {
         let pattern = r"^\d{4}-\d{2}-\d{2} ";
         let mut spec = module_containers();
         spec["sources"]["ctr"]["startPattern"] = json!(pattern);
         let text = render(&spec, &policy()).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            value["sources"]["ctr"]["multiline"],
-            json!({
-                "start_pattern": pattern, "condition_pattern": pattern,
-                "mode": "halt_before", "timeout_ms": MULTILINE_TIMEOUT_MS
-            })
+            value["transforms"]["ctr__lines"]["starts_when"],
+            format!("match(string!(.message), r'{pattern}')")
+        );
+        assert_eq!(
+            value["transforms"]["ctr"]["inputs"],
+            json!(["ctr__records"])
         );
         check_rendered(&text, &policy()).unwrap();
         spec["sources"]["ctr"]["startPattern"] = json!(r"^(\d{4}-");

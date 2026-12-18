@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use crate::additional::tag_of_name;
+use crate::docker_files;
 use crate::host_config::ConfigFile;
 use crate::platform::PathFlavor;
 use crate::schema::{
@@ -40,6 +41,7 @@ use crate::schema::{
     MAX_LISTED_CONTAINERS,
 };
 use crate::status::NotRead;
+use crate::topology::configured_source;
 
 /// The key of a containers convention: `src-containers` (the server keys the convention's source
 /// `containers`, ahead of any other source).
@@ -203,15 +205,20 @@ pub fn as_sent(spec: &Value) -> Value {
     with_left_out(spec, &BTreeMap::new())
 }
 
-/// What a file Vector keeps is known to read when only its text is (an agent before 0.18.18 applied
-/// it): the names it includes. What it leaves out is not known, so it counts as reading all.
+/// What a file Vector keeps is known to read when only its text is: the names it includes, as this
+/// agent renders them (`crate::docker_files`) or one before 0.19.0 did. What it leaves out is not
+/// known, so it counts as reading all.
 pub fn of_text(text: &str) -> Value {
     let file: Value = serde_json::from_str(text).unwrap_or_default();
     let read: serde_json::Map<String, Value> = tables(&file)
         .filter_map(|(id, source)| {
-            let include = source.get("include_containers")?;
+            let id = configured_source(id);
+            let include = match docker_files::filters_of(&file, id) {
+                Some(names) => json!(names),
+                None => source.get("include_containers")?.clone(),
+            };
             Some((
-                id.clone(),
+                id.to_string(),
                 json!({"type": "docker_logs", "includeContainers": include}),
             ))
         })

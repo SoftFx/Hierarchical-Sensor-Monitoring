@@ -88,6 +88,10 @@ pub trait VectorService {
         let _ = unit;
         Ok(None)
     }
+    /// When the service was last asked to stop; `None`: not since the host started, or not known.
+    fn last_stop(&mut self) -> Option<SystemTime> {
+        None
+    }
     fn is_active(&mut self) -> Result<bool, String>;
     /// Enable and start (`enable --now`); a running one is left running.
     fn enable_and_start(&mut self) -> Result<(), String>;
@@ -169,6 +173,23 @@ impl VectorService for Systemd {
         Ok(Some(UnitState::parse(&String::from_utf8_lossy(
             &output.stdout,
         ))))
+    }
+
+    fn last_stop(&mut self) -> Option<SystemTime> {
+        let output = self
+            .systemctl(&["show", "--value", "-p", "ActiveExitTimestampMonotonic"])
+            .ok()?;
+        let micros: u64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        // SAFETY: timespec is plain data that clock_gettime fills.
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid clock and a timespec to write into.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        let ago = now.checked_sub(Duration::from_micros(micros))?;
+        (micros > 0).then(|| SystemTime::now() - ago)
     }
 
     fn is_active(&mut self) -> Result<bool, String> {
