@@ -144,6 +144,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 Name = m.Name,
                 Kinds = [.. m.Kinds.Select(k => new LogTypeKindDto { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing, ReadsFrom = KindReadsFrom[k.ReadsFrom] })],
                 DefaultContainer = ToDto(m.DefaultContainer),
+                Folder = m.Folder,
             })],
             Parsings = [.. type.Parsings.Select(p => new LogParsingDto { Name = p.Name, StartPattern = p.StartPattern, Vrl = p.Vrl })],
             SwitchedOffKinds = [.. type.SwitchedOffKinds.Select(k => new LogSwitchedOffKindDto { Module = k.Module, Kind = k.Kind })],
@@ -211,6 +212,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 // The time a default was entered is the server's (LogDefaultContainerDto.EnteredAt): not read. Left out (null)
                 // keeps the module's default; {} (no name) removes it (ProductLogsService.SetTypeModules).
                 DefaultContainer = m.DefaultContainer is { } container ? new LogDefaultContainer { Name = container.Name, Prefix = container.Prefix ?? false } : null,
+                // Left out (null) keeps the module's folder; an empty one removes it (ProductLogsService.SetTypeModules).
+                Folder = m.Folder,
             })];
 
         public static IReadOnlyList<LogParsing> ToModel(IReadOnlyList<LogParsingDto> parsings) =>

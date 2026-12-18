@@ -35,15 +35,17 @@ namespace HSMServer.Core.ProductLogs
 
         /// <summary>
         /// The template a product gets when it has none: "&lt;product&gt; template", or "&lt;product&gt; N template" for a
-        /// <paramref name="number"/> above 1; the product's name is cut so the whole fits the length of a template's name.
+        /// <paramref name="number"/> above 1. Characters a template's name may not have are replaced by '-', and the product's
+        /// name is cut so the whole fits the length of a template's name.
         /// </summary>
         public static string OwnTemplateName(string productName, int number = 1)
         {
-            var own = new string((productName ?? string.Empty).Where(c => !char.IsControl(c)).ToArray()).Trim();
+            var own = ProductLogsValidator.SafeTemplateText(productName);
             var tail = (number > 1 ? $" {number}" : string.Empty) + ProductLogsValidator.TemplateSuffix;
             var max = ProductLogsValidator.MaxTemplateNameLength - tail.Length;
 
-            own = own.Length > max ? own[..max].TrimEnd() : own;
+            if (own.Length > max)
+                own = own[..(char.IsHighSurrogate(own[max - 1]) ? max - 1 : max)].TrimEnd();
 
             return (own.Length == 0 ? "Product" : own) + tail;
         }
@@ -228,6 +230,14 @@ namespace HSMServer.Core.ProductLogs
                 return ProductLogsResult<LogProductType>.Conflict($"The template '{template}' has no module '{oldName}' any more: reload the page.");
 
             var old = index < 0 ? null : current.Modules[index];
+
+            // The card shows a module's container or its files, not both: a module stored with both (through the API) would
+            // lose its file kinds and their parsings with the write.
+            if (old is not null && old.Kinds.Any(k => k.ReadsContainer) && old.Kinds.Any(k => !k.ReadsContainer))
+                return ProductLogsResult<LogProductType>.Invalid("kinds",
+                    $"The module '{oldName}' reads a container and files ({string.Join(", ", old.Kinds.Where(k => !k.ReadsContainer).Select(k => k.Name))}); " +
+                    "this page edits one or the other, so nothing was changed. Change it through the API (set_log_product_type_modules).");
+
             var others = current.Modules.Where((_, i) => i != index).ToList();
             var parsings = current.Parsings.ToList();
             var taken = others.SelectMany(m => m.Kinds).Select(k => k.Parsing).Where(p => p is not null).ToHashSet(StringComparer.Ordinal);
@@ -309,8 +319,9 @@ namespace HSMServer.Core.ProductLogs
         }
 
 
-        // A Folder module's folder as stored: '/' between its parts, without a leading "./" or a trailing '/'; null for the
-        // reported folder itself. What is left is checked with the tree (ProductLogsValidator.CheckSubFolder).
+        // A Folder module's folder as written: '/' between its parts, without a leading "./" or a trailing '/'; empty for the
+        // reported folder itself (null would keep the stored one, SetTypeModules). What is left is checked with the tree
+        // (ProductLogsValidator.CheckSubFolder).
         private static string SubFolder(string place)
         {
             var folder = (place ?? string.Empty).Trim();
@@ -320,7 +331,7 @@ namespace HSMServer.Core.ProductLogs
 
             folder = folder.TrimEnd('/');
 
-            return folder.Length == 0 || folder == "." ? null : folder;
+            return folder == "." ? string.Empty : folder;
         }
 
         private static IReadOnlyList<LogParsing> Used(IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings)

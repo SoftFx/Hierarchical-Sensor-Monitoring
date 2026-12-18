@@ -875,6 +875,43 @@ namespace HSMServer.Core.Tests.Controllers
                 tools.GetProductLogModules(product.Id).Modules.Single(m => m.Host == "host-a").Kinds.Select(k => (k.Kind, k.Origin)));
         }
 
+        // A template's folder, written on the page, is answered over REST and MCP, survives a write that leaves it out (a
+        // client that predates it) and one that sends the tree back, and is removed by an empty text only.
+        [Fact]
+        public async Task ATemplatesFolder_IsKeptByAWriteOfTheTree_OverRestAndMcp()
+        {
+            var (_, type) = await WorldAsync();
+            var setup = InitiatorInfo.AsUser("admin");
+            Assert.True(_model.SetTypeModules(type, [], [], null, setup).Success);
+            Assert.True(_model.SaveTemplateModule(type, null, new LogTemplateModule("importer", false, "logs", [new LogTemplateSource(null, "requests", "requests-*.log", null, null)]), null, setup).Success);
+
+            var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
+            var read = Assert.IsType<LogProductTypeDto>(BodyOf(Controller().GetLogProductType(type)));
+            Assert.Equal("logs", Assert.Single(read.Modules).Folder);
+            Assert.Equal(read.Revision, tools.SetLogProductTypeModules(type, [.. read.Modules], [.. read.Parsings], read.Revision).Revision);
+
+            LogTypeModuleDto Importer(string folder) => new() { Name = "importer", Kinds = [new LogTypeKindDto { Name = "errors", Mask = "errors-*.log" }], Folder = folder };
+
+            var set = Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [Importer(null)], Parsings = [] });
+            Assert.Equal(200, StatusOf(set));
+            Assert.Equal("logs", Assert.Single(Assert.IsType<LogProductTypeDto>(BodyOf(set)).Modules).Folder);
+
+            Assert.Equal("logs/app", Assert.Single(tools.SetLogProductTypeModules(type, [Importer("logs/app")], []).Modules).Folder);
+
+            foreach (var bad in new[] { "/var/log", " ", "logs /app", "logs/../app" })
+            {
+                var refused = Controller().SetLogProductTypeModules(type, new SetLogProductTypeModulesRequestDto { Modules = [Importer(bad)], Parsings = [] });
+                Assert.Equal(422, StatusOf(refused));
+                Assert.Equal(["modules[0].folder"], ErrorOf(refused).Details.Keys);
+            }
+
+            Assert.Null(Assert.Single(tools.SetLogProductTypeModules(type, [Importer("")], []).Modules).Folder);
+
+            // A module that reads a container from now on has no folder to keep.
+            Assert.Equal("logs", Assert.Single(tools.SetLogProductTypeModules(type, [Importer("logs")], []).Modules).Folder);
+            Assert.Null(Assert.Single(tools.SetLogProductTypeModules(type, [new LogTypeModuleDto { Name = "importer", Kinds = [new LogTypeKindDto { Name = "app", ReadsFrom = "container" }] }], []).Modules).Folder);
+        }
+
         // The 409 of the type's rules written over a newer revision, the envelope the other whole-list writes answer too.
         private (string Error, bool Meanwhile) StaleRulesError(string type)
         {

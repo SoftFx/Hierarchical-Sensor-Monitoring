@@ -356,7 +356,9 @@ namespace HSMServer.Controllers
         public IActionResult GetLogProductType(string name) => _service.GetProductType(name, User).ToActionResult();
 
         /// <summary>
-        /// Creates a product type: a name of lower-case letters, digits, '-' and '_', and a description. Administrators only.
+        /// Creates a product type (a template) with a name and a description. The name always ends with " template" (server
+        /// 3.46.23), after letters of any alphabet, digits, spaces and - _ . , ( ), up to 64 characters in all; types named
+        /// before keep their names. Administrators only.
         /// </summary>
         [HttpPost("logProductTypes")]
         [ProducesResponseType(typeof(LogProductTypeDto), StatusCodes.Status201Created)]
@@ -425,7 +427,9 @@ namespace HSMServer.Controllers
         /// default, or container, server 3.46.18: the module's containers each product names, no mask, at most one per
         /// module, listed after its file kinds, read from server 3.46.19), and the parsings (a
         /// name, the start of a record, VRL). The VRL is checked against the agents' deny-list; whether it compiles is
-        /// checked by each host. switchedOffKinds (#2118 part 5e): the kinds the modules declare that are read on no product
+        /// checked by each host. A module's folder (server 3.46.23) is inside the one the module reports, never absolute; left
+        /// out, the module keeps the folder it has, an empty text removes it. switchedOffKinds (#2118 part 5e): the kinds the
+        /// modules declare that are read on no product
         /// of the type, each a module and a kind name; left out, the type keeps the ones it has; an empty list switches every
         /// one on again. Pass expectedRevision (of the type) to refuse a change made over a newer one (409).
         /// Administrators only.

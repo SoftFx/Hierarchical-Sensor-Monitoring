@@ -201,7 +201,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// <summary>Makes a product type from a product without one: the type takes the product's own sources (#2118).</summary>
     public sealed record MakeLogProductTypeRequestDto
     {
-        // The new type's name: lower-case letters, digits, '-' and '_', up to 64.
+        // The new type's name, "<name> template": always ends with " template"; before it letters of any alphabet, digits, spaces and - _ . , ( ); up to 64 in all (server 3.46.23).
         public string Name { get; init; }
 
         public string Description { get; init; }
@@ -265,6 +265,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // only beside a container category. Null or left out: the module keeps the default it has (a client that predates
         // it); {} or a null name: the module has none.
         public LogDefaultContainerDto DefaultContainer { get; init; }
+
+        // The folder the module's files are read in, inside the one the module reports through its collector ("logs",
+        // "logs/app"; never absolute; #2118, server 3.46.23); not beside a container category. With one, the kinds the module
+        // declares are not read. Null or left out: the module keeps the folder it has (a client that predates it); an empty
+        // text: none, the reported folder itself. Answered null when the module has none.
+        public string Folder { get; init; }
     }
 
 

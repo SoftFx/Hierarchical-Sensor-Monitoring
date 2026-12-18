@@ -14,7 +14,7 @@ Do this once. Every scenario starts from here.
 1. In `.env`: `COMPOSE_PROFILES=product-logs`, `HSM_LOGS_MODE=bundled`, `HSM_LOGS_SHORT_RETENTION=60d`.
 2. In `Config/appsettings.json`: `"LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short", "Tenants": "0:0", "PublicUrl": "" } }`.
 3. `docker compose up -d`. Expected: the containers `hsm-logs-short`, `hsm-server` and Caddy run. Within about 2 minutes, `Log store/short/Available` in the server's own product is true. (The first sample is taken a minute after the start, then every 5 minutes.)
-4. Create a root product `LogsTest` and a product type `logs-test` (`POST /api/v1/logProductTypes`, `{"name": "logs-test"}`). Give the product the type (`PUT /api/v1/products/<id>/logs/type`, `{"productType": "logs-test"}`).
+4. Create a root product `LogsTest` and a product type `logs-test template` (`POST /api/v1/logProductTypes`, `{"name": "logs-test template"}`). Give the product the type (`PUT /api/v1/products/<id>/logs/type`, `{"productType": "logs-test template"}`).
 5. Create an access key for the product. Grant it `canSendLogs`: `GET /api/v1/products/<id>/accessKeys/<keyId>`, then `PATCH` the same URL with `{"permissions": [<its permissions>, "canSendLogs"]}`.
 
 API calls use an administrator's API token:
@@ -259,9 +259,9 @@ There is no safe way to cause a survey doubt by hand: the helper runs as root an
      {"id": "mask-password", "kind": "jsonKeys", "keys": ["password"]},
      {"id": "mask-fix-password", "kind": "fixTags", "tags": [554]}]}'
    ```
-2. Add a masking rule to the type. `GET /api/v1/logProductTypes/logs-test` first: the PUT replaces the whole rule set, so send its parsing rules, class routes and default class back unchanged.
+2. Add a masking rule to the type. `GET /api/v1/logProductTypes/logs-test%20template` first: the PUT replaces the whole rule set, so send its parsing rules, class routes and default class back unchanged.
    ```bash
-   api -X PUT "$HSM/api/v1/logProductTypes/logs-test/rules" -d '{"parsingRules": [<as read>],
+   api -X PUT "$HSM/api/v1/logProductTypes/logs-test%20template/rules" -d '{"parsingRules": [<as read>],
      "maskingRules": [{"id": "mask-token", "kind": "regex", "pattern": "token=[A-Za-z0-9]+", "replacement": "token=***"}],
      "classRoutes": [<as read>], "defaultClass": <as read>, "expectedRevision": <revision>}'
    ```

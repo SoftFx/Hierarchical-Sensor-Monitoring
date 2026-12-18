@@ -86,6 +86,12 @@ test.describe('Product logs page: products and templates', () => {
 
     const row = await gridRow(page);
     expect(row.templateNotMade).toBe(true);
+
+    // The row offers the templates that are made and its own, never another product's that is not made yet.
+    const grid = await (await page.request.get('/ProductLogs/Grid')).json() as { templates: string[]; products: { template: string; templateNotMade: boolean }[] };
+    const notMade = grid.products.filter(p => p.templateNotMade).map(p => p.template);
+    expect(notMade.filter(t => t !== ownTemplate).length).toBeGreaterThan(0);
+    await expect(productRow(page).locator('select option')).toHaveText(grid.templates.filter(t => t === ownTemplate || !notMade.includes(t)));
     productId = (await (await page.request.get('/ProductLogs/Grid')).json()).products.find((p: { productName: string }) => p.productName === productName).productId;
   });
 

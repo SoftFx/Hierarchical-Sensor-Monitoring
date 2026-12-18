@@ -126,10 +126,14 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>Whether the text holds a reference to a secret of the host, as Vector reads one (<see cref="SecretReferenceMarker"/>).</summary>
         public static bool HasSecretReference(string text) => text is not null && text.Contains(SecretReferenceMarker, StringComparison.Ordinal);
 
+        /// <summary>
+        /// The name of a product type: a template's (<see cref="CheckTemplateName"/>), which every new one has, or the lowercase
+        /// form of the types made before server 3.46.23.
+        /// </summary>
         public static string CheckTypeName(string name) =>
             name is not null && (TypeNameRegex().IsMatch(name) || CheckTemplateName(name) is null)
                 ? null
-                : "The product type name must be 1 to 64 lowercase letters, digits, '-' or '_', starting with a letter or digit.";
+                : CheckTemplateName(name);
 
         public const string TemplateSuffix = " template";
 
@@ -137,17 +141,42 @@ namespace HSMServer.Core.ProductLogs
 
         /// <summary>
         /// The name of a template (#2118, mockup v4, owner 2026-12-17): always ends with " template", after a part of its own
-        /// that has no surrounding spaces and no control characters, at most <see cref="MaxTemplateNameLength"/> in all. Every
+        /// of letters of any alphabet, digits, spaces and - _ . , ( ) without surrounding spaces, at most
+        /// <see cref="MaxTemplateNameLength"/> in all: the name is a segment of the API's address, which cannot hold '/'. Every
         /// new template is named so, through the page and the API; a type named before keeps its name.
         /// </summary>
         public static string CheckTemplateName(string name)
         {
             var own = name is not null && name.EndsWith(TemplateSuffix, StringComparison.Ordinal) ? name[..^TemplateSuffix.Length] : null;
 
-            return own is { Length: > 0 } && name.Length <= MaxTemplateNameLength && own.Trim() == own && !HasControl(name) && !HasSecretReference(name)
+            return own is { Length: > 0 } && name.Length <= MaxTemplateNameLength && own.Trim() == own && SafeTemplateText(own) == own
                 ? null
                 : $"A template's name ends with \"template\": up to {MaxTemplateNameLength - TemplateSuffix.Length} characters before it, " +
-                  "no spaces around them, no control characters.";
+                  "letters, digits, spaces and - _ . , ( ), no spaces around them.";
+        }
+
+        /// <summary>
+        /// <paramref name="text"/> with every character a template's name may not have replaced by '-' (white space by a space),
+        /// trimmed; empty when no letter or digit is in it.
+        /// </summary>
+        public static string SafeTemplateText(string text)
+        {
+            var safe = new System.Text.StringBuilder();
+
+            foreach (var rune in (text ?? string.Empty).EnumerateRunes())
+                if (System.Text.Rune.IsLetterOrDigit(rune) || IsMark(rune) || rune.Value is '-' or '_' or '.' or ',' or '(' or ')')
+                    safe.Append(rune.ToString());
+                else if (System.Text.Rune.IsWhiteSpace(rune))
+                    safe.Append(' ');
+                else if (!System.Text.Rune.IsControl(rune))
+                    safe.Append('-');
+
+            var result = safe.ToString().Trim();
+
+            return result.EnumerateRunes().Any(System.Text.Rune.IsLetterOrDigit) ? result : string.Empty;
+
+            static bool IsMark(System.Text.Rune rune) => System.Text.Rune.GetUnicodeCategory(rune)
+                is System.Globalization.UnicodeCategory.NonSpacingMark or System.Globalization.UnicodeCategory.SpacingCombiningMark;
         }
 
 
@@ -1013,7 +1042,7 @@ namespace HSMServer.Core.ProductLogs
 
                 // A module reads its folder or its containers, never both (#2118, mockup v4). The folder is relative to the
                 // one the module reports (owner decision 2026-12-18): a template never holds an absolute path.
-                if (module.Folder is not null)
+                if (!string.IsNullOrEmpty(module.Folder))
                 {
                     if (containerKind is not null)
                         errors.Add($"{key}.folder", $"The module '{module.Name}' reads a container: it has no folder.");
@@ -1264,6 +1293,9 @@ namespace HSMServer.Core.ProductLogs
 
             if (folder.Split('/').Any(part => part is "" or "." or ".."))
                 return "The folder must not contain '.', '..' or empty parts.";
+
+            if (folder.Split('/').Any(part => part.Trim() != part))
+                return "The folder must not have spaces around its parts.";
 
             if (folder.Contains("SECRET[", StringComparison.Ordinal))
                 return "The folder must not contain SECRET[.";

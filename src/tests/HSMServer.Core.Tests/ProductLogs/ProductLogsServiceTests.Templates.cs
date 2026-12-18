@@ -22,6 +22,13 @@ namespace HSMServer.Core.Tests.ProductLogs
         [InlineData(" Shop template", false)]
         [InlineData("Shop", false)]
         [InlineData("Shop templates", false)]
+        [InlineData("\u041c\u0430\u0433\u0430\u0437\u0438\u043d 2 (EU) template", true)]
+        [InlineData("Shop/EU template", false)]
+        [InlineData("Shop? template", false)]
+        [InlineData("Shop#1 template", false)]
+        [InlineData("Shop 50% template", false)]
+        [InlineData("SECRET[a] template", false)]
+        [InlineData("-- template", false)]
         public void ATemplatesName_EndsWithTemplate(string name, bool taken) =>
             Assert.Equal(taken, ProductLogsValidator.CheckTemplateName(name) is null);
 
@@ -172,6 +179,54 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal("importer", Assert.Single(service.GetProductType(name).Value.Modules).Name);
         }
     
+        // The own template of any product has a name a template may have, and the API's address can hold.
+        [Theory]
+        [InlineData("Shop/EU", "Shop-EU template")]
+        [InlineData("SECRET[a]", "SECRET-a- template")]
+        [InlineData("50% off? #1", "50- off- -1 template")]
+        [InlineData("\u041c\u0430\u0433\u0430\u0437\u0438\u043d", "\u041c\u0430\u0433\u0430\u0437\u0438\u043d template")]
+        [InlineData("/?#", "Product template")]
+        public void AnOwnTemplatesName_IsSafe(string product, string expected)
+        {
+            Assert.Equal(expected, ProductLogsService.OwnTemplateName(product));
+            Assert.Null(ProductLogsValidator.CheckTemplateName(ProductLogsService.OwnTemplateName(product)));
+        }
+
+        // A letter of two chars is not cut in half where the name ends.
+        [Fact]
+        public void AnOwnTemplatesName_IsNotCutInsideALetter() =>
+            Assert.Null(ProductLogsValidator.CheckTemplateName(ProductLogsService.OwnTemplateName("a" + string.Concat(Enumerable.Repeat("\U00020000", 40)))));
+
+        // The card shows a container or files: a module stored with both (through the API) is refused, not cut to the card.
+        [Fact]
+        public async Task AModuleWithAContainerAndFiles_IsNotSavedFromTheCard_AndKeepsItsParts()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var name = service.TakeOwnTemplate(product.Id, Admin).Value.Model.ProductType;
+
+            Assert.True(service.SetTypeModules(name,
+                [new LogTypeModule
+                {
+                    Name = "web",
+                    Kinds = [new LogTypeKind { Name = "access", Mask = "access-*.log", Parsing = "json" }, new LogTypeKind { Name = "app", ReadsFrom = LogKindReadsFrom.Container }],
+                    DefaultContainer = new LogDefaultContainer { Name = "shop-web" },
+                }],
+                [new LogParsing { Name = "json", Vrl = ".a = 1" }], null, Admin).Success);
+            var before = service.GetProductType(name).Value;
+
+            foreach (var module in new[] { Docker("web", "shop-web-2"), Folder("web", "logs", ("access", "access-*.log", null)) })
+                Assert.Contains("access", Assert.Single(Assert.Single(service.SaveTemplateModule(name, "web", module, null, Admin).Errors).Value));
+
+            Assert.Equal(before, service.GetProductType(name).Value);
+
+            // Another module of the template is written as usual, and the mixed one stays whole.
+            Assert.True(service.SaveTemplateModule(name, null, Docker("api", "shop-api"), null, Admin).Success);
+            var web = service.GetProductType(name).Value.Modules.Single(m => m.Name == "web");
+            Assert.Equal(["access", "app"], web.Kinds.Select(k => k.Name));
+            Assert.Equal("json", Assert.Single(service.GetProductType(name).Value.Parsings).Name);
+        }
+
         // Codex review: the numbered own template of a long name, and the parsing of a long module's second source, each got
         // the same cut name on every try and never ended (under the service's lock).
         [Fact]

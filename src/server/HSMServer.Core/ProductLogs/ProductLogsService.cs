@@ -1328,6 +1328,7 @@ namespace HSMServer.Core.ProductLogs
                 // a write that predates defaults never brings back one another write removed or changed meanwhile. A kept
                 // default is checked with the others (two defaults naming the same containers).
                 (modules, var kept) = WithKeptDefaults(current, modules);
+                modules = WithKeptFolders(current, modules);
 
                 if (kept)
                 {
@@ -1428,6 +1429,17 @@ namespace HSMServer.Core.ProductLogs
 
             return (result, kept);
         }
+
+        // The modules written, a folder left out (null) taken from the stored module of the same name (#2118, server 3.46.23; a
+        // caller that predates it keeps the folders), unless the module reads a container now; an empty one is none: the
+        // folder the module reports itself.
+        private static IReadOnlyList<LogTypeModule> WithKeptFolders(LogProductType stored, IReadOnlyList<LogTypeModule> modules) =>
+            [.. modules.Select(m => m with
+            {
+                Folder = m.Folder is { } given ? (given.Length == 0 ? null : given)
+                    : m.Kinds.Any(k => k.ReadsContainer) ? null
+                    : stored.Modules.FirstOrDefault(s => s.Name == m.Name)?.Folder,
+            })];
 
         private static int IndexOfModule(IReadOnlyList<LogTypeModule> modules, string module)
         {
