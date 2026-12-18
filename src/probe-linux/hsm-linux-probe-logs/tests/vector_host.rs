@@ -1480,6 +1480,188 @@ fn this_host_reads_only_the_folder_it_reported() {
     drop(receiver);
 }
 
+/// Docker's folder as Docker keeps it, with containers that write what the test says.
+struct FakeDocker {
+    folder: PathBuf,
+}
+
+impl FakeDocker {
+    /// The container `id`, whose log Docker rotates and keeps two old files of.
+    fn create(&self, id: char, name: &str) -> PathBuf {
+        let id = id.to_string().repeat(64);
+        let folder = self.folder.join(&id);
+        fs::create_dir_all(&folder).unwrap();
+        let host = json!({"LogConfig": {"Type": "json-file",
+            "Config": {"max-size": "10m", "max-file": "3"}}});
+        let config = json!({
+            "Name": format!("/{name}"), "Created": "2026-12-01T10:00:00.123456789Z",
+            "Config": {"Image": "shop/api:1.2", "Labels": {"tier": "web", "odd": "a\"{{ }}"}}
+        });
+        fs::write(folder.join("hostconfig.json"), host.to_string()).unwrap();
+        fs::write(folder.join("config.v2.json"), config.to_string()).unwrap();
+        folder.join(format!("{id}-json.log"))
+    }
+
+    fn rotate(log: &Path) {
+        let old = |n: u32| PathBuf::from(format!("{}.{n}", log.display()));
+        let _ = fs::rename(old(1), old(2));
+        fs::rename(log, old(1)).unwrap();
+    }
+
+    /// `text` as Docker writes it, at `time`; a line without its end is a part of one.
+    fn write(log: &Path, text: &str, time: &str) {
+        use std::io::Write;
+        let line = json!({"log": text, "stream": "stdout", "time": time}).to_string() + "\n";
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+    }
+}
+
+/// #2208: Vector reads Docker's own files and every line is stored once, in order, as records of
+/// the source's start pattern, with the fields `docker_logs` gave: what came while Vector was
+/// stopped and Docker rotated the log twice, and what a container made again under the same name
+/// writes, also before the helper saw it. What Docker kept from before the source read the name is
+/// not stored; a container another source reads instead is stored by that one only.
+#[test]
+#[ignore = "needs the bundled Vector binary in HSM_VECTOR_BIN; packaging/build-deb.sh runs it"]
+fn a_containers_files_are_read_once_over_a_stop_rotations_and_a_new_container() {
+    use hsm_linux_probe_logs::containers::{Before, Containers};
+    use std::os::unix::fs::MetadataExt;
+
+    const OLD: &str = "2026-12-01T09:59:59.999Z";
+    const NEW: &str = "2026-12-01T10:00:01.5Z";
+    const SINCE_MS: i64 = 1_796_119_200_000; // 2026-12-01T10:00:00Z
+    let mut host = Host::new("containers", Duration::from_secs(30));
+    let docker = FakeDocker {
+        folder: host.dir.join("docker/containers"),
+    };
+    let mut containers = Containers::new(host.applier.layout.state_dir());
+    containers.folder.clone_from(&docker.folder);
+    containers.daemon_file = host.dir.join("daemon.json");
+    containers.owners = vec![0, fs::metadata(&host.dir).unwrap().uid()];
+    host.policy.platform.containers.clone_from(&docker.folder);
+    host.policy.platform.unpacked = host.dir.join("unpacked");
+
+    let received = host.dir.join("received.jsonl");
+    let receiver = Receiver::start_to_file(&host.dir, &received);
+    let mut spec = host.app_spec(&receiver.uri());
+    spec["sources"] = json!({
+        "app": {
+            "type": "docker_logs", "includeContainers": ["app-"], "startPattern": r"^\d{4} ",
+            "leaveOut": [{"source": "other", "containers": [{"name": "app-web"}]}]
+        },
+        "other": {
+            "type": "docker_logs", "includeContainers": ["app-web"],
+            "module": {
+                "product": "0a1b2c3d-0000-4000-8000-000000000001",
+                "containers": [{"name": "app-web", "enteredAt": "2026-12-01T10:00:00.0000000Z"}]
+            }
+        }
+    });
+    spec["transforms"]["route_app"]["inputs"] = json!(["app", "other"]);
+    let sent = host.configuration("v1", vec![("app.json", spec)]);
+    let apply = |host: &mut Host, containers: &mut Containers| {
+        let configurations = [sent.clone()];
+        containers.learn(configurations.iter(), true, Before::default, SINCE_MS);
+        let report = host.apply(&containers.fill(&sent));
+        assert!(report.complete(), "{report:#?}\n{}", host.log());
+        assert!(containers.not_read(&sent, true).is_empty());
+    };
+    let read_of = |container: &str| -> Vec<Value> {
+        let text = fs::read_to_string(&received).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|event: &Value| event["container_name"] == container)
+            .collect()
+    };
+    let read = || read_of("app-api");
+    let mut next = 0;
+    let mut expected = Vec::new();
+    let mut write = |log: &Path, count: usize| {
+        for _ in 0..count {
+            // A record of three lines; every tenth has one Docker cuts into parts.
+            let first = format!("{next:04} first");
+            let long = "x".repeat(if next % 10 == 0 { 40_000 } else { 10 });
+            FakeDocker::write(log, &format!("{first}\n"), NEW);
+            for part in long.as_bytes().chunks(16 * 1024) {
+                FakeDocker::write(log, std::str::from_utf8(part).unwrap(), NEW);
+            }
+            FakeDocker::write(log, "\n", NEW);
+            FakeDocker::write(log, "  at \"last\"\r\n", NEW);
+            expected.push(format!("{first}\n{long}\n  at \"last\""));
+            next += 1;
+        }
+        expected.clone()
+    };
+
+    let log = docker.create('1', "app-api");
+    let web = docker.create('2', "app-web");
+    FakeDocker::write(&log, "0000 from before\n", OLD);
+    FakeDocker::write(&web, "0000 of another source\n", NEW);
+    write(&log, 30);
+    apply(&mut host, &mut containers);
+    let texts = |events: &[Value]| -> Vec<String> {
+        let text = |event: &Value| event["message"].as_str().unwrap().to_string();
+        events.iter().map(text).collect()
+    };
+    let arrived = |host: &Host, expected: &[String], what: &str| {
+        wait_for(what, Duration::from_secs(60), host, || {
+            read().len() >= expected.len()
+        });
+        thread::sleep(Duration::from_secs(2));
+        let events = read();
+        let texts = texts(&events);
+        let short = |t: &String| t.chars().take(12).collect::<String>();
+        assert!(
+            texts == expected,
+            "{what}: {:?}",
+            texts.iter().map(short).collect::<Vec<_>>()
+        );
+        events
+    };
+    let events = arrived(&host, &write(&log, 1), "the first lines");
+    let event = &events[0];
+    assert_eq!(event["container_name"], "app-api");
+    assert_eq!(event["container_id"], "1".repeat(64));
+    assert_eq!(event["image"], "shop/api:1.2");
+    assert_eq!(event["stream"], "stdout");
+    assert_eq!(event["timestamp"], "2026-12-01T10:00:01.500Z");
+    assert_eq!(
+        event["container_created_at"],
+        "2026-12-01T10:00:00.123456789Z"
+    );
+    assert_eq!(event["label"], json!({"tier": "web", "odd": "a\"{{ }}"}));
+    assert_eq!(event.get("file"), None);
+
+    // Vector is stopped, Docker rotates twice.
+    host.applier.service.stop();
+    write(&log, 20);
+    FakeDocker::rotate(&log);
+    write(&log, 20);
+    FakeDocker::rotate(&log);
+    let expected = write(&log, 20);
+    host.applier.service.enable_and_start().unwrap();
+    arrived(&host, &expected, "what came during the stop");
+
+    // Made again: the old folder goes, the new container wrote before anybody looked. A crash of
+    // the host left NUL bytes in its file.
+    fs::remove_dir_all(log.parent().unwrap()).unwrap();
+    let log = docker.create('3', "app-api");
+    write(&log, 5);
+    fs::write(&log, [fs::read(&log).unwrap(), vec![0; 100]].concat()).unwrap();
+    let expected = write(&log, 5);
+    assert!(containers.changed());
+    apply(&mut host, &mut containers);
+    let events = arrived(&host, &expected, "the container made again");
+    assert_eq!(events.last().unwrap()["container_id"], "3".repeat(64));
+    assert_eq!(texts(&read_of("app-web")), ["0000 of another source"]);
+    drop(receiver);
+}
+
 /// #2118 part 6c, "Seen when": two products on one host ship through its one Vector. The own
 /// configuration and another product's tagged one (part 6b's names, its logins under its tag in
 /// the one secrets file) are applied together; each product's lines reach its own store with its
