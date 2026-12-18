@@ -1569,7 +1569,7 @@ fn a_containers_files_are_read_once_over_a_stop_rotations_and_a_new_container() 
         containers.learn(configurations.iter(), true, Before::default, SINCE_MS);
         let report = host.apply(&containers.fill(&sent));
         assert!(report.complete(), "{report:#?}\n{}", host.log());
-        assert!(containers.not_read(&sent, true).is_empty());
+        assert!(containers.not_read(&sent, &host.policy, true).is_empty());
     };
     let read_of = |container: &str| -> Vec<Value> {
         let text = fs::read_to_string(&received).unwrap_or_default();

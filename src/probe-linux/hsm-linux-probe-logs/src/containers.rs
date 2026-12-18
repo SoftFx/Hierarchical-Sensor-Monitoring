@@ -2,7 +2,7 @@
 //!
 //! Vector reads Docker's json-file logs itself (`crate::docker_files`) and has no access to the
 //! Docker socket. The server names containers, so root looks them up here, in Docker's own folder
-//! ([`FOLDER`]): the name, image, labels and time of creation in a container's `config.v2.json`, its
+//! ([`DOCKER_CONTAINERS`]): the name, image, labels and time of creation in a container's `config.v2.json`, its
 //! logging driver and rotation in `hostconfig.json`. Nothing else of those files is kept: they hold
 //! the container's environment.
 //!
@@ -24,14 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::host_config::HostConfiguration;
-use crate::policy::read_regular;
+use crate::policy::{read_regular, Policy, DOCKER_CONTAINERS};
 use crate::report::short_id;
 use crate::schema::{check_container_name, is_container_id, DockerLogsSourceSpec, FoundContainer};
 use crate::status::NotRead;
 use crate::view::open_root_trusting;
 
-/// Where Docker keeps its containers by default (`<data-root>/containers`).
-pub const FOLDER: &str = "/var/lib/docker/containers";
 /// Docker's own configuration.
 pub const DAEMON_FILE: &str = "/etc/docker/daemon.json";
 /// The file under Vector's state folder that keeps since when each name is read.
@@ -214,7 +212,7 @@ impl Containers {
     pub fn new(state_dir: &Path) -> Self {
         let _ = std::fs::remove_file(state_dir.join(OLD_STATE_FILE));
         Self {
-            folder: FOLDER.into(),
+            folder: DOCKER_CONTAINERS.into(),
             daemon_file: DAEMON_FILE.into(),
             view: None,
             owners: vec![0],
@@ -485,9 +483,14 @@ impl Containers {
         (id(view) != Some(folder)).then_some(folder)
     }
 
-    /// The containers the sources of `configuration` name and do not read, and why. `running`:
-    /// Vector runs, so it has a view.
-    pub fn not_read(&self, configuration: &HostConfiguration, running: bool) -> Vec<NotRead> {
+    /// The containers the sources of `configuration` name and do not read, and why; of a source
+    /// `policy` refuses nothing is said. `running`: Vector runs, so it has a view.
+    pub fn not_read(
+        &self,
+        configuration: &HostConfiguration,
+        policy: &Policy,
+        running: bool,
+    ) -> Vec<NotRead> {
         let mut out = Vec::new();
         let unseen = self.not_in_view().filter(|_| running).map(|_| {
             format!(
@@ -496,6 +499,10 @@ impl Containers {
             )
         });
         for (source, docker) in sources_of(configuration) {
+            let mut named = docker.include_containers.iter();
+            if named.any(|name| policy.check_container(name).is_err()) {
+                continue;
+            }
             let mut say = |container: Option<String>, detail: String| {
                 out.push(NotRead {
                     source: source.clone(),
@@ -812,7 +819,13 @@ mod tests {
         let sent = module(&[("shop-api", false), ("shop-web", false), ("gone", false)]);
         let why = |host: &mut Host| -> Vec<String> {
             host.learn(&sent, 1);
-            let not_read = host.containers.not_read(&sent, true);
+            let not_read = {
+                let policy = r#"{"containers": ["shop-", "gone"]}"#;
+                let policy = Policy::parse(policy).unwrap();
+                let nothing = host.containers.not_read(&sent, &Policy::default(), true);
+                assert!(nothing.is_empty(), "{nothing:?}");
+                host.containers.not_read(&sent, &policy, true)
+            };
             not_read.iter().map(NotRead::line).collect()
         };
         assert_eq!(

@@ -77,7 +77,7 @@ impl Platform {
             flavor: PathFlavor::Posix,
             conventional_root: PathBuf::from(crate::policy::CONVENTIONAL_ROOT),
             policy_file: crate::policy::DEFAULT_PATH.to_string(),
-            containers: PathBuf::from("/var/lib/docker/containers"),
+            containers: PathBuf::from(crate::policy::DOCKER_CONTAINERS),
             unpacked: PathBuf::from("/var/lib/hsm-vector/shared/unpacked"),
         }
     }

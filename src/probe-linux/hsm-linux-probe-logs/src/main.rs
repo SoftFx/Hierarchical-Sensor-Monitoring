@@ -878,6 +878,7 @@ mod linux {
             ),
         }
         let mut helper = Helper::new(applier, deleter, settings);
+        helper.containers.view = Some(view::container_view(view::default_dir()));
         eprintln!(
             "hsm-linux-probe-logs {}: {} -> {} (policy {}, Vector state {}, metrics {})",
             env!("CARGO_PKG_VERSION"),

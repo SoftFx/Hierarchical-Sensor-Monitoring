@@ -205,7 +205,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             status,
             &mut self.notes,
         );
-        self.show_containers();
+        if policy.as_ref().is_some_and(|p| !p.containers.is_empty()) {
+            self.show_containers();
+        }
         let policies: Vec<SourcePolicy> = self
             .in_effect
             .applied
@@ -239,6 +241,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         let due = self.deletion.as_ref().is_none_or(|(_, at)| {
             mono.saturating_duration_since(*at) >= self.settings.deletion_period
         });
+        let containers_policy = policy.clone();
         if let (true, Some(policy)) = (due, policy) {
             self.deleter.policy = policy;
             let report = self
@@ -289,9 +292,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
 
         // 6. What is not read: containers the sources name (#2208), the sources Vector reported read
         // errors for (#2101); and what the container sources say of one another (#2118).
-        let mut not_read: Vec<NotRead> = match &self.in_effect.applied {
-            Some((configuration, _, _, _)) => self.containers.not_read(configuration, running),
-            None => Vec::new(),
+        let mut not_read: Vec<NotRead> = match (&self.in_effect.applied, &containers_policy) {
+            (Some((configuration, _, _, _)), Some(policy)) => {
+                self.containers.not_read(configuration, policy, running)
+            }
+            _ => Vec::new(),
         };
         not_read.extend(self.not_read.judge(&read_errors, mono));
         mark(status, self.in_effect.claims.clone(), not_read);
