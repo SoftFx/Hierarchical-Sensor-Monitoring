@@ -449,14 +449,15 @@ policy `readRoots` entry up to its first wildcard; `journald` needs at least one
 journal is never shipped) and every `includeUnits` entry must match a policy `journaldUnits` pattern
 (as Vector reads it: `.service` added to a name without a dot); `docker_logs` needs at least one
 `includeContainers` entry (every container is never shipped), each a container name starting with
-a policy `containers` prefix and not all hex (Vector matches the filter as a prefix of names and of
-ids); since 0.18.18 a `docker_logs` source may carry `startPattern` (rendered as on a file source,
+a policy `containers` prefix and not all hex; since 0.18.18 a `docker_logs` source may carry `startPattern` (rendered as on a file source,
 below), `module` (a module source: `product` a lower-case GUID, 1 to 256 `containers`, each a valid
 container name once, `prefix`, `enteredAt` as `YYYY-MM-DDTHH:MM:SS.fffffffZ`, the names exactly those
 of `includeContainers`) and `leaveOut` (at most 256 names in all, each entry a source id other than its own with at
 least one valid name): both are read by the claims (below) and rendered as nothing of their own.
-`leftOut` (`{container: {name, prefix}, to: "<source id>"}`, at most 256 exact names) is the
-helper's own: what the claims leave out; the server never sends it; `auth` is `basic {user, password}` or `bearer {token}`, each
+`leftOut` (`{container: {name, prefix}, to: "<source id>"}`, at most 256 exact names) and `found`
+(since 0.19.0, the containers read, below) are the helper's own; the server never sends them, and
+what it did send there is replaced; an id ending in `__files`, `__parse`, `__parts`, `__line`, `__lines`
+or `__records` is refused (the rendering makes those); `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
@@ -854,6 +855,52 @@ Modules:
   doubt reads `survey incomplete: …` (the lag counts only what it saw, nothing is deleted); a doubt
   of the deletion pass's own (the writer scan, a folder it could not reopen) reads `deletion
   skipped: …`.
+- **Container logs are read as files** (#2208, since 0.19.0; `containers`, `docker_files`, `unpack`,
+  `view`). Vector has no Docker socket and no docker group, which are as good as root. The server
+  still sends `docker_logs` with container names, never a path; root's helper finds the containers
+  and renders the source as Vector's `file` source over Docker's own json-file logs, so a container's
+  log has a read position on disk like any file: lines written while Vector was stopped, across
+  rotations, and the last lines of a container that was made again are read, each once (a Vector
+  killed with SIGKILL sends up to the last second again, as for files).
+  - *Finding them* (`Containers`). Root reads `/var/lib/docker/containers/<id>/config.v2.json` (name,
+    image, labels, time of creation) and `hostconfig.json` (logging driver, `max-size`, `max-file`,
+    `compress`); nothing else of them is kept or logged, they hold the container's environment. A
+    module source takes its names exactly or by prefix, any other source by prefix;
+    `excludeContainers`, `includeImages` and `includeLabels` as `docker_logs` took them (names only, no
+    longer ids). The folder is looked at every 500 ms (a `stat` per container); when what a source
+    reads changed, a pass runs at once and the new configuration is applied as any other.
+    **Limit: a container created and removed within about 1 to 2 seconds is not read** (the look and
+    `vector validate` take that long). A service that crashes at start and is restarted by its restart
+    policy keeps its container and its file, so every line of it is read however short it lives.
+  - *What is rendered* (`docker_files::render`). The source `x` becomes the `file` source `x__files`
+    (explicit paths, oldest first: `<id>-json.log.<n>` for each file the rotation keeps, `<id>-json.log`,
+    and the unpacked copies) and the transforms `x__parse` (Docker's JSON to message, stream and time;
+    lines before *since* dropped; NUL bytes a host crash leaves before a line taken off; a line that is
+    not Docker's kept as it is), `x__parts` (a line over 16 KB, which Docker cuts, is one again),
+    `x__line`, with a start pattern `x__lines` and `x__records`, and last `x` itself with the fields
+    `docker_logs` gave (`container_name`, `container_id`, `image`, `label.*`, `container_created_at`,
+    `stream`, `timestamp`). Whatever reads `x` is unchanged. The read positions are in
+    `data/x__files/`; the status, the read errors and the sweep name the source `x`.
+  - *Since when.* A source reads a name from the time the name came into it, not what Docker kept from
+    before. The time is kept per source and name in `/var/lib/hsm-vector/container-sources.json`
+    (format `hsm-container-sources` v1), so a container made while the helper did not run is read
+    whole, and one made again goes on. A name taken out of the source is forgotten. On the first run
+    after an agent before 0.19.0, for the names that one read, it is the time systemd was last asked to
+    stop its Vector, so the upgrade leaves no gap. A file that cannot be read is a line in the journal
+    and everything is read from now on.
+  - *Compressed rotation* (`compress: "true"`). Vector would read a rotated file again from its `.gz`,
+    and not read one that was compressed before it was finished; so it never gets a `.gz`, and the
+    helper unpacks each one it still needs into `/var/lib/hsm-vector/shared/unpacked/<id>/`. UNPACK_TEXT
+  - *What is not read is said.* The source is `error`, in `notRead` and `problems`, with: `container
+    <name> (<id12>) is not read: its logging driver is '<driver>', and only json-file keeps the log
+    where the agent reads it`; `its containers are not read: Docker keeps its containers in <data-root>
+    …` (from `/etc/docker/daemon.json`: `data-root`, `graph`, `userns-remap`); `… /var/lib/docker/containers
+    does not exist …`, or is a link or another user could replace it; `… Vector does not see …`; `this
+    version of Docker keeps the container's folder for root alone` (before 20.10). A name with no
+    container says nothing, as before. The data root is not taken from a `--data-root` argument of the
+    daemon: the folder then does not exist, and that is said.
+  - *Docker installed, or its folder made again, after Vector started*: Vector's view is made when it
+    starts, so the helper restarts it once for that folder.
 - **What Vector does not read** (#2101, since 0.18.4; `metrics::ReadErrors`,
   `report::{ReadErrorTracker, not_read_sources, mark_not_read}`, `containers`). Field test
   2026-12-07: one container's damaged json-file log (NUL bytes) made Docker answer every
@@ -861,7 +908,9 @@ Modules:
   …`, stream type 3, no timestamp) and close; Vector 0.63's `docker_logs` shipped the line, failed
   to parse its timestamp and asked again at once from the same `since`, about 66 times a second
   for 8.5 hours: 1 979 525 copies in the store, about 2 million lines of Docker's own journal,
-  `errorsTotal` 1 976 802 — and every source `ok`, `problems []`. Now:
+  `errorsTotal` 1 976 802 — and every source `ok`, `problems []`. Since 0.19.0 Vector asks Docker
+  nothing, so that loop cannot happen and the *hold* of 0.18.4 (an exclude of the container for a
+  time, `unread-containers.json`) is gone; what is left is the general rule:
   - *Signal.* Each pass the helper takes, per source, the growth of every
     `vector_component_errors_total{component_kind="source"}` series since the last pass, keyed by
     `component_id`, `error_code` (else `error_type`) and `container_id` when there is one; the
@@ -872,13 +921,10 @@ Modules:
     nothing is measured and the baselines stay (Codex review). A series missing from a reading
     and back later is a new baseline, never growth: Vector may have restarted in between, with a
     counter above the old one (Codex re-review). At most 4 096 series have a baseline. The metric filter
-    already passed `component_errors_total`; nothing new is read. Observed on Vector 0.63 with a
-    fake Docker API (`tests/vector_host.rs`):
-    `component_errors_total{component_id="src-containers",component_kind="source",component_type="docker_logs",container_id="5d20c97e41ab…",error_type="parser_failed",stage="processing"}`.
+    already passed `component_errors_total`; nothing new is read.
   - *State* (`report::NotReadJudge`). A source is one Vector does not read when a series of its
     read errors (source, kind, container) grew by 10 or more in one pass, or grew in two passes in
-    a row (PR #2113 review). A single routine error — one `parser_failed` on a json-file rotation,
-    one `connection_failed` when Docker restarts, a file that fails once — raises nothing and
+    a row (PR #2113 review). A single routine error, such as a file that fails once, raises nothing and
     counts only in `Errors`. Such a source gets `error` (after its own reason when it was `error`
     already), its detail `Vector reported <n> read errors for it recently (<kind> [(container
     <12-char id>)] x<n>, …); its own log names the file or the reason` (n: this pass, plus the
@@ -886,29 +932,6 @@ Modules:
     detail}`) and `problems` one `not read: <source>: <detail>` per entry. It stays so for 60 s
     (`sensors::PERIOD`) after it was last found so: the passes run every 30 s and the probe reads
     the status every 60 s, so the probe sees every finding.
-  - *Containment, docker only.* A container whose `parser_failed` errors grew by 10 or more in one
-    pass (30 s; one error line on a log rotation stays below) is *held*: its full 64-hex id is
-    added to `excludeContainers` of each `docker_logs` source that reported it before the
-    configuration is applied (`ContainerGuard::exclude_in`; Vector matches excludes as id
-    prefixes), so Vector reloads that source, stops asking Docker for that log, and Docker's
-    journal echo stops with it; every other container and source reads on (the reload restarts
-    the source's watches for about a second). The journal gets `container <name> (<id12>) is not
-    read until <YYYY-MM-DD HH:MM UTC>, until it is recreated or its log file changes: …`. A
-    held container stays in `notRead` and its source `error` (after the source's own reason when
-    it was `error` already) with `container <name> (<id12>) is not
-    read: Docker cannot read its log and answers with an error line (<n> times in one pass); not
-    read until it is recreated, its log file changes, or <time>`. The hold ends when the
-    container's folder under `/var/lib/docker/containers` is gone (a recreated container has a new
-    id; only for a container whose folder was seen when it was held, and never in the pass that
-    held it: with the data-root elsewhere an old `containers` folder holds none of them), when its `<id>-json.log` changes (another device or inode, or shorter: truncated or
-    rotated), or after 1 h, doubled per new hold within 24 h up to 24 h (a Docker `data-root`
-    elsewhere: only the time ends it, and the 12-char id names it). The name is the `Name` of the
-    container's `config.v2.json` (read `O_NOFOLLOW`, regular, at most 4 MiB, checked as a Docker
-    name). Holds are kept in `/var/lib/hsm-vector/unread-containers.json` (format
-    `hsm-unread-containers` v1; at most 64 held), so a helper restart does not restart the loop; a
-    file that cannot be read or written is a problem; one that does not parse is written anew at
-    once, and a problem is over (shown no more from the next pass) once the file is written. No rate limit, throttle or VRL filter: a
-    narrow exclude of the one container (ADR-0026 amendment 2026-12-07).
   - *One container, two products (#2118; 0.18.17, simplified in 0.18.18).* The server composes each
     product alone, so on a host whose agent ships several products (part 6c) a container two
     `docker_logs` sources name would be read twice. `claims::decide` writes into each such source
@@ -927,22 +950,19 @@ Modules:
        earlier `enteredAt`, then the lower product id); then the other sources, the agent's own
        product's first, then by tag. A containers convention (`src-containers`,
        `<tag>-src-containers`) takes nothing, and neither does a source that does not read all of
-       its containers: one with `includeImages`, `includeLabels`, any `excludeContainers` entry
-       (a held container's id too), or a drop (`abort`) in the remap of a source that is no
+       its containers: one with `includeImages`, `includeLabels`, any `excludeContainers` entry, or a drop (`abort`) in the remap of a source that is no
        module's.
     3. *Within a product* a source leaves out the names of its `leaveOut` that the module source
        listed there lists; a name it does not list is ignored.
     4. A source that would leave out more than 256 exact names leaves out none of them, nor
        anything else.
 
-    A module source names a container exactly or by a prefix, any other source by prefixes, as
-    Vector matches them. A prefix is left out through `exclude_containers`, an exact name through a
-    guard at the top of the remap that reads the source (`if includes([…],
-    replace(string(.container_name) ?? "", r'^/', "")) { abort }`), so a source reading `shop-`
-    that leaves out `shop-api` keeps `shop-api-admin`. The source then needs exactly one such
-    remap, with `dropOnAbort` true and `rerouteDropped` false, and no sink reading it directly;
-    without it the file is refused, so the product is not clean and reads everything.
-    The guard is not counted in the 64 KiB VRL limit. Not covered: folders, journal units, two
+    A module source names a container exactly or by a prefix, any other source by prefixes. Since
+    0.19.0 the source itself drops what it leaves out, names and prefixes alike, in its last
+    transform (`if hsm_c == "shop-api" || starts_with(hsm_c, "shop-job-") { abort }`), whatever reads
+    it; its read positions go on meanwhile, so a source that takes a container back goes on from
+    there: nothing is lost or read twice. (0.18.18 to 0.18.20 used `exclude_containers` and a guard in
+    the one remap that read the source.) Not covered: folders, journal units, two
     agents on one host.
 
     *A file that stays* because its new version is refused is rendered again from its spec without
@@ -1066,10 +1086,10 @@ Modules:
 - `hsm-vector.service` now runs `--threads 2` as the system user `hsm-vector` (postinst creates it)
   with `AmbientCapabilities=CapabilityBoundingSet=CAP_DAC_READ_SEARCH` (inherited by the `journalctl`
   it runs), `StateDirectory=hsm-vector/data`: it cannot ask systemd over D-Bus to manage units
-  (non-root, no polkit grant) or write its configuration; the Docker socket only through
-  `hsm-vector.service.d/docker.conf` (`docker-access.sh install hsm-vector`, by postinst on a fresh
-  install or an upgrade from before 0.16.0, only where the probe's own `docker.conf` is there; the
-  docker group is root-equivalent). *What Vector sees* (re-review, 2026-12-05: with
+  (non-root, no polkit grant) or write its configuration. **It never has the Docker socket or the
+  docker group** (#2208, since 0.19.0; the group is root-equivalent): postinst removes
+  `hsm-vector.service.d/docker.conf`, which earlier packages wrote, on every configure, and
+  `docker-access.sh` takes no second argument any more. *What Vector sees* (re-review, 2026-12-05: with
   `CAP_DAC_READ_SEARCH`, a link `ln -s /root/x /var/log/hsm/app/evil.log` by a local user owning a
   log folder, or a linked folder matched by a wildcard, shipped root-only files): the unit starts
   from `TemporaryFileSystem=/:ro` and binds read-only `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
@@ -1080,8 +1100,16 @@ Modules:
   `PrivatePIDs=yes`), `/dev` (`PrivateDevices`) and a private `/tmp` as before.
   `hsm-vector.service.d/policy.conf` adds `BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/<root>:
   <root>` per outermost read root, `/var/log/journal`, `/run/log/journal` and `/etc/machine-id` only
-  when `journaldUnits` is not empty, and `BindPaths=-/var/run/docker.sock` only when `containers` is
-  not empty. `/root`, `/etc/shadow`, `/etc/ssl/private`, `/etc/hsm-linux-probe`,
+  when `journaldUnits` is not empty, and Docker's containers folder,
+  `BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/lib/docker/containers:/var/lib/docker/containers`,
+  only when `containers` is not empty. That folder also holds each container's configuration with its
+  environment, root's and 0600, which `CAP_DAC_READ_SEARCH` would read; so the view binds it
+  *idmapped* (`view.rs`): root's group on disk is Vector's group there and root has no id, and the
+  kernel does not apply the capability to a file whose owner has no id in the mount. Vector opens the
+  logs (0640, gid 0) and cannot open the configuration or list a folder (0710). It needs Linux 5.14
+  (5.12 without `nosymfollow`) and a file system with idmapped mounts (ext4, xfs; btrfs from 5.15).
+  Where that fails the folder is bound plainly, read-only, and the journal of `hsm-vector-view` says
+  so: Vector could then read those files too. `/root`, `/etc/shadow`, `/etc/ssl/private`, `/etc/hsm-linux-probe`,
   `/var/lib/hsm-linux-probe`, `/home` are absent. `ProtectSystem=` and `ProtectHome=` are off: with
   `ProtectSystem=strict`, systemd 257 ignored `TemporaryFileSystem=/`. Without the policy drop-in
   Vector sees no log folder (fail closed).
@@ -1170,7 +1198,7 @@ Modules:
   `HSM_ROOT_TESTS=1` (a test that cannot mount then fails rather than skips); `build-deb.sh` runs
   them too (`--include-ignored`, root in its container, where the mount test says it skipped).
   A systemd-as-PID-1 run of the package (by hand, not CI) confirmed Vector's uid, capabilities and
-  docker group, that it reads a root 0600 file and the journal, that `hsm-vector` gets "Access
+  docker group (it had one before 0.19.0), that it reads a root 0600 file and the journal, that `hsm-vector` gets "Access
   denied" stopping a unit, the helper's write sandbox and seccomp, and that the folder and deletion
   tests pass under the helper's syscall filter. The re-review's scenarios were run the same way
   against an HTTPS log store counting arrivals: links to `/root` (file and folder) and a `..` glob

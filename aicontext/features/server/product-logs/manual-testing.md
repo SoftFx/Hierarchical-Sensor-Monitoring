@@ -394,3 +394,22 @@ seq -f "test-i $(date -Is) line %g" 1 100 | sudo tee /var/log/hsm/idtest/i.log >
 6. Optional: add the same source back (same `module` and `logKind`, without an id). It gets a new id and reads `i.log` from the start: `rows` becomes 300. That is expected: a removed source re-added later reads again.
 
 **Clean up.** Remove `idtest` from the product's sources if it is there (PUT with the remaining ids). `sudo rm -r /var/log/hsm/idtest` (the source never deletes it: it is outside the conventional root and `deleteUploaded` is off).
+
+---
+
+## (j) Container logs over a stop, a rotation, a crash loop and an upgrade
+
+**Setup.** A Linux test machine with Docker and the agent 0.19.0; a product whose module `jtest` reads the container `jtest`, and the policy's `containers` allows it.
+
+**Steps.**
+
+1. `sudo docker run -d --name jtest --log-opt max-size=50k --log-opt max-file=5 debian:13 perl -e '$|=1; for(1..100000){print "j $_\n"; select(undef,undef,undef,0.005)}'`.
+2. While it writes: `sudo systemctl stop hsm-vector; sleep 5; sudo systemctl start hsm-vector`.
+3. `sudo docker stop -t 0 jtest`, then count in the store: `_time:1h {module="jtest"} "j " | stats count() lines, count_uniq(_msg) distinct`.
+4. A crash loop: `sudo docker rm jtest; sudo docker run -d --name jtest --restart always debian:13 sh -c 'echo start; echo end; exit 1'`, wait a minute, `sudo docker stop jtest; sudo docker logs jtest 2>&1 | wc -l`.
+5. `sudo docker rm jtest; sudo docker run -d --name jtest --log-driver local debian:13 sleep 1000`.
+6. `P=$(systemctl show -p MainPID --value hsm-vector); grep Groups /proc/$P/status; sudo ls /proc/$P/root/run/docker.sock`.
+
+**Expect.** Step 3: both numbers are the last `j` the container wrote. Step 4: as many new lines in the store as `docker logs` counts. Step 5: the source turns `error` within a minute and names the driver `local`. Step 6: only Vector's own group, and no such file.
+
+**Clean up.** `sudo docker rm -f jtest`, remove the module's container.
