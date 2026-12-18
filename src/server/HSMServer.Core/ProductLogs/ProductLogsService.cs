@@ -165,7 +165,7 @@ namespace HSMServer.Core.ProductLogs
     /// (<see cref="ITreeValuesCache.TryClaimLogName"/>). A product with logs in use also has its own name claimed, so a
     /// deleted product's names stay reserved (orphaned) until an administrator releases them.
     /// </summary>
-    public sealed class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
+    public sealed partial class ProductLogsService : IDisposable, ILogReadableNames, IModuleFolderReports
     {
         public const string JournalEnviroment = "Product logs";
 
@@ -1328,6 +1328,7 @@ namespace HSMServer.Core.ProductLogs
                 // a write that predates defaults never brings back one another write removed or changed meanwhile. A kept
                 // default is checked with the others (two defaults naming the same containers).
                 (modules, var kept) = WithKeptDefaults(current, modules);
+                modules = WithKeptFolders(current, modules);
 
                 if (kept)
                 {
@@ -1428,6 +1429,17 @@ namespace HSMServer.Core.ProductLogs
 
             return (result, kept);
         }
+
+        // The modules written, a folder left out (null) taken from the stored module of the same name (#2118, server 3.46.23; a
+        // caller that predates it keeps the folders), unless the module reads a container now; an empty one is none: the
+        // folder the module reports itself.
+        private static IReadOnlyList<LogTypeModule> WithKeptFolders(LogProductType stored, IReadOnlyList<LogTypeModule> modules) =>
+            [.. modules.Select(m => m with
+            {
+                Folder = m.Folder is { } given ? (given.Length == 0 ? null : given)
+                    : m.Kinds.Any(k => k.ReadsContainer) ? null
+                    : stored.Modules.FirstOrDefault(s => s.Name == m.Name)?.Folder,
+            })];
 
         private static int IndexOfModule(IReadOnlyList<LogTypeModule> modules, string module)
         {
@@ -1701,6 +1713,9 @@ namespace HSMServer.Core.ProductLogs
 
                 if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
                     return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+
+                // The folders of the template's modules are read as rows of the product's own (#2118, mockup v4).
+                model = WithTemplateFolders(model, type);
 
                 if (!model.CollectsLogs)
                     return ProductLogsResult<Host.HostLogInput>.Ok(null);
@@ -2244,6 +2259,7 @@ namespace HSMServer.Core.ProductLogs
             if (!ReadsModules(model, type))
                 yield break;
 
+            model = WithTemplateFolders(model, type);
             taken ??= IdsBeforeModuleSources(model, type);
 
             // The module containers (#2118, server 3.46.19) are an administrator's entries: their sources come after the
@@ -2367,6 +2383,54 @@ namespace HSMServer.Core.ProductLogs
         /// An entry of the product replaces the default; it is not added to it. Without a default that applies, the model
         /// itself is answered, so what a product reads without type defaults is composed exactly as before.
         /// </summary>
+        /// <summary>
+        /// The product's model with the folders its template's Folder modules read (#2118, owner decision 2026-12-18): every
+        /// module reports its folder through its collector, and a template's module names a folder inside it
+        /// (<see cref="LogTypeModule.Folder"/>, relative; none is the reported folder itself). Each row a collector reported
+        /// for such a module is read in <see cref="ModuleFolderIn"/> of its folder and the template's, through the template's
+        /// file sources only: the kinds the module declared name files of the reported folder, so they are not read there. A
+        /// module that has reported no folder is read nowhere. A product's own administrator's row of the module (stored
+        /// before templates) still wins, as before. The rows are marked <see cref="LogModuleFolder.FromType"/>. Never stored.
+        /// </summary>
+        public static ProductLogs WithTemplateFolders(ProductLogs model, LogProductType type)
+        {
+            if (model is null || type is null || model.ProductType != type.Name || model.ModuleFolders.Any(r => r.FromType))
+                return model;
+
+            string SubFolderOf(LogModuleFolder row) =>
+                row.IsReported && !string.IsNullOrEmpty(type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Folder) &&
+                !model.ModuleFolders.Any(r => r.Module == row.Module && !r.IsReported)
+                    ? type.Modules.First(m => m.Name == row.Module).Folder
+                    : null;
+
+            if (!model.ModuleFolders.Any(r => SubFolderOf(r) is not null))
+                return model;
+
+            return model with
+            {
+                ModuleFolders = [.. model.ModuleFolders.Select(r => SubFolderOf(r) is { } sub
+                    ? r with { Folder = ModuleFolderIn(r.Folder, sub), DeclaredKinds = [], FromType = true }
+                    : r)],
+            };
+        }
+
+        /// <summary>
+        /// The folder a template's module reads on a host (#2118, owner decision 2026-12-18): <paramref name="sub"/> (parts
+        /// joined by '/') inside the folder the module reported, with that folder's separator; the reported folder itself when
+        /// <paramref name="sub"/> is empty.
+        /// </summary>
+        public static string ModuleFolderIn(string reported, string sub)
+        {
+            if (string.IsNullOrEmpty(sub) || string.IsNullOrEmpty(reported))
+                return reported;
+
+            var windows = Host.WindowsPaths.LooksLikeWindows(reported);
+            var separator = windows ? '\\' : '/';
+            var root = reported.TrimEnd('/', '\\');
+
+            return root + separator + (windows ? sub.Replace('/', '\\') : sub);
+        }
+
         public static ProductLogs EffectiveModel(ProductLogs model, LogProductType type)
         {
             if (model is null || type is null || model.ProductType != type.Name || !type.Modules.Any(m => m.DefaultContainer is not null))

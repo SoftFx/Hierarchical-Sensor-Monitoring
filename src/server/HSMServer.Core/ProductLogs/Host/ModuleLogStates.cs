@@ -130,6 +130,7 @@ namespace HSMServer.Core.ProductLogs.Host
         public static IReadOnlyList<ModuleFolderState> Of(ProductLogs model, LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
         {
             var result = new List<ModuleFolderState>();
+            model = ProductLogsService.WithTemplateFolders(model, type);
             // Past the cap of module sources (part 4): in the configuration every agent gets, and in the one with the module
             // containers the Linux agents from 0.18.18 get (#2118, server 3.46.19), which the containers push further. A
             // source past the cap only there is read by the agents on the older configuration.

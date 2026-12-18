@@ -233,12 +233,9 @@ namespace HSMServer.Core.Tests.Views
             Assert.Equal(Markup, document.RootElement.GetProperty("typeName").GetString());
             Assert.Equal("masking", document.RootElement.GetProperty("section").GetString());
 
-            // The types tab is markup of the view only: its data arrives from the JSON actions.
-            Assert.Contains("id=\"pl-pane-types\"", html);
-            Assert.DoesNotContain("coming in a later step", html[html.IndexOf("id=\"pl-pane-types\"", StringComparison.Ordinal)..html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)]);
-
-            // So is the Hosts tab (step 8.6): hosts arrive from the JSON actions.
-            Assert.Contains("<option value=\"notApplied\">", html[html.IndexOf("id=\"pl-pane-hosts\"", StringComparison.Ordinal)..]);
+            // The grid and the templates are markup of the view only: their data arrives from the JSON actions.
+            Assert.Contains("id=\"plProductRows\"", html);
+            Assert.Contains("id=\"plTree\"", html);
 
             // The Store and Deletion tabs left the page (#2034), their buttons with them.
             Assert.DoesNotContain("pl-pane-store", html);
@@ -250,29 +247,20 @@ namespace HSMServer.Core.Tests.Views
             Assert.DoesNotContain("coming in a later step", html);
         }
 
-        // The first version shows the two tabs of the simple path (#2118, owner 2026-12-12); the others are hidden, not
-        // removed: their buttons and panes stay, so their address and the links between tabs open them, and the tab the
-        // address opened is in the strip.
+        // The page of mockup v4 (#2118, owner 2026-12-17): two tabs, Products and Templates, whatever the address asked.
         [Theory]
         [InlineData("modules")]
         [InlineData("products")]
         [InlineData("hosts")]
-        public async Task ProductLogsPage_ShowsTheTwoSimpleTabs_AndKeepsTheHiddenOnes(string tab)
+        public async Task ProductLogsPage_ShowsProductsAndTemplates_AndNoOtherTab(string tab)
         {
             var model = new HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel(tab, null, [], []);
 
             var html = await Render("~/Views/ProductLogs/Index.cshtml", model);
 
-            foreach (var each in HSMServer.Model.ProductLogsPage.ProductLogsPageViewModel.Tabs)
-            {
-                var button = html.IndexOf($"id=\"pl-tab-{each}\"", StringComparison.Ordinal);
-                Assert.True(button > 0, each);
-                Assert.Contains($"id=\"pl-pane-{each}\"", html);
-
-                var item = html.LastIndexOf("<li", button, StringComparison.Ordinal);
-                var hidden = html[item..button].Contains("d-none", StringComparison.Ordinal);
-                Assert.Equal(each is not ("modules" or "kinds") && each != tab, hidden);
-            }
+            Assert.Equal(["plTabProducts", "plTabTemplates"],
+                System.Text.RegularExpressions.Regex.Matches(html, "class=\"nav-link[^\"]*\" id=\"([^\"]+)\"").Select(m => m.Groups[1].Value));
+            Assert.DoesNotContain("pl-pane-", html);
         }
 
         [Fact]
@@ -293,9 +281,8 @@ namespace HSMServer.Core.Tests.Views
             // The scripts find their elements by id: a tab that reused another's id would write into the other tab.
             var ids = System.Text.RegularExpressions.Regex.Matches(html, " id=\"([^\"]+)\"").Select(m => m.Groups[1].Value).ToList();
             Assert.Empty(ids.GroupBy(id => id).Where(g => g.Count() > 1).Select(g => g.Key));
-            Assert.Contains("plAllHosts", ids);
-            Assert.Contains("plHosts", ids);
-            Assert.Contains("pl-pane-hosts", ids);
+            Assert.Contains("plDetails", ids);
+            Assert.Contains("plCard", ids);
         }
 
         [Fact]

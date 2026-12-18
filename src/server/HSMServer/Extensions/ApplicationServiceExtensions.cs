@@ -86,6 +86,7 @@ namespace HSMServer.ServiceExtensions
                     .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()
                     .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsAdministrationService>()
+                    .AddScoped<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsTemplatesService>()
                     .AddHostedService<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNamesService>();
 
         // The version key is kept in the secret folder while the store is on, so a restart does not change every version.

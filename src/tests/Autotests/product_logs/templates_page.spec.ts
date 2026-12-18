@@ -1,0 +1,153 @@
+import { test, expect, uniqueName, cleanup } from '../fixtures.ts';
+import { testConfig } from '../config.ts';
+import { login } from '../login.ts';
+import { request as playwrightRequest, type Page } from '@playwright/test';
+
+const baseURL = process.env.PLAYWRIGHT_TEST_BASE_URL || 'https://localhost:443';
+
+// #2118, mockup v4 (owner, 2026-12-17): the page has two tabs, Products and Templates. A product without a template
+// gets "<product> template" on its first write; a refused first write makes nothing. A Folder module's folder is inside the
+// one the module reports through its collector (owner decision 2026-12-18): nothing is read before the report.
+test.describe.configure({ mode: 'serial' });
+
+test.describe('Product logs page: products and templates', () => {
+  const productName = uniqueName('TplShop');
+  const ownTemplate = `${productName} template`;
+  const newTemplate = `Tpl ${Date.now().toString(36)}`;
+  const host = `host-${Date.now().toString(36)}`;
+  let productId = '';
+  let key = '';
+
+  async function token(page: Page): Promise<string> {
+    return page.locator('#productLogsPage input[name="__RequestVerificationToken"]').inputValue();
+  }
+
+  async function gridRow(page: Page): Promise<{ template: string; templateNotMade: boolean }> {
+    const grid = await (await page.request.get('/ProductLogs/Grid')).json();
+    return grid.products.find((p: { productName: string }) => p.productName === productName);
+  }
+
+  // What a collector with this computer name sends at its start.
+  async function report(module: string, folder: string): Promise<void> {
+    const api = await playwrightRequest.newContext({ baseURL, ignoreHTTPSErrors: true });
+    try {
+      const response = await api.post('/api/Sensors/commands', {
+        headers: { Key: key, ClientName: 'autotest-client' },
+        data: [{ Type: 1, ComputerName: host, Module: module, Folder: folder, Path: `${host}/${module}` }],
+      });
+      expect(response.status(), await response.text()).toBe(200);
+    } finally {
+      await api.dispose();
+    }
+  }
+
+  const productRow = (page: Page) => page.locator(`#plProductRows tr[data-pl-product="${productName}"]`);
+  const detailsRow = (page: Page, module: string) => page.locator(`#plDetailsRows tr[data-pl-module="${module}"]`);
+
+  async function openDetails(page: Page): Promise<void> {
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Details' }).click();
+    await expect(page.locator('#plDetailsTitle')).toHaveText(productName);
+  }
+
+  test.afterAll(async ({ browser }) => {
+    const page = await browser.newPage();
+    try {
+      await login(page, testConfig.admin_user, testConfig.admin_user_password, testConfig.apiUrl);
+      await page.goto('/ProductLogs');
+      const headers = { RequestVerificationToken: await token(page) };
+      if (productId)
+        await page.request.post(`/ProductLogs/SetProductType?productId=${productId}`, { headers, data: { productType: '' } });
+      for (const name of [ownTemplate, `${newTemplate} template`])
+        await page.request.post(`/ProductLogs/DeleteProductType?name=${encodeURIComponent(name)}`, { headers });
+      await cleanup.product(page, productName);
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('A product without a template shows its own, not made yet', async ({ adminPage: page }) => {
+    await page.getByRole('link', { name: 'Products' }).click();
+    await page.getByRole('link', { name: 'Add product' }).click();
+    await page.getByRole('textbox', { name: 'New product name' }).fill(productName);
+    await page.getByRole('button', { name: 'Add' }).click();
+    await expect(page.getByRole('link', { name: productName, exact: true })).toBeVisible();
+
+    await page.goto('/AccessKeys');
+    const keyRow = page.getByRole('row').filter({ hasText: productName });
+    await expect(keyRow.first()).toBeVisible();
+    key = ((await keyRow.first().getAttribute('id')) ?? '').replace('row_', '');
+    expect(key).not.toBe('');
+
+    await page.goto('/ProductLogs');
+    await expect(page.locator('#plTabProducts')).toHaveClass(/active/);
+    await expect(productRow(page).getByRole('combobox', { name: `Template of ${productName}` })).toHaveValue(ownTemplate);
+    await expect(productRow(page)).toContainText('Its template has no modules yet');
+
+    const row = await gridRow(page);
+    expect(row.templateNotMade).toBe(true);
+
+    // The row offers the templates that are made and its own, never another product's that is not made yet.
+    const grid = await (await page.request.get('/ProductLogs/Grid')).json() as { templates: string[]; products: { template: string; templateNotMade: boolean }[] };
+    const notMade = grid.products.filter(p => p.templateNotMade).map(p => p.template);
+    expect(notMade.filter(t => t !== ownTemplate).length).toBeGreaterThan(0);
+    await expect(productRow(page).locator('select option')).toHaveText(grid.templates.filter(t => t === ownTemplate || !notMade.includes(t)));
+    productId = (await (await page.request.get('/ProductLogs/Grid')).json()).products.find((p: { productName: string }) => p.productName === productName).productId;
+  });
+
+  test('A Folder module: its folder is inside the reported one, and a refused first write makes no template', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Edit template' }).click();
+    await expect(page.locator('#plTabTemplates')).toHaveClass(/active/);
+    await expect(page.locator('#plTemplate')).toHaveValue(ownTemplate);
+
+    await page.locator('#plAddModule').click();
+    await page.getByRole('textbox', { name: 'Module name' }).fill('importer');
+    await page.getByRole('combobox', { name: 'Docker or Folder' }).selectOption('folder');
+    await expect(page.locator('#plCard .prefix-chip').first()).toHaveText('<folder the module reports>/');
+    await page.getByRole('textbox', { name: 'Folder' }).fill('/srv/shop/importer');
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('requests');
+    await page.getByRole('textbox', { name: 'Files to read' }).fill('requests-*.log');
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+
+    await expect(page.locator('#plCard [data-pl-error="place"]')).toContainText('not an absolute path');
+    expect((await gridRow(page)).templateNotMade).toBe(true);
+
+    await page.getByRole('textbox', { name: 'Folder' }).fill('logs');
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    await expect(page.locator('#plTree [data-pl-tree-source="importer/requests"]')).toBeVisible();
+
+    const row = await gridRow(page);
+    expect(row.templateNotMade).toBe(false);
+    expect(row.template).toBe(ownTemplate);
+  });
+
+  test('Details: a module that has not reported its folder waits, and is read inside it once it has', async ({ adminPage: page }) => {
+    await openDetails(page);
+    const importer = detailsRow(page, 'importer');
+    await expect(importer).toContainText('Folder');
+    await expect(importer).toContainText('<folder the module reports>/logs');
+    await expect(importer.locator('.pl-tone-waiting')).toHaveText('Waiting: the module has not reported its folder');
+
+    await report('importer', '/srv/shop/importer');
+
+    await openDetails(page);
+    await expect(importer).toContainText('/srv/shop/importer/logs');
+    await expect(importer.locator('.reads')).toContainText('requests');
+    await expect(importer.locator('.reads .path')).toHaveText('/srv/shop/importer/logs/requests-*.log');
+    // The state is one short line; its full text is on hover.
+    const state = importer.locator('td').last();
+    expect((await state.textContent())?.length ?? 0).toBeLessThan(40);
+  });
+
+  test('New template: the name gets the fixed suffix', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs');
+    await page.locator('#plTabTemplates').click();
+    await page.locator('#plNew').click();
+    await page.getByRole('textbox', { name: 'Template name' }).fill(newTemplate);
+    await page.locator('#plNameOk').click();
+
+    await expect(page.locator('#plTemplate')).toHaveValue(`${newTemplate} template`);
+    await expect(page.locator('#plUsedBy')).toHaveText('Used by: no product');
+  });
+});

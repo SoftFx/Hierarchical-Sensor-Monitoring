@@ -65,6 +65,9 @@ namespace HSMServer.Core.Tests.Controllers
         private readonly ProductLogsStoreNames _storeNames = new();
         private readonly ProductLogsService _model;
         private readonly HostLogConfigurationService _hosts;
+
+        // The page of mockup v4 (#2118); no links to the store here.
+        private ProductLogsTemplatesService _page => new(_model, _hosts, null);
         private readonly User _admin = new("web-admin") { Id = Guid.NewGuid(), IsAdmin = true };
         private readonly User _viewer = new("web-viewer") { Id = Guid.NewGuid(), IsAdmin = false };
 
@@ -598,6 +601,14 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.ProductType), false, c => c.ProductType(type)),
             new(nameof(ProductLogsController.FolderTenant), false, c => c.FolderTenant(_folderId)),
             new(nameof(ProductLogsController.Names), false, c => c.Names()),
+            new(nameof(ProductLogsController.Grid), false, c => c.Grid(_page)),
+            new(nameof(ProductLogsController.Details), false, c => c.Details(product, _page)),
+            new(nameof(ProductLogsController.Template), false, c => c.Template(type, null, _page)),
+            new(nameof(ProductLogsController.SetProductTemplate), true, c => c.SetProductTemplate(product, new SetLogProductTemplateRequest { Template = type }, _page)),
+            new(nameof(ProductLogsController.CreateTemplate), true, c => c.CreateTemplate(new CreateLogTemplateRequest { Name = UniqueType() }, _page)),
+            new(nameof(ProductLogsController.SaveTemplateModule), true, c => c.SaveTemplateModule(type,
+                new SaveLogTemplateModuleRequest { Module = new LogTemplateModuleDto { Name = "Web", Docker = true, Place = "web", Sources = [new LogTemplateSourceDto()] } }, _page)),
+            new(nameof(ProductLogsController.RemoveTemplateModule), true, c => c.RemoveTemplateModule(type, new RemoveLogTemplateModuleRequest { Module = "Web" }, _page)),
             new(nameof(ProductLogsController.StoreNames), false, c => c.StoreNames()),
             new(nameof(ProductLogsController.Store), false, c => c.Store()),
             new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),
@@ -705,7 +716,7 @@ namespace HSMServer.Core.Tests.Controllers
 
         private Task<ProductModel> AddProductAsync() => _valuesCache.AddProductAsync($"product_{Guid.NewGuid():N}", Guid.Empty);
 
-        private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20];
+        private static string UniqueType() => $"type-{Guid.NewGuid():N}"[..20] + " template";
 
         private static LogStoreOptions BundledOptions()
         {

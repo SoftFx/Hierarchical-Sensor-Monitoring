@@ -11,42 +11,24 @@ test.describe('Product logs page: access', () => {
 
     await expect(page).toHaveURL(/\/ProductLogs/);
     await expect(page.getByRole('heading', { name: 'Product logs' })).toBeVisible();
-    // #2118: the page opens on "Logs of a product", and the tab strip holds the two simple tabs only (owner, 2026-12-12).
-    await expect(page.locator('#pl-tab-modules')).toHaveClass(/active/);
-    await expect(page.locator('#plModProductSelect')).toBeVisible();
-    await expect(page.locator('#plTabs [data-pl-tab]:visible')).toHaveCount(2);
-    await expect(page.locator('#plTabs [data-pl-tab]').nth(0)).toHaveAttribute('data-pl-tab', 'modules');
-    await expect(page.locator('#plTabs [data-pl-tab]').nth(1)).toHaveAttribute('data-pl-tab', 'kinds');
-    for (const hidden of ['products', 'names', 'types', 'hosts'])
-      await expect(page.locator(`#pl-tab-${hidden}`), hidden).toBeHidden();
+    // #2118, mockup v4 (owner, 2026-12-17): two tabs, Products first, and nothing else.
+    await expect(page.locator('#productLogsPage [role="tablist"] .nav-link')).toHaveCount(2);
+    await expect(page.locator('#plTabProducts')).toHaveClass(/active/);
+    await expect(page.locator('#plProducts')).toBeVisible();
+    await expect(page.locator('#plTemplates')).toBeHidden();
 
-    // The hidden tabs are kept: each opens by its address, and is then in the strip.
-    await page.goto('/ProductLogs?tab=products');
-    await expect(page.locator('#pl-tab-products')).toBeVisible();
-    await expect(page.locator('#pl-tab-products')).toHaveClass(/active/);
-    await expect(page.locator('#plProductSelect')).toBeVisible();
-    await expect(page).toHaveURL(/tab=products/);
-    await expect(page.locator('#pl-tab-names')).toBeHidden();
-
-    // The Store and Deletion tabs left the page (#2034).
-    await expect(page.locator('#pl-tab-store')).toHaveCount(0);
-    await expect(page.locator('#pl-tab-deletion')).toHaveCount(0);
+    await page.locator('#plTabTemplates').click();
+    await expect(page.locator('#plTabTemplates')).toHaveClass(/active/);
+    await expect(page.locator('#plTemplates')).toBeVisible();
+    await expect(page.locator('#plProducts')).toBeHidden();
   });
 
-  test('?tab=names opens the Names tab', async ({ adminPage: page }) => {
-    await page.goto('/ProductLogs?tab=names');
-
-    await expect(page.locator('#pl-tab-names')).toHaveClass(/active/);
-    await expect(page.locator('#pl-pane-names')).toBeVisible();
-    await expect(page.locator('#plAllNames tr').first()).toBeVisible();
-  });
-
-  for (const tab of ['store', 'deletion']) {
-    test(`The address of the removed ${tab} tab opens the page as it opens itself`, async ({ adminPage: page }) => {
+  for (const tab of ['store', 'deletion', 'names', 'modules']) {
+    test(`The address of the old ${tab} tab opens the page on Products`, async ({ adminPage: page }) => {
       await page.goto(`/ProductLogs?tab=${tab}`);
 
-      await expect(page.locator('#pl-tab-modules')).toHaveClass(/active/);
-      await expect(page.locator('#plModProductSelect')).toBeVisible();
+      await expect(page.locator('#plTabProducts')).toHaveClass(/active/);
+      await expect(page.locator('#plProducts')).toBeVisible();
     });
   }
 
@@ -78,7 +60,7 @@ test.describe('Product logs page: access', () => {
     const response = await page.goto('/ProductLogs');
     expect(response?.status()).toBe(401);
 
-    const read = await page.request.get('/ProductLogs/Products');
+    const read = await page.request.get('/ProductLogs/Grid');
     expect(read.status()).toBe(401);
   });
 });

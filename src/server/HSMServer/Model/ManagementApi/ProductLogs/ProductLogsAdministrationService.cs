@@ -126,7 +126,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public PolicyWriteResult<ProductLogsDto> MakeProductType(Guid productId, MakeLogProductTypeRequestDto request, ClaimsPrincipal caller,
             IProductLogsAccess access = null) =>
             Write(caller, access, initiator =>
-                ToWrite(_model.MakeTypeFromProduct(productId, request?.Name, request?.Description, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
+                ToWrite(ProductLogsValidator.CheckTemplateName(request?.Name) is { } problem
+                    ? ProductLogsResult<ProductLogsView>.Invalid("name", problem)
+                    : _model.MakeTypeFromProduct(productId, request?.Name, request?.Description, initiator, request?.ExpectedRevision), ProductLogsDtoMapper.ToDto));
 
         /// <summary>
         /// Replaces the product's module table (#2118): module to log folder, rows an administrator enters, and, when the
@@ -400,7 +402,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             Read(caller, access, () => ToRead(_model.GetProductType(name), TypeDto));
 
         public PolicyWriteResult<LogProductTypeDto> CreateProductType(CreateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
-            Write(caller, access, initiator => ToWrite(_model.CreateType(request?.Name, request?.Description, initiator), TypeDto));
+            Write(caller, access, initiator => ToWrite(ProductLogsValidator.CheckTemplateName(request?.Name) is { } problem
+                ? ProductLogsResult<LogProductType>.Invalid("name", problem)
+                : _model.CreateType(request?.Name, request?.Description, initiator), TypeDto));
 
         public PolicyWriteResult<LogProductTypeDto> UpdateProductType(string name, UpdateLogProductTypeRequestDto request, ClaimsPrincipal caller, IProductLogsAccess access = null) =>
             Write(caller, access, initiator => ToWrite(_model.UpdateTypeDescription(name, request?.Description, initiator), TypeDto));
