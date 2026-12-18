@@ -1,4 +1,5 @@
 using HSMServer.Core.ProductLogs;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Xunit;
@@ -107,9 +108,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal(["api/app", "admin/app"], service.GetProductType("Shop template").Value.Parsings.Select(p => p.Name).Order().Reverse());
         }
 
-        // A Folder module's folder is in the template: every product of it reads its sources' files there.
+        // A Folder module's folder is inside the one the module reports (owner decision 2026-12-18): every product of the
+        // template reads its sources' files there, on each host in the folder that host reported; nothing before a report.
         [Fact]
-        public async Task AFolderModule_IsReadInTheTemplatesFolder_OnEveryProductOfIt()
+        public async Task AFolderModule_IsReadInsideTheReportedFolder_OnEveryProductOfIt()
         {
             var service = CreateService();
             var shop = await AddProductAsync();
@@ -117,25 +119,57 @@ namespace HSMServer.Core.Tests.ProductLogs
             var name = service.TakeOwnTemplate(shop.Id, Admin).Value.Model.ProductType;
             Assert.True(service.SetProductType(staging.Id, name, Admin).Success);
 
-            Assert.Equal("modules[0].folder", Assert.Single(service.SaveTemplateModule(name, null, Folder("importer", "logs", ("requests", "requests-*.log", null)), null, Admin).Errors).Key);
+            foreach (var absolute in new[] { "/srv/shop/importer", "C:\\Shop", "../logs", "logs/*" })
+                Assert.Equal("modules[0].folder", Assert.Single(service.SaveTemplateModule(name, null, Folder("importer", absolute, ("requests", "requests-*.log", null)), null, Admin).Errors).Key);
+
             Assert.True(service.SaveTemplateModule(name, null,
-                Folder("importer", "/srv/shop/importer", ("requests", "requests-*.log", null), ("errors", "errors-*.log", ".e = 1")), null, Admin).Success);
+                Folder("importer", "./logs/", ("requests", "requests-*.log", null), ("errors", "errors-*.log", ".e = 1")), null, Admin).Success);
 
-            foreach (var product in new[] { shop, staging })
-            {
-                var read = service.GetHostInput(product.Id).Value.Sources.Where(s => s.Source.Kind == LogSourceKind.Folder && s.ModuleFolder is not null)
-                    .Select(s => (s.Source.LogKind, s.Source.Path, Assert.Single(s.Source.Include))).Order().ToList();
+            // Not reported yet: read nowhere.
+            Assert.DoesNotContain(service.GetHostInput(shop.Id).Value.Sources, s => s.ModuleFolder is not null);
 
-                Assert.Equal([("errors", "/srv/shop/importer", "errors-*.log"), ("requests", "/srv/shop/importer", "requests-*.log")], read);
-            }
+            var collector = TableOfChanges.InitiatorInfo.AsCollector("api-key", false);
+            Assert.Null(service.ReportModuleFolder(shop.Id, "host-1", "importer", "/srv/shop/importer/", collector, [new LogDeclaredKind { Name = "old", Mask = "old-*.log" }]));
+            Assert.Null(service.ReportModuleFolder(staging.Id, "host-2", "importer", "C:\\Shop\\Importer", collector));
+
+            List<(string, string, string)> Read(System.Guid product) =>
+                [.. service.GetHostInput(product).Value.Sources.Where(s => s.Source.Kind == LogSourceKind.Folder && s.ModuleFolder is not null)
+                    .Select(s => (s.Source.LogKind, s.Source.Path, Assert.Single(s.Source.Include))).Order()];
+
+            // The kinds the module declared name files of the reported folder: not read in the template's.
+            Assert.Equal([("errors", "/srv/shop/importer/logs", "errors-*.log"), ("requests", "/srv/shop/importer/logs", "requests-*.log")], Read(shop.Id));
+            Assert.Equal([("errors", "C:\\Shop\\Importer\\logs", "errors-*.log"), ("requests", "C:\\Shop\\Importer\\logs", "requests-*.log")], Read(staging.Id));
 
             var module = Assert.Single(ProductLogsService.TemplateModules(service.GetProductType(name).Value));
-            Assert.Equal(("importer", false, "/srv/shop/importer"), (module.Name, module.Docker, module.Place));
+            Assert.Equal(("importer", false, "logs"), (module.Name, module.Docker, module.Place));
             Assert.Equal([("requests", "requests-*.log", null), ("errors", "errors-*.log", ".e = 1")], module.Sources.Select(s => (s.Name, s.Mask, s.Vrl)));
 
+            // Empty: the reported folder itself, where the declared kinds are read too.
+            Assert.True(service.SaveTemplateModule(name, "importer", Folder("importer", "", ("requests", "requests-*.log", null)), null, Admin).Success);
+            Assert.Null(Assert.Single(service.GetProductType(name).Value.Modules).Folder);
+            Assert.Equal([("old", "/srv/shop/importer/", "old-*.log"), ("requests", "/srv/shop/importer/", "requests-*.log")], Read(shop.Id));
+
             Assert.True(service.RemoveTemplateModule(name, "importer", null, Admin).Success);
-            Assert.DoesNotContain(service.GetHostInput(shop.Id).Value.Sources, s => s.ModuleFolder is not null);
+            Assert.Equal([("old", "/srv/shop/importer/", "old-*.log")], Read(shop.Id));
             Assert.Empty(service.GetProductType(name).Value.Parsings);
+        }
+
+        // The first write to a product's own template makes it only when the module is accepted.
+        [Fact]
+        public async Task ARefusedFirstWrite_MakesNoTemplate()
+        {
+            var service = CreateService();
+            var product = await AddProductAsync();
+            var name = service.FreeOwnTemplateName(product.DisplayName);
+
+            Assert.False(service.SaveOwnTemplateModule(product.Id, Folder("importer", "/srv/abs", ("requests", "requests-*.log", null)), Admin).Success);
+            Assert.False(service.SaveOwnTemplateModule(product.Id, Folder("importer", "logs", ("requests", "", null)), Admin).Success);
+            Assert.Null(service.GetProduct(product.Id).Value.Model.ProductType);
+            Assert.False(service.GetProductType(name).Success);
+
+            Assert.True(service.SaveOwnTemplateModule(product.Id, Folder("importer", "logs", ("requests", "requests-*.log", null)), Admin).Success);
+            Assert.Equal(name, service.GetProduct(product.Id).Value.Model.ProductType);
+            Assert.Equal("importer", Assert.Single(service.GetProductType(name).Value.Modules).Name);
         }
     }
 }

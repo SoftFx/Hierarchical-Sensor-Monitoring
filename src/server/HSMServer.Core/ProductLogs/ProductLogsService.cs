@@ -2372,22 +2372,51 @@ namespace HSMServer.Core.ProductLogs
         /// itself is answered, so what a product reads without type defaults is composed exactly as before.
         /// </summary>
         /// <summary>
-        /// The product's model with a row of its module table for each module of its template that has a folder (#2118, mockup
-        /// v4): an administrator's row for every host, marked <see cref="LogModuleFolder.FromType"/>, unless the product has an
-        /// administrator's row of that module itself (stored before templates: it wins, as a product's own container does). The
-        /// rows the module's collectors reported are then set aside, as by any administrator's row. Never stored.
+        /// The product's model with the folders its template's Folder modules read (#2118, owner decision 2026-12-18): every
+        /// module reports its folder through its collector, and a template's module names a folder inside it
+        /// (<see cref="LogTypeModule.Folder"/>, relative; none is the reported folder itself). Each row a collector reported
+        /// for such a module is read in <see cref="ModuleFolderIn"/> of its folder and the template's, through the template's
+        /// file sources only: the kinds the module declared name files of the reported folder, so they are not read there. A
+        /// module that has reported no folder is read nowhere. A product's own administrator's row of the module (stored
+        /// before templates) still wins, as before. The rows are marked <see cref="LogModuleFolder.FromType"/>. Never stored.
         /// </summary>
         public static ProductLogs WithTemplateFolders(ProductLogs model, LogProductType type)
         {
             if (model is null || type is null || model.ProductType != type.Name || model.ModuleFolders.Any(r => r.FromType))
                 return model;
 
-            var rows = type.Modules
-                .Where(m => m.Folder is not null && !model.ModuleFolders.Any(r => r.Module == m.Name && !r.IsReported))
-                .Select(m => new LogModuleFolder { Module = m.Name, Folder = m.Folder, Origin = LogSourceOrigin.Administrator, FromType = true })
-                .ToList();
+            string SubFolderOf(LogModuleFolder row) =>
+                row.IsReported && !string.IsNullOrEmpty(type.Modules.FirstOrDefault(m => m.Name == row.Module)?.Folder) &&
+                !model.ModuleFolders.Any(r => r.Module == row.Module && !r.IsReported)
+                    ? type.Modules.First(m => m.Name == row.Module).Folder
+                    : null;
 
-            return rows.Count == 0 ? model : model with { ModuleFolders = [.. rows, .. model.ModuleFolders] };
+            if (!model.ModuleFolders.Any(r => SubFolderOf(r) is not null))
+                return model;
+
+            return model with
+            {
+                ModuleFolders = [.. model.ModuleFolders.Select(r => SubFolderOf(r) is { } sub
+                    ? r with { Folder = ModuleFolderIn(r.Folder, sub), DeclaredKinds = [], FromType = true }
+                    : r)],
+            };
+        }
+
+        /// <summary>
+        /// The folder a template's module reads on a host (#2118, owner decision 2026-12-18): <paramref name="sub"/> (parts
+        /// joined by '/') inside the folder the module reported, with that folder's separator; the reported folder itself when
+        /// <paramref name="sub"/> is empty.
+        /// </summary>
+        public static string ModuleFolderIn(string reported, string sub)
+        {
+            if (string.IsNullOrEmpty(sub) || string.IsNullOrEmpty(reported))
+                return reported;
+
+            var windows = Host.WindowsPaths.LooksLikeWindows(reported);
+            var separator = windows ? '\\' : '/';
+            var root = reported.TrimEnd('/', '\\');
+
+            return root + separator + (windows ? sub.Replace('/', '\\') : sub);
         }
 
         public static ProductLogs EffectiveModel(ProductLogs model, LogProductType type)

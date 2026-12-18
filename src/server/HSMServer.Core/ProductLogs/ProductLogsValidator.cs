@@ -1011,13 +1011,14 @@ namespace HSMServer.Core.ProductLogs
                         errors.Add($"{kindKey}.parsing", $"There is no parsing '{kind.Parsing}' in the type.");
                 }
 
-                // A module reads its folder or its containers, never both (#2118, mockup v4).
+                // A module reads its folder or its containers, never both (#2118, mockup v4). The folder is relative to the
+                // one the module reports (owner decision 2026-12-18): a template never holds an absolute path.
                 if (module.Folder is not null)
                 {
                     if (containerKind is not null)
                         errors.Add($"{key}.folder", $"The module '{module.Name}' reads a container: it has no folder.");
                     else
-                        CheckPath(module.Folder, $"{key}.folder", errors);
+                        CheckSubFolder(module.Folder, $"{key}.folder", errors);
                 }
 
                 if (module.DefaultContainer is { } container &&
@@ -1238,6 +1239,45 @@ namespace HSMServer.Core.ProductLogs
 
             if (!ModuleNameRegex().IsMatch(name))
                 errors.Add(key, "1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit.");
+        }
+
+        /// <summary>
+        /// A template module's folder (#2118, owner decision 2026-12-18): a folder inside the one the module reports, as
+        /// <c>logs</c> or <c>logs/app</c>, with '/' between its parts; empty is the reported folder itself.
+        /// </summary>
+        public static string CheckSubFolder(string folder)
+        {
+            if (string.IsNullOrEmpty(folder))
+                return null;
+
+            if (folder.Length > MaxSubFolderLength || HasControl(folder))
+                return $"A folder of at most {MaxSubFolderLength} characters, no control characters.";
+
+            if (folder.StartsWith('/') || folder.StartsWith('\\') || folder.StartsWith('~') || folder.Contains(':'))
+                return "A folder inside the one the module reports (logs or logs/app), not an absolute path.";
+
+            if (folder.IndexOfAny(['*', '?']) >= 0)
+                return "The folder names one folder; file masks go to each source.";
+
+            if (folder.IndexOfAny(['<', '>', '"', '|', '\\']) >= 0)
+                return "The folder must not contain < > \" | or \\: write its parts with '/'.";
+
+            if (folder.Split('/').Any(part => part is "" or "." or ".."))
+                return "The folder must not contain '.', '..' or empty parts.";
+
+            if (folder.Contains("SECRET[", StringComparison.Ordinal))
+                return "The folder must not contain SECRET[.";
+
+            return Host.HostConfigurationSchema.CheckPlainName(folder) is { } notPlain ? notPlain.CapitalizeFirstChar() + "." : null;
+        }
+
+        /// <summary>The longest folder of a template's module (<see cref="CheckSubFolder(string)"/>).</summary>
+        public const int MaxSubFolderLength = 512;
+
+        private static void CheckSubFolder(string folder, string key, Errors errors)
+        {
+            if (CheckSubFolder(folder) is { } problem)
+                errors.Add(key, problem);
         }
 
         private static void CheckPath(string path, string key, Errors errors)

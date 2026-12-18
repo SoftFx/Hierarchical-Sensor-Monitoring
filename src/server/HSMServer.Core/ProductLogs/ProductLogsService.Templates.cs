@@ -15,7 +15,7 @@ namespace HSMServer.Core.ProductLogs
 
     /// <summary>
     /// A module of a template as the page edits it (#2118, mockup v4): Docker with the exact name of its container, or Folder
-    /// with its folder (<see cref="Place"/>), and its sources.
+    /// with its folder (<see cref="Place"/>: inside the one the module reports, empty for that folder itself), and its sources.
     /// </summary>
     public sealed record LogTemplateModule(string Name, bool Docker, string Place, IReadOnlyList<LogTemplateSource> Sources);
 
@@ -23,7 +23,8 @@ namespace HSMServer.Core.ProductLogs
     /// <summary>
     /// Templates (#2118, mockup v4, owner 2026-12-17): a product type is a template, every product has one. Stored as the
     /// type's tree: a Docker module is a module with one container category and its default container, read exactly; a Folder
-    /// module has its folder and one file category per source. Each Docker module and each file source has a parsing of its
+    /// module has its folder (inside the one the module reports, ProductLogsService.WithTemplateFolders) and one file category
+    /// per source. Each Docker module and each file source has a parsing of its
     /// own; parsings no category uses any more are dropped with the write.
     /// </summary>
     public sealed partial class ProductLogsService
@@ -124,6 +125,63 @@ namespace HSMServer.Core.ProductLogs
         public ProductLogsResult<LogProductType> SaveTemplateModule(string template, string oldName, LogTemplateModule module, long? expectedRevision,
             InitiatorInfo initiator)
         {
+            if (RefusedModule(module) is { } bad)
+                return bad;
+
+            lock (_lock)
+            {
+                if (RefusedType(template, expectedRevision, out var current) is { } refused)
+                    return refused;
+
+                var composed = WithModule(current, oldName, module);
+
+                return composed.Success
+                    ? SetTypeModules(template, composed.Value.Modules, composed.Value.Parsings, expectedRevision, initiator, current.SwitchedOffKinds)
+                    : composed;
+            }
+        }
+
+        /// <summary>
+        /// Adds a module to the product's own template (#2118, mockup v4), making the template first when the product has none
+        /// (<see cref="TakeOwnTemplate"/>). The module is checked before the template is made, so a write refused for its
+        /// fields makes nothing. A product that has a template meanwhile gets the module in it.
+        /// </summary>
+        public ProductLogsResult<LogProductType> SaveOwnTemplateModule(Guid productId, LogTemplateModule module, InitiatorInfo initiator)
+        {
+            if (RefusedModule(module) is { } bad)
+                return bad;
+
+            lock (_lock)
+            {
+                if (!TryGetRoot(productId, out var product))
+                    return ProductLogsResult<LogProductType>.NotFound();
+
+                if (ModelOf(product).ProductType is { } existing)
+                    return SaveTemplateModule(existing, null, module, null, initiator);
+
+                var name = FreeOwnTemplateName(product.DisplayName);
+                var composed = WithModule(new LogProductType { Name = name }, null, module);
+
+                if (!composed.Success)
+                    return composed;
+
+                var errors = new ProductLogsValidator.Errors();
+                ProductLogsValidator.CheckTypeModules(composed.Value.Modules, composed.Value.Parsings, errors);
+
+                if (errors.Any)
+                    return ProductLogsResult<LogProductType>.Invalid(errors.ToDictionary());
+
+                var taken = TakeOwnTemplate(productId, initiator);
+
+                if (!taken.Success)
+                    return Fail<LogProductType, ProductLogsView>(taken);
+
+                return SaveTemplateModule(taken.Value.Model.ProductType, null, module, null, initiator);
+            }
+        }
+
+        private static ProductLogsResult<LogProductType> RefusedModule(LogTemplateModule module)
+        {
             if (module is null)
                 return ProductLogsResult<LogProductType>.Invalid("module", "A module is required.");
 
@@ -133,81 +191,79 @@ namespace HSMServer.Core.ProductLogs
             if (module.Docker && module.Place.IndexOfAny(['*', '?']) >= 0)
                 return ProductLogsResult<LogProductType>.Invalid("place", "One container per module: add a module for each container.");
 
-            lock (_lock)
+            return null;
+        }
+
+        // The template's tree with the module written (Modules and Parsings of the answer); not stored, not checked.
+        private static ProductLogsResult<LogProductType> WithModule(LogProductType current, string oldName, LogTemplateModule module)
+        {
+            var template = current.Name;
+            var index = oldName is null ? -1 : IndexOfModule(current.Modules, oldName);
+
+            if (oldName is not null && index < 0)
+                return ProductLogsResult<LogProductType>.Conflict($"The template '{template}' has no module '{oldName}' any more: reload the page.");
+
+            var old = index < 0 ? null : current.Modules[index];
+            var others = current.Modules.Where((_, i) => i != index).ToList();
+            var parsings = current.Parsings.ToList();
+            var taken = others.SelectMany(m => m.Kinds).Select(k => k.Parsing).Where(p => p is not null).ToHashSet(StringComparer.Ordinal);
+
+            string ParsingFor(string kind, LogTemplateSource source)
             {
-                if (RefusedType(template, expectedRevision, out var current) is { } refused)
-                    return refused;
+                var start = string.IsNullOrEmpty(source.StartPattern) ? null : source.StartPattern;
+                var vrl = string.IsNullOrWhiteSpace(source.Vrl) ? null : source.Vrl.Replace("\r\n", "\n");
 
-                var index = oldName is null ? -1 : IndexOfModule(current.Modules, oldName);
+                if (start is null && vrl is null)
+                    return null;
 
-                if (oldName is not null && index < 0)
-                    return ProductLogsResult<LogProductType>.Conflict($"The template '{template}' has no module '{oldName}' any more: reload the page.");
+                var had = old?.Kinds.FirstOrDefault(k => k.Name == source.OldName)?.Parsing;
 
-                var old = index < 0 ? null : current.Modules[index];
-                var others = current.Modules.Where((_, i) => i != index).ToList();
-                var parsings = current.Parsings.ToList();
-                var taken = others.SelectMany(m => m.Kinds).Select(k => k.Parsing).Where(p => p is not null).ToHashSet(StringComparer.Ordinal);
-
-                string ParsingFor(string kind, LogTemplateSource source)
+                if (had is not null && parsings.FirstOrDefault(p => p.Name == had) is { } same && same.StartPattern == start && same.Vrl == vrl)
                 {
-                    var start = string.IsNullOrEmpty(source.StartPattern) ? null : source.StartPattern;
-                    var vrl = string.IsNullOrWhiteSpace(source.Vrl) ? null : source.Vrl.Replace("\r\n", "\n");
-
-                    if (start is null && vrl is null)
-                        return null;
-
-                    var had = old?.Kinds.FirstOrDefault(k => k.Name == source.OldName)?.Parsing;
-
-                    if (had is not null && parsings.FirstOrDefault(p => p.Name == had) is { } same && same.StartPattern == start && same.Vrl == vrl)
-                    {
-                        taken.Add(had);
-                        return had;
-                    }
-
-                    var name = Cut($"{module.Name}/{kind}");
-
-                    for (var i = 2; taken.Contains(name); i++)
-                        name = Cut($"{module.Name}/{kind} {i}");
-
-                    taken.Add(name);
-                    parsings.RemoveAll(p => p.Name == name);
-                    parsings.Add(new LogParsing { Name = name, StartPattern = start, Vrl = vrl });
-
-                    return name;
+                    taken.Add(had);
+                    return had;
                 }
 
-                var sources = module.Sources ?? [];
-                LogTypeModule written;
+                var name = Cut($"{module.Name}/{kind}");
 
-                if (module.Docker)
-                {
-                    var kind = old?.Kinds.FirstOrDefault(k => k.ReadsContainer)?.Name ?? DockerKindName;
-                    var source = sources.FirstOrDefault() ?? new LogTemplateSource(kind, kind, null, null, null);
+                for (var i = 2; taken.Contains(name); i++)
+                    name = Cut($"{module.Name}/{kind} {i}");
 
-                    written = new LogTypeModule
-                    {
-                        Name = module.Name,
-                        Kinds = [new LogTypeKind { Name = kind, ReadsFrom = LogKindReadsFrom.Container, Parsing = ParsingFor(kind, source with { OldName = kind }) }],
-                        DefaultContainer = new LogDefaultContainer { Name = string.IsNullOrEmpty(module.Place) ? null : module.Place, Prefix = false },
-                    };
-                }
-                else
-                {
-                    written = new LogTypeModule
-                    {
-                        Name = module.Name,
-                        Kinds = [.. sources.Select(s => new LogTypeKind { Name = s?.Name, Mask = s?.Mask, Parsing = s is null ? null : ParsingFor(s.Name, s) })],
-                        Folder = string.IsNullOrEmpty(module.Place) ? null : module.Place,
-                    };
-                }
+                taken.Add(name);
+                parsings.RemoveAll(p => p.Name == name);
+                parsings.Add(new LogParsing { Name = name, StartPattern = start, Vrl = vrl });
 
-                List<LogTypeModule> modules = index < 0 ? [.. others, written] : [.. others.Take(index), written, .. others.Skip(index)];
-
-                if (!module.Docker && written.Folder is null)
-                    return ProductLogsResult<LogProductType>.Invalid($"modules[{IndexOfModule(modules, module.Name)}].folder", "Enter the folder.");
-
-                return SetTypeModules(template, modules, Used(modules, parsings), expectedRevision, initiator, current.SwitchedOffKinds);
+                return name;
             }
+
+            var sources = module.Sources ?? [];
+            LogTypeModule written;
+
+            if (module.Docker)
+            {
+                var kind = old?.Kinds.FirstOrDefault(k => k.ReadsContainer)?.Name ?? DockerKindName;
+                var source = sources.FirstOrDefault() ?? new LogTemplateSource(kind, kind, null, null, null);
+
+                written = new LogTypeModule
+                {
+                    Name = module.Name,
+                    Kinds = [new LogTypeKind { Name = kind, ReadsFrom = LogKindReadsFrom.Container, Parsing = ParsingFor(kind, source with { OldName = kind }) }],
+                    DefaultContainer = new LogDefaultContainer { Name = string.IsNullOrEmpty(module.Place) ? null : module.Place, Prefix = false },
+                };
+            }
+            else
+            {
+                written = new LogTypeModule
+                {
+                    Name = module.Name,
+                    Kinds = [.. sources.Select(s => new LogTypeKind { Name = s?.Name, Mask = s?.Mask, Parsing = s is null ? null : ParsingFor(s.Name, s) })],
+                    Folder = SubFolder(module.Place),
+                };
+            }
+
+            List<LogTypeModule> modules = index < 0 ? [.. others, written] : [.. others.Take(index), written, .. others.Skip(index)];
+
+            return ProductLogsResult<LogProductType>.Ok(current with { Modules = modules, Parsings = Used(modules, parsings) });
         }
 
         /// <summary>Removes a module from a template (#2118, mockup v4), and the parsings only it used.</summary>
@@ -227,6 +283,20 @@ namespace HSMServer.Core.ProductLogs
             }
         }
 
+
+        // A Folder module's folder as stored: '/' between its parts, without a leading "./" or a trailing '/'; null for the
+        // reported folder itself. What is left is checked with the tree (ProductLogsValidator.CheckSubFolder).
+        private static string SubFolder(string place)
+        {
+            var folder = (place ?? string.Empty).Trim();
+
+            while (folder.StartsWith("./", StringComparison.Ordinal))
+                folder = folder[2..];
+
+            folder = folder.TrimEnd('/');
+
+            return folder.Length == 0 || folder == "." ? null : folder;
+        }
 
         private static IReadOnlyList<LogParsing> Used(IReadOnlyList<LogTypeModule> modules, IReadOnlyList<LogParsing> parsings)
         {

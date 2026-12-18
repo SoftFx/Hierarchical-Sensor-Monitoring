@@ -68,7 +68,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public IReadOnlyList<LogProductFileDto> Files { get; init; } = [];
 
+        // One short line: Read, Waiting, Not read... and at most a short reason.
         public string State { get; init; }
+
+        // The full text of the state, when there is more to say than State does; null otherwise.
+        public string Detail { get; init; }
 
         public string Tone { get; init; }
     }
@@ -268,25 +272,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (!access.CanWrite)
                 return PolicyWriteResult<LogTemplateDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 
-            var name = template;
-            var expected = request?.ExpectedRevision;
-
-            // A write to a template not made yet makes it first, for its product.
-            if (NotMadeOwner(template) is { } owner)
-            {
-                var made = model.TakeOwnTemplate(owner.ProductId, initiator);
-
-                if (!made.Success)
-                    return Fail<LogTemplateDto, ProductLogsView>(made, _ => "name");
-
-                (name, expected) = (made.Value.Model.ProductType, null);
-            }
-
             var given = request?.Module;
             var module = given is null ? null : new LogTemplateModule(given.Name, given.Docker, given.Place?.Trim(),
                 [.. (given.Sources ?? []).Select(s => new LogTemplateSource(s?.OldName, s?.Name, s?.Mask?.Trim(), s?.StartPattern, s?.Vrl))]);
 
-            return Answer(model.SaveTemplateModule(name, request?.OldName, module, expected, initiator), FieldOf);
+            // A write to a template not made yet makes it, for its product, only when the module is accepted.
+            return NotMadeOwner(template) is { } owner
+                ? Answer(model.SaveOwnTemplateModule(owner.ProductId, module, initiator), FieldOf)
+                : Answer(model.SaveTemplateModule(template, request?.OldName, module, request?.ExpectedRevision, initiator), FieldOf);
         }
 
         public PolicyWriteResult<LogTemplateDto> RemoveModule(string template, RemoveLogTemplateModuleRequest request, InitiatorInfo initiator, IProductLogsAccess access)
@@ -375,7 +368,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Module = s.Module,
                     Source = "docker",
                     Place = string.Join(", ", s.Containers.Select(c => c.Name)),
-                    State = StateText(s.State, s.Detail),
+                    State = StateWord(s.State),
+                    Detail = s.Detail,
                     Tone = ToneOf(s.State),
                 });
 
@@ -387,20 +381,34 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Place = s.Row.Folder,
                     Files = [.. ProductLogsService.KindsOfRow(effective, type, s.Row).DistinctBy(k => (k.Name, k.Mask))
                         .Select(k => new LogProductFileDto(k.Name, Join(s.Row.Folder, k.Mask)))],
-                    State = StateText(s.State, s.Detail),
+                    State = StateWord(s.State),
+                    Detail = s.Detail,
                     Tone = ToneOf(s.State),
                 });
 
-            // The template's modules with nothing read yet are listed too, in the template's order.
+            // The template's modules with nothing read yet are listed too, in the template's order: a Folder module until it
+            // reports its folder (owner decision 2026-12-18), a Docker module without a container.
             foreach (var m in ProductLogsService.TemplateModules(type).Where(m => rows.All(r => r.Module != m.Name)))
-                rows.Add(new LogProductModuleDto
-                {
-                    Module = m.Name,
-                    Source = m.Docker ? "docker" : "folder",
-                    Place = m.Place,
-                    State = "Not read: its template names no " + (m.Docker ? "container" : "folder or file"),
-                    Tone = Problem,
-                });
+                rows.Add(m.Docker
+                    ? new LogProductModuleDto
+                    {
+                        Module = m.Name,
+                        Source = "docker",
+                        Place = m.Place,
+                        State = "Not read: no container named",
+                        Tone = Problem,
+                    }
+                    : new LogProductModuleDto
+                    {
+                        Module = m.Name,
+                        Source = "folder",
+                        Place = Join(NotReportedFolder, m.Place),
+                        Files = [.. m.Sources.Select(k => new LogProductFileDto(k.Name, Join(Join(NotReportedFolder, m.Place), k.Mask)))],
+                        State = "Waiting: the module has not reported its folder",
+                        Detail = "Every module reports its folder through its data collector; the template's folder and files are read inside it. " +
+                                 "Until a collector of the module reports one, nothing of it is read.",
+                        Tone = Waiting,
+                    });
 
             var order = ProductLogsService.TemplateModules(type).Select(m => m.Name).ToList();
 
@@ -443,21 +451,20 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             _ => Problem,
         };
 
-        private static string StateText(ModuleLogState state, string detail)
-        {
-            var word = state switch
-            {
-                ModuleLogState.Read => "Read",
-                ModuleLogState.Waiting => "Waiting",
-                ModuleLogState.NotSent => "Not sent",
-                ModuleLogState.NotAllowed => "Not allowed",
-                ModuleLogState.NoKinds => "Not read",
-                ModuleLogState.Refused => "Refused",
-                _ => "Problem",
-            };
+        // What a module's folder is called before it reports one.
+        private const string NotReportedFolder = "<folder the module reports>";
 
-            return string.IsNullOrEmpty(detail) ? word : $"{word}: {detail}";
-        }
+        // The state in one word; its detail goes with it apart (Details shows it on hover).
+        private static string StateWord(ModuleLogState state) => state switch
+        {
+            ModuleLogState.Read => "Read",
+            ModuleLogState.Waiting => "Waiting",
+            ModuleLogState.NotSent => "Not sent",
+            ModuleLogState.NotAllowed => "Not allowed",
+            ModuleLogState.NoKinds => "Not read",
+            ModuleLogState.Refused => "Refused",
+            _ => "Problem",
+        };
 
         private static string Join(string folder, string mask)
         {

@@ -383,9 +383,10 @@ namespace HSMServer.Core.ProductLogs
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public LogDefaultContainer DefaultContainer { get; init; }
 
-        // The folder of a module that reads files (#2118, mockup v4: templates): read on every product of the template, as an
-        // administrator's row of the module table is; a product's own row of the module wins. Null: none. Left out of the
-        // journal's text while null.
+        // The folder of a module that reads files (#2118, owner decision 2026-12-18): relative to the folder the module
+        // reports through its collector ("logs", "logs/app"), never absolute; null is the reported folder itself. Read on every
+        // product of the template (ProductLogsService.WithTemplateFolders); a product's own administrator's row of the module
+        // wins. Left out of the journal's text while null.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string Folder { get; init; }
     }

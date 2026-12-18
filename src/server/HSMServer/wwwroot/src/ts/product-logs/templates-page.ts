@@ -23,7 +23,7 @@ interface Details {
     productId: string;
     productName: string;
     template: string;
-    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; tone: string }[];
+    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; detail: string | null; tone: string }[];
     hosts: { name: string; state: string; tone: string }[];
     logsUrl: string | null;
 }
@@ -54,7 +54,7 @@ interface Template {
 
 const Suffix = ' template';
 const DockerHint = 'Docker is read on Linux hosts only.';
-const FolderHint = 'Each source below reads its files in this folder.';
+const FolderHint = 'A folder inside the one the module reports; empty: that folder itself. Each source below reads its files there.';
 
 // What the card shows: a module (index into the template's modules; -1 a new one) and one of its sources (-1 a new one).
 interface Selection {
@@ -190,7 +190,7 @@ export function initTemplatesPage(data: PageData): void {
                         el('span', { className: 'kind-tag', text: folder ? 'Folder' : 'Docker' }),
                         el('span', { className: 'mono', text: m.place ?? '' })),
                     files),
-                el('td', { className: `pl-tone-${m.tone}`, text: m.state })));
+                el('td', { className: `pl-tone-${m.tone}`, text: m.state, attrs: m.detail ? { title: m.detail } : {} })));
         }
 
         if (details.modules.length === 0)
@@ -341,6 +341,10 @@ export function initTemplatesPage(data: PageData): void {
         const place = el('input', { className: 'form-control form-control-sm mono h28', attrs: { autocomplete: 'off', spellcheck: 'false' } });
         place.value = module.place ?? '';
 
+        // A Folder module's folder is inside the one the module reports: shown, like a mask, after that folder.
+        const placeRoot = el('span', { className: 'input-group-text prefix-chip', text: '<folder the module reports>/' });
+        const placeGroup = el('div', { className: 'input-group input-group-sm flex-grow-1' }, placeRoot, place);
+
         const hint = el('div', { className: 'small12 muted mt-1' });
 
         const sourceName = el('input', { className: 'form-control form-control-sm mono', attrs: { 'aria-label': 'Name', autocomplete: 'off' } });
@@ -375,6 +379,8 @@ export function initTemplatesPage(data: PageData): void {
             const docker = kind.value === 'docker';
             const moduleName = name.value || 'new';
             place.setAttribute('aria-label', docker ? 'Container name' : 'Folder');
+            place.setAttribute('placeholder', docker ? '' : '(the reported folder itself)');
+            show(placeRoot, !docker);
             setText(hint, docker ? DockerHint : FolderHint);
             show(fileFields, !docker);
             show(removeLine, !docker && !isNew && selection!.source >= 0 && module.sources.length > 0);
@@ -403,7 +409,7 @@ export function initTemplatesPage(data: PageData): void {
             ...(isNew ? field('name', el('span', {})) : []),
             el('div', { className: 'mod-defaults' },
                 where,
-                el('div', { className: 'd-flex align-items-center gap-2' }, kind, place),
+                el('div', { className: 'd-flex align-items-center gap-2' }, kind, placeGroup),
                 ...field('place', el('span', {})),
                 hint),
             fileFields,
