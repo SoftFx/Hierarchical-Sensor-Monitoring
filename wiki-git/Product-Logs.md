@@ -381,6 +381,12 @@ The module of each line is the container's name, and its kind the stream (`stdou
 
 A product type can have a `containers` source of its own instead.
 
+**How the Linux agent reads them (from 0.19.0).** It reads the log files Docker writes itself, from their read positions, like any log file. Lines written while Vector was stopped, before a rotation, or by a container that was made again under the same name are not lost. Vector has no access to the Docker socket. The limits:
+
+- Only Docker's `json-file` logging driver (its default) and Docker's default folder `/var/lib/docker` are read. For anything else the source turns `error` and says why.
+- A container that is created *and removed* within one or two seconds can be missed. A service that crashes at start and is restarted by Docker keeps its container, so all its lines are read.
+- A container is read from the time its name came into the product. What it logged before is not sent.
+
 ### Which storage class a log goes to
 
 On the tab **Product types**, in the **Rules** section of a type, **Storage classes** has routes: a module and a kind (wildcards allowed) and the class they go to. The first route that matches wins. A log that no route matches goes to the type's **Default class (lines no route picks)**, set in the same card, or else to the store's first class. Click **Save rules** to keep the change. The class is chosen per module and kind, never per line, so one file has one retention.
@@ -610,21 +616,21 @@ You then see it in three places:
 
 It clears about a minute after the errors stop. For a file, the comment does not name it: Vector's own log does (on Linux, `journalctl -u hsm-vector`).
 
-**A container whose log is damaged (Linux).** When Docker cannot read a container's log file, it answers each request with one error line, and Vector asks again at once: about 66 times a second, without end ([#2101](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/issues/2101)). The Linux agent stops this by itself. It stops reading that one container: the container is *held*. Every other container is read on. The comment of the containers source reads:
+**A container that is not read (Linux).** The comment of the source names the container and the reason, for example:
 
 ```
-container shop-web (3e8c907de623) is not read: Docker cannot read its log and answers with an error line (21548 times in one pass); not read until it is recreated, its log file changes, or 2026-12-07 20:25 UTC
+container shop-web (3e8c907de623) is not read: its logging driver is 'local', and only json-file keeps the log where the agent reads it
 ```
 
-While a container is held, HSM gets no lines from it. The hold ends by itself when the container is removed or recreated, when its log file is replaced (rotated or cut), or at the time shown, an hour later. A container held again within a day is held twice as long each time, up to a day. To read it again sooner, fix the cause and recreate the container.
+The other containers are read on. Recreate the container with the `json-file` driver; the source is `ok` again within a minute.
 
-The Windows agent reports sources it does not read in the same way. It has no containers to hold.
+The Windows agent reports sources it does not read in the same way. It reads no containers.
 
 ### Containers without a log size limit (Linux)
 
 The Linux agent has a sensor `.probe/Docker/Containers without log size limit`. It counts the containers whose Docker log has no size limit: their log grows until the container is removed, and nothing in HSM deletes it. The comment names them. A warning is sent when the count goes above 0.
 
-To fix it, give the container's `json-file` log a `max-size`, or use the `local` log driver. Do it per container (`logging:` in the compose file) or for all new containers (`log-opts` in `/etc/docker/daemon.json`). The daemon's setting applies only to containers created after the change, so recreate the old ones.
+To fix it, give the container's `json-file` log a `max-size`. (The `local` log driver has a limit too, but product logs cannot read it.) Do it per container (`logging:` in the compose file) or for all new containers (`log-opts` in `/etc/docker/daemon.json`). The daemon's setting applies only to containers created after the change, so recreate the old ones.
 
 ---
 
