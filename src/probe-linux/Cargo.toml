@@ -26,6 +26,8 @@ crc = "3"
 glob = "0.3"
 # The product logs helper's schema checks (component ids, sink URIs, denied VRL functions).
 regex = "1"
+# Docker's compressed rotated logs, unpacked for Vector (#2208); the pure Rust backend.
+flate2 = "1.1"
 # The Windows layer of the product logs crate (#2040, part W2): relative opens without following
 # reparse points, POSIX delete, the restricted `vector validate`, the policy file's ACL.
 windows-sys = { version = "0.61", features = [
