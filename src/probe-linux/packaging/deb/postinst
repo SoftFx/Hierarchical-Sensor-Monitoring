@@ -102,21 +102,18 @@ case "$1" in
                 /etc/hsm-linux-probe/logs-policy.json
         fi
         # Two drop-ins made from it: the helper may write only under the policy's deletion
-        # folders, and Vector sees only its read folders (plus the journal and the Docker socket
-        # where the policy allows them), both bound from the views each unit's view unit
+        # folders, and Vector sees only its read folders (plus the journal and Docker's containers
+        # folder where the policy allows them), both bound from the views each unit's view unit
         # (hsm-vector-view, hsm-linux-probe-logs-view) prepares. A root another user could
         # replace is named here and left out. A policy that does not parse leaves the old
         # drop-ins (the helper then applies nothing; without any, Vector sees no log folder).
         /usr/bin/hsm-linux-probe-logs --write-unit-drop-ins ||
             echo "hsm-linux-probe: /etc/hsm-linux-probe/logs-policy.json is not valid; the product logs helper will apply nothing" >&2
-        # Container logs: the Docker socket for Vector only where the operator left the agent's
-        # Docker access in place (the probe's drop-in is there). Same rule as the probe's: on a
-        # fresh install or the upgrade that introduces it, so a removal sticks.
-        if [ -z "$2" ] || dpkg --compare-versions "$2" lt "0.16.0~"; then
-            if [ -e /etc/systemd/system/hsm-linux-probe.service.d/docker.conf ]; then
-                /usr/lib/hsm-linux-probe/docker-access.sh install hsm-vector || true
-            fi
-        fi
+        # Vector never has the Docker socket (#2208): it reads container logs from Docker's files.
+        # Earlier packages gave its unit the docker group, which is as good as root, in this
+        # drop-in. It goes on every configure, also one the operator wrote again by hand, and
+        # before the daemon-reload and Vector's start below, or Vector would start with it once more.
+        rm -f /etc/systemd/system/hsm-vector.service.d/docker.conf
         # A fresh install deliberately does NOT enable or start the unit: install.sh places
         # config + key first, then runs `systemctl enable --now`.
         if [ -d /run/systemd/system ]; then
