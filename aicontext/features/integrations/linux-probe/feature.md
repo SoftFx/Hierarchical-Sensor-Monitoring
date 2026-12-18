@@ -890,7 +890,16 @@ Modules:
     and everything is read from now on.
   - *Compressed rotation* (`compress: "true"`). Vector would read a rotated file again from its `.gz`,
     and not read one that was compressed before it was finished; so it never gets a `.gz`, and the
-    helper unpacks each one it still needs into `/var/lib/hsm-vector/shared/unpacked/<id>/`. UNPACK_TEXT
+    helper unpacks each one it still needs into `/var/lib/hsm-vector/shared/unpacked/<id>/`. It looks
+    when Docker's folder of the container changes (each tick) and at every pass. Under root, over files
+    a container can influence: no link is followed, the unpacked size is counted before a byte is
+    written (the gzip trailer is not believed), at most 1 GiB per file and 2 GiB in all, and 1 GiB of the
+    disk stays free. A copy goes once every source has read it (the furthest position per source is
+    kept in `unpacked/unpacked.json`, since Vector forgets one a minute after a file is deleted). What
+    is too large, damaged (after three passes) or waits for room makes the source `error` with the
+    file and the reason; what Docker deleted before it was unpacked, or is no longer wanted, is a
+    line in the journal with the bytes not read. **Limit:** when the helper does not run for more than
+    a minute while Docker compresses a file Vector has read, that file is sent again.
   - *What is not read is said.* The source is `error`, in `notRead` and `problems`, with: `container
     <name> (<id12>) is not read: its logging driver is '<driver>', and only json-file keeps the log
     where the agent reads it`; `its containers are not read: Docker keeps its containers in <data-root>

@@ -29,10 +29,10 @@ use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoints::{read_source_checkpoints, FileFingerprint};
-use crate::containers::is_container_id;
 use crate::files::complete_lines_end;
 use crate::fingerprint::{fingerprint_bytes, fingerprint_reader, Fingerprint, FingerprintSettings};
 use crate::report::short_id;
+use crate::schema::is_container_id;
 
 /// What each source has read, in the target folder.
 const STATE_FILE: &str = "unpacked.json";

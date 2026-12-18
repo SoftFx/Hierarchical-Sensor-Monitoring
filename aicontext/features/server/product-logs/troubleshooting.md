@@ -97,7 +97,10 @@ The agent reads Docker's own files, `/var/lib/docker/containers/<id>/<id>-json.l
 | `/var/lib/docker/containers does not exist` | Docker is not installed, or was started with `--data-root` |
 | `Vector does not see /var/lib/docker/containers` | `journalctl -u hsm-vector-view`; `sudo systemctl restart hsm-vector` makes the view again |
 | `this version of Docker keeps the container's folder for root alone` | Update Docker (20.10 or newer) |
-UNPACK_ROWS
+| `json.log.2.gz: it is not unpacked, as it is larger than the limit of 1073741824 bytes` | A lower `max-size` on the container, or `compress=false` |
+| `json.log.2.gz: it waits for room: …` | Free space on the disk of `/var/lib/hsm-vector`, or let Vector catch up (the store is down?) |
+| `json.log.2.gz: it is damaged or cut short: …` | That file is lost; the others are read |
+
 Nothing is said when no container has the name: check it with `docker ps -a --format '{{.Names}}'`.
 
 **Short-lived containers.** A container created *and removed* (`docker run --rm`) within about 1 to 2 seconds is not read. A service that crashes at start and is restarted by its restart policy keeps its container, so all its lines are read.

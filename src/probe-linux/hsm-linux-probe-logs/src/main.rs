@@ -927,6 +927,7 @@ mod linux {
                 if helper.containers.changed() {
                     break;
                 }
+                helper.unpack_rotated();
                 std::thread::sleep(TICK);
             }
         }

@@ -28,6 +28,8 @@ use crate::policy::{read_regular, Policy, DOCKER_CONTAINERS};
 use crate::report::short_id;
 use crate::schema::{check_container_name, is_container_id, DockerLogsSourceSpec, FoundContainer};
 use crate::status::NotRead;
+use crate::topology::CONTAINER_FILES;
+use crate::unpack::Wanted;
 use crate::view::open_root_trusting;
 
 /// Docker's own configuration.
@@ -95,6 +97,10 @@ pub struct Containers {
     /// The sources of the configuration learned last, and what each read then.
     sources: BTreeMap<String, DockerLogsSourceSpec>,
     listed: BTreeMap<String, Vec<FoundContainer>>,
+    /// Those sources are all there are.
+    complete: bool,
+    /// When the folders of the compressed containers changed last, at the last [`Self::rotated`].
+    folders: BTreeMap<String, (i64, i64)>,
 }
 
 /// The names a source reads, a prefix with a `*`.
@@ -223,6 +229,8 @@ impl Containers {
             state_problem: None,
             sources: BTreeMap::new(),
             listed: BTreeMap::new(),
+            complete: false,
+            folders: BTreeMap::new(),
         }
     }
 
@@ -347,6 +355,7 @@ impl Containers {
         now_ms: i64,
     ) {
         self.look();
+        self.complete |= all;
         let first = matches!(std::fs::symlink_metadata(&self.state),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         let kept = match self.since.take() {
@@ -448,6 +457,53 @@ impl Containers {
         }
         self.look();
         self.list() != self.listed
+    }
+
+    /// The containers Docker compresses the rotated logs of, for `crate::unpack`; `None` while not
+    /// every source is known, so that no copy goes for that.
+    pub fn compressed(&self) -> Option<Vec<Wanted>> {
+        let mut wanted: BTreeMap<&str, Wanted> = BTreeMap::new();
+        for (source, found) in &self.listed {
+            for container in found.iter().filter(|container| container.compressed) {
+                let entry = wanted.entry(&container.id).or_insert_with(|| Wanted {
+                    id: container.id.clone(),
+                    name: container.name.clone(),
+                    sources: Default::default(),
+                    since_ms: container.since_ms,
+                });
+                entry.sources.insert(format!("{source}{CONTAINER_FILES}"));
+                entry.since_ms = entry.since_ms.min(container.since_ms);
+            }
+        }
+        self.complete.then(|| wanted.into_values().collect())
+    }
+
+    /// Whether Docker rotated or compressed a log of `wanted` since the last call.
+    pub fn rotated(&mut self, wanted: &[Wanted]) -> bool {
+        let changed = |one: &Wanted| {
+            let m = std::fs::metadata(self.folder.join(&one.id)).ok()?;
+            Some((one.id.clone(), (m.mtime(), m.mtime_nsec())))
+        };
+        let folders = wanted.iter().filter_map(changed).collect();
+        let before = std::mem::replace(&mut self.folders, folders);
+        before != self.folders
+    }
+
+    /// What the unpacker could not do (`problems`, by container), on the sources that read it.
+    pub fn not_unpacked(&self, problems: &[(String, String)]) -> Vec<NotRead> {
+        let mut out = Vec::new();
+        for (id, text) in problems {
+            for (source, found) in &self.listed {
+                if let Some(container) = found.iter().find(|container| container.id == *id) {
+                    out.push(NotRead {
+                        source: source.clone(),
+                        container: Some(format!("{} ({})", container.name, short_id(id))),
+                        detail: text.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// `configuration` with the containers each `docker_logs` source reads as its `found`,
@@ -883,6 +939,39 @@ mod tests {
         assert!(filled.files[0].spec["sources"]["src"]
             .get("found")
             .is_none());
+    }
+
+    /// Only what Docker compresses is unpacked, for every source that reads it; nothing is asked
+    /// for while a handover is missing, or the copies there are would go.
+    #[test]
+    fn what_docker_compresses_is_unpacked_for_each_source() {
+        let mut host = Host::new("compressed");
+        let log = |compress: &str| {
+            json!({"Type": "json-file", "Config": {
+            "max-size": "1m", "max-file": "3", "compress": compress}})
+        };
+        let id = host.add('1', "shop-api", log("true"));
+        host.add('2', "shop-web", log("false"));
+        let mut sent = source(json!({"includeContainers": ["shop-"]}));
+        let sources = &mut sent.files[0].spec["sources"];
+        sources["other"] = sources["src"].clone();
+        let configurations = [sent.clone()];
+        host.containers
+            .learn(configurations.iter(), false, Before::default, 5);
+        assert!(host.containers.compressed().is_none());
+        host.learn(&sent, 5);
+        let wanted = host.containers.compressed().unwrap();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!((&wanted[0].id, wanted[0].since_ms), (&id, 5));
+        assert_eq!(
+            wanted[0].sources.iter().collect::<Vec<_>>(),
+            ["other__files", "src__files"]
+        );
+        assert!(host.containers.rotated(&wanted));
+        assert!(!host.containers.rotated(&wanted));
+        let not_read = host.containers.not_unpacked(&[(id, "it waits".into())]);
+        assert_eq!(not_read.len(), 2);
+        assert_eq!(not_read[1].line(), "src: it waits");
     }
 
     #[test]

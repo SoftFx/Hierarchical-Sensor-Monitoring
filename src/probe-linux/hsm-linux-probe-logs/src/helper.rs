@@ -24,6 +24,7 @@ use crate::report::{
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{NotRead, Status, VectorStatus};
 use crate::topology::FileSource;
+use crate::unpack::{Limits, Unpacker};
 
 /// What the helper is told at start.
 #[derive(Clone, Debug)]
@@ -66,6 +67,10 @@ pub struct Helper<V, S, M> {
     not_read: NotReadJudge,
     /// Docker's containers on this host (#2208).
     pub containers: Containers,
+    /// The copies of their compressed logs, once there was something to unpack, and what it could
+    /// not do at the last look.
+    unpacker: Option<Unpacker>,
+    not_unpacked: Vec<(String, String)>,
     /// Docker's folder Vector was restarted for, to see it.
     shown: Option<(u64, u64)>,
     /// The names this host goes by for a source marked with a `host` (#2118, part 4): `None`
@@ -90,6 +95,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             read_errors: ReadErrorTracker::default(),
             not_read: NotReadJudge::default(),
             containers,
+            unpacker: None,
+            not_unpacked: Vec::new(),
             shown: None,
             host_names: None,
         }
@@ -208,6 +215,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         if policy.as_ref().is_some_and(|p| !p.containers.is_empty()) {
             self.show_containers();
         }
+        self.unpack();
         let policies: Vec<SourcePolicy> = self
             .in_effect
             .applied
@@ -298,10 +306,43 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             }
             _ => Vec::new(),
         };
+        not_read.extend(self.containers.not_unpacked(&self.not_unpacked));
         not_read.extend(self.not_read.judge(&read_errors, mono));
         mark(status, self.in_effect.claims.clone(), not_read);
         if let Some(problem) = self.containers.problem() {
             status.problems.push(problem.to_string());
+        }
+    }
+
+    /// Unpack the compressed logs Vector still has to read, and drop the copies it has read.
+    fn unpack(&mut self) {
+        let Some(wanted) = self.containers.compressed() else {
+            return;
+        };
+        self.containers.rotated(&wanted);
+        let layout = &self.applier.layout;
+        let unpacker = self.unpacker.get_or_insert_with(|| {
+            Unpacker::new(
+                self.containers.folder.clone(),
+                layout.shared_dir().join("unpacked"),
+                Limits::default(),
+                layout.vector_user,
+            )
+        });
+        let outcome = unpacker.pass(
+            &wanted,
+            &layout.data_dir(),
+            &crate::docker_files::fingerprint(),
+        );
+        self.notes.extend(outcome.notes);
+        self.not_unpacked = outcome.problems;
+    }
+
+    /// Between two passes: a log Docker rotated is unpacked at once, as Docker may delete it soon.
+    pub fn unpack_rotated(&mut self) {
+        let wanted = self.containers.compressed().unwrap_or_default();
+        if !wanted.is_empty() && self.containers.rotated(&wanted) {
+            self.unpack();
         }
     }
 

@@ -19,9 +19,18 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::fingerprint::FingerprintSettings;
 use crate::platform::Platform;
 use crate::schema::{DockerLogsSourceSpec, NamedContainer, MULTILINE_TIMEOUT_MS};
 use crate::topology::CONTAINER_FILES;
+
+/// How Vector tells those files apart, for the copies of the compressed ones (`crate::unpack`).
+pub fn fingerprint() -> FingerprintSettings {
+    FingerprintSettings {
+        max_line_bytes: MAX_LINE_BYTES,
+        ..FingerprintSettings::default()
+    }
+}
 
 /// What the generated components add to the source's id; no id of the server's may end with one.
 pub const SUFFIXES: [&str; 6] = [
