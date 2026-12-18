@@ -28,7 +28,8 @@
 //! * `journaldUnits` — the journal units a `journald` source may read: glob patterns over the unit
 //!   name (`app-*.service`); none by default, so no journal is shipped;
 //! * `containers` — container name prefixes a `docker_logs` source may read (Vector matches its
-//!   container filters as prefixes too); none by default, so `docker_logs` is refused.
+//!   container filters as prefixes too); none by default, so `docker_logs` is refused. With one,
+//!   Vector's unit also sees [`DOCKER_CONTAINERS`], never the Docker socket.
 //!
 //! A Windows host's file ([`Policy::parse_for`] with [`Platform::windows`]) has the same fields
 //! but `journaldUnits` and `containers`, which it refuses, plus `eventLogChannels`, which a Linux
@@ -53,6 +54,8 @@ use crate::platform::{self, PathFlavor, Platform};
 pub const DEFAULT_PATH: &str = "/etc/hsm-linux-probe/logs-policy.json";
 /// The conventional root of product logs (ADR-0026).
 pub const CONVENTIONAL_ROOT: &str = "/var/log/hsm";
+/// Where Docker keeps a folder per container, its `json-file` logs in it.
+pub const DOCKER_CONTAINERS: &str = "/var/lib/docker/containers";
 
 /// The policy, as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,6 +516,17 @@ impl Policy {
         }
     }
 
+    /// [`DOCKER_CONTAINERS`] where the read view holds it as a bind of its own: `containers` names
+    /// a prefix and no read root already covers the folder.
+    pub fn docker_containers(&self) -> Option<&'static Path> {
+        let folder = Path::new(DOCKER_CONTAINERS);
+        let covered = self
+            .read_roots
+            .iter()
+            .any(|root| platform::is_under(folder, root, self.flavor()));
+        (!self.containers.is_empty() && !covered).then_some(folder)
+    }
+
     /// The helper unit's deletion roots: each bound read-write from its view
     /// (`hsm-linux-probe-logs --prepare-view delete`, run as root before the unit starts), the
     /// unit being read-only everywhere else. A root the view does not hold (a link, or a parent
@@ -538,8 +552,9 @@ impl Policy {
     /// starts from an empty read-only root (`TemporaryFileSystem=/:ro`), and this drop-in binds the
     /// read roots from their view (`hsm-linux-probe-logs --prepare-view read`, run as root before
     /// Vector starts: binds that follow no link, of roots no other user can replace), the journal
-    /// only when `journaldUnits` names a unit and the Docker socket only when `containers` names a
-    /// prefix. A link under a read root is not followed at all.
+    /// only when `journaldUnits` names a unit and Docker's containers folder, from the same view,
+    /// only when `containers` names a prefix. A link under a read root is not followed at all. The
+    /// Docker socket is never there: whoever writes to it is root on the host.
     pub fn vector_drop_in(&self) -> String {
         let mut text = String::from(
             "# Written by hsm-linux-probe-logs --write-unit-drop-ins from /etc/hsm-linux-probe/logs-policy.json\n\
@@ -547,7 +562,8 @@ impl Policy {
              # `systemctl daemon-reload` and `systemctl try-restart hsm-vector` after editing that file.\n\
              [Service]\n",
         );
-        for root in self.view_roots(ViewKind::Read) {
+        let roots = self.view_roots(ViewKind::Read);
+        for root in roots.into_iter().chain(self.docker_containers()) {
             // '-': a root the view does not hold does not stop the unit.
             text.push_str(&format!(
                 "BindReadOnlyPaths=-{}:{}\n",
@@ -560,10 +576,6 @@ impl Policy {
             text.push_str(
                 "BindReadOnlyPaths=-/var/log/journal -/run/log/journal -/etc/machine-id\n",
             );
-        }
-        if !self.containers.is_empty() {
-            // Connecting to it also needs the docker group (docker-access.sh's docker.conf).
-            text.push_str("BindPaths=-/var/run/docker.sock\n");
         }
         text
     }
@@ -904,8 +916,9 @@ mod tests {
         }
     }
 
-    /// Vector's unit sees the read roots from their view, and the journal and the Docker socket
-    /// only when the policy allows a unit or a container. (systemd's drop-ins: Linux only.)
+    /// Vector's unit sees the read roots from their view, and the journal and Docker's containers
+    /// folder only when the policy allows a unit or a container. The Docker socket never.
+    /// (systemd's drop-ins: Linux only.)
     #[cfg(unix)]
     #[test]
     fn vectors_view_of_the_host_follows_the_policy() {
@@ -914,7 +927,7 @@ mod tests {
             "[Service]\nBindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm\n"
         ));
         assert!(!defaults.contains("/var/log/journal"));
-        assert!(!defaults.contains("docker.sock"));
+        assert!(!defaults.contains("docker"));
         assert_eq!(defaults.matches("Paths=").count(), 1);
         let policy = Policy::parse(
             r#"{"readRoots": ["/var/log/hsm", "/srv/app/logs", "/var/log/hsm/app", "/srv/app/logs"],
@@ -928,17 +941,48 @@ mod tests {
         // A root inside another and a repeated one are bound once, by the outer one.
         assert_eq!(
             text.matches("BindReadOnlyPaths=-/run/").count(),
-            2,
+            3,
             "{text}"
         );
         assert!(!text.contains("/var/log/hsm/app"));
         assert!(text
             .contains("BindReadOnlyPaths=-/var/log/journal -/run/log/journal -/etc/machine-id\n"));
-        assert!(text.contains("BindPaths=-/var/run/docker.sock\n"));
+        assert!(text.contains(
+            "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/lib/docker/containers:/var/lib/docker/containers\n"
+        ));
+        assert!(!text.contains("docker.sock"));
         let [(helper, _), (vector, vector_text)] = policy.unit_drop_ins();
         assert_eq!(helper, "hsm-linux-probe-logs.service.d/policy.conf");
         assert_eq!(vector, "hsm-vector.service.d/policy.conf");
         assert_eq!(vector_text, text);
+    }
+
+    /// A read root that covers Docker's containers folder already shows it: no second bind. One
+    /// below it or beside it does not.
+    #[cfg(unix)]
+    #[test]
+    fn the_containers_folder_is_bound_once() {
+        for (root, own_bind) in [
+            ("/var/lib/docker/containers", false),
+            ("/var/lib/docker", false),
+            ("/var/lib/docker/containers/abc", true),
+            ("/var/lib/docker/containers2", true),
+        ] {
+            let policy = Policy::parse(&format!(
+                r#"{{"readRoots": ["{root}"], "containers": ["app-"]}}"#
+            ))
+            .unwrap();
+            assert_eq!(policy.docker_containers().is_some(), own_bind, "{root}");
+            let text = policy.vector_drop_in();
+            assert_eq!(
+                text.contains(":/var/lib/docker/containers\n"),
+                own_bind || root == DOCKER_CONTAINERS,
+                "{text}"
+            );
+            assert_eq!(text.matches("Paths=").count(), 1 + usize::from(own_bind));
+            assert!(!text.contains("docker.sock"));
+        }
+        assert_eq!(Policy::default().docker_containers(), None);
     }
 
     /// Drop-ins written from another policy, or not written at all, are reported.

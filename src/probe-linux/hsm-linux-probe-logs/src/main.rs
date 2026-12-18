@@ -725,7 +725,7 @@ mod linux {
                 return ExitCode::SUCCESS;
             }
         };
-        match view::prepare(view::default_dir(), kind, &policy) {
+        match view::prepare(view::default_dir(), kind, &policy, user_of(VECTOR_USER)) {
             Ok(notes) => {
                 for note in notes {
                     eprintln!("hsm-linux-probe-logs: {} view: {note}", kind.name());
