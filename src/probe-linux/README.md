@@ -1016,16 +1016,16 @@ logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
   the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
   ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
   the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
-  `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where
-  the operator left the probe its Docker access (`docker-access.sh install hsm-vector`; the docker
-  group is root-equivalent). Because the capability reads any file it can reach, the unit starts
-  from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
+  `/var/lib/hsm-vector/data`. It has neither the Docker socket nor the docker group, which is
+  root-equivalent (#2208): it reads container logs from Docker's files, and postinst removes on every
+  configure the `hsm-vector.service.d/docker.conf` that earlier packages wrote. Because
+  the capability reads any file it can reach, the unit starts from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
   certificates, name resolution, its configuration and logins (`config/`, `local/` and `shared/` of
   `/var/lib/hsm-vector`, read-only; not the helper's `staging/`, `applied.json` or `deleting.json`),
   its `data/`, and — from the `hsm-vector.service.d/policy.conf` drop-in the policy makes — the
-  policy's read folders, the journal (only when `journaldUnits` names a unit) and the Docker socket
-  (only when `containers` names a prefix). It has a PID namespace of its own (`PrivatePIDs=yes`), so
-  no other process, not even one of its own user, is in its `/proc`. The read folders come from a
+  policy's read folders, the journal (only when `journaldUnits` names a unit) and Docker's folder of
+  containers, `/var/lib/docker/containers` (only when `containers` names a prefix). It has
+  a PID namespace of its own (`PrivatePIDs=yes`), so no other process, not even one of its own user, is in its `/proc`. The read folders come from a
   view root prepares before each start (`hsm-vector-view.service`, `hsm-linux-probe-logs --prepare-view read`,
   under `/run/hsm-linux-probe-view`): only a folder no other user can replace (no link in its path,
   every folder above it root's and not writable by group or others, a sticky one aside), bound from
@@ -1033,7 +1033,13 @@ logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
   not one a local user plants (to `/root/...`, `/etc/shadow`, `/proc/<pid>/root/...`, the raw
   journal or Vector's own logins), and not an application's own either — a log file that is a link
   is neither shipped nor deleted. A read folder that fails the check is left out and reported (the
-  `Configuration` sensor and `--write-unit-drop-ins`). Its state in
+  `Configuration` sensor and `--write-unit-drop-ins`). The containers folder comes from the same view,
+  checked the same way, as an idmapped bind (Linux 5.14 on ext4 or xfs, 5.15 on btrfs): through it
+  Vector can open a container's `*-json.log` files, but not its `config.v2.json` and
+  `hostconfig.json`, which hold its environment, and can list no folder. On a kernel or file system
+  that cannot do that the folder is bound like a read folder, so Vector could read those files too;
+  `journalctl -u hsm-vector-view` says so and why. A folder that is not there when Vector starts
+  (Docker installed later) is bound at Vector's next restart. Its state in
   `/var/lib/hsm-vector`. Its own name, binary and directories, so a Vector installed by other means
   keeps running beside it. Upgrade stops and restarts it like the probe (its read positions stay);
   remove deletes its configuration and the log store's login; purge deletes everything.
@@ -1079,11 +1085,12 @@ defence is its input.
   `deleteUndelivered` whether a file that was never delivered is deleted after its retention
   (default `true`; `false` keeps such files on this host for good); `journaldUnits` the journal units a `journald` source may
   read (glob patterns such as `app-*.service`; none by default); `containers` the container name
-  prefixes a `docker_logs` source may read (none by default, so container logs are refused). A
+  prefixes a `docker_logs` source may read (none by default, so container logs are refused); with
+  one, Vector's unit also sees Docker's folder of containers. A
   policy that is not a root-owned regular file writable by root only, or does not parse, stops the
   helper from applying or deleting anything. The policy becomes two drop-ins: the helper's unit may
-  write only the deletion folders, Vector's unit sees only the read folders (and the journal and the
-  Docker socket where allowed). After editing it run `sudo hsm-linux-probe-logs --write-unit-drop-ins
+  write only the deletion folders, Vector's unit sees only the read folders (and the journal and
+  Docker's folder of containers where allowed). After editing it run `sudo hsm-linux-probe-logs --write-unit-drop-ins
   && sudo systemctl daemon-reload && sudo systemctl try-restart hsm-linux-probe-logs hsm-vector`;
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
@@ -1324,7 +1331,7 @@ src/probe-linux/
                        apply/unix.rs the Linux state folder and vector validate), sensors.rs (the
                        Product logs sensor table and readings the probe posts)
   packaging/           systemd units (probe, helpers, Vector), config skeleton, maintainer scripts, build-deb.sh,
-                       smoke-deb.sh (install smoke), docker-access.sh (Docker socket drop-in),
+                       smoke-deb.sh (install smoke), docker-access.sh (the probe's socket drop-in),
                        hsm-linux-probe.tmpfiles (log ageing)
   RUNBOOK.md           install / upgrade / rollback, retention, disk-standby acceptance, cost
 ```

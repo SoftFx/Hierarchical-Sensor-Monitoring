@@ -11,6 +11,12 @@
 # each root from there, so Vector follows no link under a read root. A root that fails the check is
 # not bound and is reported (`--write-unit-drop-ins`, and every pass of the helper).
 #
+# Where the policy names containers, also /var/lib/docker/containers, checked the same way and bound
+# with an id map (Linux 5.14, on ext4 or xfs; btrfs 5.15): through it Vector can open the
+# containers' logs, but not their configuration files, which hold their environment. Where the
+# kernel or the file system cannot do that, the folder is bound like a read root, Vector could read
+# those files too, and this unit's journal says so.
+#
 # Why a unit of its own: every command of hsm-vector.service, '+' ones included, runs inside its
 # TemporaryFileSystem=/:ro view (checked on systemd 257), where /run is read-only and the host's
 # /proc absent, so an ExecStartPre=+ there cannot make the view.
@@ -18,7 +24,10 @@
 [Unit]
 Description=HSM Linux probe: the log folders Vector may read (bind view)
 Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
-After=local-fs.target
+# docker.service: Docker makes the containers folder on its first start, and a folder that is not
+# there yet is not bound. Only an order: without Docker it means nothing. Vector starts after this
+# unit, so it needs no order of its own.
+After=local-fs.target docker.service
 Before=hsm-vector.service
 PartOf=hsm-vector.service
 
