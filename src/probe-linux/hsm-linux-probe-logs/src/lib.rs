@@ -48,6 +48,8 @@
 //! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
 //!   line in a loop, so the helper stops reading that one container until it is recreated or its
 //!   log changes (#2101);
+//! * `unpack` — Docker's compressed rotated logs, unpacked so that Vector goes on reading them
+//!   (#2208);
 //! * `configure` — the configuration step of a pass, the same on both agents (#2118 part 6c-2):
 //!   the own configuration and the other products' applied together, a refused product held;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
@@ -101,6 +103,8 @@ pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod secrets;
 pub mod service;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod unpack;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod view;
 #[cfg(all(windows, feature = "helper"))]
