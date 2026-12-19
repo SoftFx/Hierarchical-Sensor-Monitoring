@@ -118,6 +118,11 @@ case "$1" in
         # drop-in. It goes on every configure, also one the operator wrote again by hand, and
         # before the daemon-reload and Vector's start below, or Vector would start with it once more.
         rm -f /etc/systemd/system/hsm-vector.service.d/docker.conf
+        # An agent before 0.19.0 ran in between (a rollback): it removed the read positions of the
+        # containers' files, so since when each is read starts anew too, from its Vector's stop.
+        if [ -n "$2" ] && dpkg --compare-versions "$2" lt "0.19.0~"; then
+            rm -f /var/lib/hsm-vector/container-sources.json
+        fi
         # A fresh install deliberately does NOT enable or start the unit: install.sh places
         # config + key first, then runs `systemctl enable --now`.
         if [ -d /run/systemd/system ]; then

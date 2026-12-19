@@ -50,10 +50,21 @@ pub struct Wanted {
     pub id: String,
     /// For messages.
     pub name: String,
-    /// The folders of Vector's data folder whose positions count.
-    pub sources: BTreeSet<String>,
-    /// Nothing older is wanted (Unix ms); `i64::MIN`: everything is.
-    pub since_ms: i64,
+    /// The folders of Vector's data folder whose positions count, each with since when its source
+    /// reads the container (Unix ms; `i64::MIN`: from the start). A file older than that is not
+    /// the source's: it would never be read there, and so be sent again by the others.
+    pub sources: BTreeMap<String, i64>,
+}
+
+impl Wanted {
+    /// The sources that want a file last written at `modified_ms`.
+    fn readers(&self, modified_ms: i64) -> BTreeSet<String> {
+        self.sources
+            .iter()
+            .filter(|(_, &since_ms)| since_ms <= modified_ms)
+            .map(|(source, _)| source.clone())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,11 +147,14 @@ impl Rotated {
         }
     }
 
-    /// Take over how far `sources` are. A position Vector has forgotten stays known.
+    /// Take over how far `sources` are; none: nobody wants it now, the ones it had stay. A position
+    /// Vector has forgotten stays known.
     fn update(&mut self, sources: &BTreeSet<String>, positions: &mut Positions) {
         let Some(checksum) = self.checksum else {
             return;
         };
+        let had = self.read.keys().cloned().collect();
+        let sources = if sources.is_empty() { &had } else { sources };
         self.read = sources
             .iter()
             .map(|source| {
@@ -150,10 +164,9 @@ impl Rotated {
             .collect();
     }
 
-    /// [`Rotated::update`] for a container nobody wants now: the sources it had.
+    /// [`Rotated::update`] for the sources it had.
     fn update_known(&mut self, positions: &mut Positions) {
-        let sources = self.read.keys().cloned().collect();
-        self.update(&sources, positions);
+        self.update(&BTreeSet::new(), positions);
     }
 
     /// Count the next unpacked bytes.
@@ -220,9 +233,9 @@ impl Positions<'_> {
     }
 
     /// Why the positions of one of `sources` are not known.
-    fn unknown(&mut self, sources: &BTreeSet<String>) -> Option<String> {
+    fn unknown(&mut self, sources: &BTreeMap<String, i64>) -> Option<String> {
         sources
-            .iter()
+            .keys()
             .find_map(|source| self.source(source).as_ref().err().cloned())
     }
 }
@@ -743,19 +756,19 @@ impl Unpacker {
                         }
                     }
                 }
-                match wanted {
-                    // It may not be read yet: it stays until that is known.
-                    Some(wanted) if pass.positions.unknown(&wanted.sources).is_some() => continue,
-                    Some(wanted) => file.update(&wanted.sources, &mut pass.positions),
-                    None => file.update_known(&mut pass.positions),
+                // It may not be read yet: it stays until that is known.
+                if wanted.is_some_and(|w| pass.positions.unknown(&w.sources).is_some()) {
+                    continue;
                 }
+                let readers = wanted.map_or_else(BTreeSet::new, |w| w.readers(copy.modified_ms));
+                file.update(&readers, &mut pass.positions);
                 // Nothing is said of one that was read.
                 let why = match file.loss() {
                     None => None,
                     Some(loss) if wanted.is_none() => {
                         Some(format!("it is no longer wanted; {loss}"))
                     }
-                    Some(loss) if wanted.is_some_and(|w| copy.modified_ms < w.since_ms) => {
+                    Some(loss) if readers.is_empty() => {
                         Some(format!("it is older than what is wanted now; {loss}"))
                     }
                     Some(loss) if file.checksum.is_none() => Some(format!(
@@ -856,7 +869,8 @@ impl Unpacker {
             for (modified, Reverse(number), key) in found {
                 let name = short(number);
                 let known = container.files.get(&key).is_some_and(Rotated::done);
-                if modified < wanted.since_ms && !known && !pass.has_copy(id, &key) {
+                let readers = wanted.readers(modified);
+                if readers.is_empty() && !known && !pass.has_copy(id, &key) {
                     if let Some(loss) = container.files.remove(&key).and_then(|file| file.loss()) {
                         pass.out.notes.push(format!(
                             "{label}: {name} is not unpacked: it is older than what is wanted \
@@ -867,11 +881,11 @@ impl Unpacker {
                 }
                 let file = container.files.entry(key.clone()).or_default();
                 file.name.clone_from(&name);
-                file.update(&wanted.sources, &mut pass.positions);
+                file.update(&readers, &mut pass.positions);
                 if file.done() || pass.has_copy(id, &key) {
                     continue;
                 }
-                match self.file(pass, &dir, wanted, number, &key, file) {
+                match self.file(pass, &dir, wanted, &readers, number, &key, file) {
                     Ok(None) => {}
                     Ok(Some(note)) => pass.out.notes.push(format!("{label}: {name} {note}")),
                     Err(text) => self.problem(pass, wanted, Some((&key, &name)), &text),
@@ -886,7 +900,7 @@ impl Unpacker {
             if present.contains(key) || pass.has_copy(id, key) {
                 return true;
             }
-            file.update(&wanted.sources, &mut pass.positions);
+            file.update_known(&mut pass.positions);
             if let Some(loss) = file.loss() {
                 pass.out.notes.push(format!(
                     "{label}: Docker deleted {} before it was unpacked; {loss}",
@@ -899,11 +913,13 @@ impl Unpacker {
 
     /// One `.gz` some source may not have read to its end. A note when it was unpacked, nothing
     /// when there is nothing to do or to say yet, an error with the problem.
+    #[allow(clippy::too_many_arguments)]
     fn file(
         &mut self,
         pass: &mut Pass,
         dir: &Dir,
         wanted: &Wanted,
+        readers: &BTreeSet<String>,
         number: u32,
         key: &str,
         file: &mut Rotated,
@@ -918,7 +934,7 @@ impl Unpacker {
             let Some(gz) = reopen(dir, &name, key)? else {
                 return Ok(None);
             };
-            match self.measure(pass, gz, &wanted.sources, file) {
+            match self.measure(pass, gz, readers, file) {
                 Ok(measured) => *file = measured,
                 Err(error) => {
                     file.failures += 1;
@@ -1209,8 +1225,7 @@ mod tests {
         Wanted {
             id: id(container),
             name: format!("app-{container}"),
-            sources: BTreeSet::from(["docker".to_string()]),
-            since_ms: i64::MIN,
+            sources: BTreeMap::from([("docker".to_string(), i64::MIN)]),
         }
     }
 
@@ -1266,6 +1281,32 @@ mod tests {
         assert_eq!(unpacker.decompressed, 2);
     }
 
+    /// A source that comes later reads from then on: what the first one read before is not its own,
+    /// and unpacking it again would send it again through the first one.
+    #[test]
+    fn a_source_that_comes_later_does_not_bring_old_files_back() {
+        let host = Host::new("later");
+        let (old, new) = (text("old", 10), text("new", 10));
+        host.gz('a', 2, &gzip(&old), 1_000);
+        host.positions("docker", &[(&old, old.len())]);
+        let mut unpacker = host.unpacker(NO_LIMITS);
+        assert_eq!(host.run(&mut unpacker, &[wanted('a')]), Outcome::default());
+        // Vector forgot the position meanwhile.
+        host.positions("docker", &[]);
+        let mut both = wanted('a');
+        both.sources.insert("other".into(), 2_000_000);
+        assert_eq!(
+            host.run(&mut unpacker, std::slice::from_ref(&both)),
+            Outcome::default()
+        );
+        assert!(host.copies('a').is_empty());
+        // What was written since is both's.
+        host.gz('a', 1, &gzip(&new), 3_000);
+        host.positions("docker", &[(&new, new.len())]);
+        host.run(&mut unpacker, std::slice::from_ref(&both));
+        assert_eq!(host.copies('a').len(), 1);
+    }
+
     /// Vector forgets a position 60 s after it read a deleted file to its end.
     #[test]
     fn a_file_that_was_read_is_not_unpacked_again_when_vector_forgets_it() {
@@ -1303,7 +1344,7 @@ mod tests {
         host.gz('a', 1, &gzip(&log), 1_000);
         host.positions("docker", &[(&log, log.len())]);
         let mut both = wanted('a');
-        both.sources.insert("other".into());
+        both.sources.insert("other".into(), i64::MIN);
         let mut unpacker = host.unpacker(NO_LIMITS);
         host.run(&mut unpacker, &[both.clone()]);
         assert_eq!(host.copies('a').len(), 1);
@@ -1545,7 +1586,7 @@ mod tests {
         host.gz('a', 2, &gzip(&old), 1_000);
         host.gz('a', 1, &gzip(&new), 2_000);
         let mut recent = wanted('a');
-        recent.since_ms = 2_000_000;
+        recent.sources.insert("docker".into(), 2_000_000);
         let mut unpacker = host.unpacker(NO_LIMITS);
         let out = host.run(&mut unpacker, &[recent.clone()]);
         assert_eq!((out.notes.len(), out.problems.len()), (1, 0), "{out:?}");
@@ -1554,7 +1595,7 @@ mod tests {
         assert_eq!(unpacker.decompressed, 2);
 
         // A copy that has become too old is not kept for ever.
-        recent.since_ms = 2_000_001;
+        recent.sources.insert("docker".into(), 2_000_001);
         let out = host.run(&mut unpacker, &[recent]);
         assert_eq!(mentions(&out.notes, "older than what is wanted"), 1);
         assert_eq!(host.copies('a').len(), 0);

@@ -623,6 +623,22 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         names
     }
 
+    /// The ids of the sources in the files Vector has; `None`: not known.
+    pub fn sources_in_effect(&self) -> Option<BTreeSet<String>> {
+        let mut ids = BTreeSet::new();
+        for text in read_set(&self.layout.config_dir()).ok()?.values() {
+            let file: Value = serde_json::from_str(text).ok()?;
+            ids.extend(
+                file["sources"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        Some(ids)
+    }
+
     /// When the Vector of an agent before 0.19.0 was stopped: what the package's postinst left, as
     /// the new unit may have started and failed since (its old configuration needs the Docker
     /// socket), else what systemd says.

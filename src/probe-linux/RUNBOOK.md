@@ -152,7 +152,10 @@ The versioned state files (`disk-written.json`, `docker-state.json`) carry a for
 older probe that does not know it treats the file as absent and that source starts fresh, as on a
 first install (logged once). Fields added without a new version — the read totals in
 `disk-written.json` (#1506) — are ignored by an older probe, which keeps the written day; back on
-the newer one, the read day starts afresh with its "measured since" comment. A rollback across a release that moved sensors
+the newer one, the read day starts afresh with its "measured since" comment. Below 0.19.0 Vector reads container logs through the
+Docker socket again, which 0.19.0 took from it: run `sudo /usr/lib/hsm-linux-probe/docker-access.sh install
+hsm-vector && sudo systemctl daemon-reload && sudo systemctl restart hsm-vector` after the rollback, or
+no container is read (lines written meanwhile are not sent). A rollback across a release that moved sensors
 puts the sensors back under the older paths. Below 0.7.0 the `topCpu` block is ignored (unknown keys
 are), its sensors time out, and a `top-cpu.conf` drop-in only relaxes `ProtectProc` for nothing:
 delete it (`sudo rm /etc/systemd/system/hsm-linux-probe.service.d/top-cpu.conf && sudo systemctl

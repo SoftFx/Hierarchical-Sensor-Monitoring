@@ -16,9 +16,10 @@
 //! * **What is not read is said** on the source ([`Containers::not_read`]): a container with another
 //!   logging driver, Docker's folder elsewhere, a folder Vector does not see.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -101,7 +102,16 @@ pub struct Containers {
     complete: bool,
     /// When the folders of the compressed containers changed last, at the last [`Self::rotated`].
     folders: BTreeMap<String, (i64, i64)>,
+    /// The first and the last time a container that is read was found gone, since the last pass.
+    gone: Option<(Instant, Instant)>,
 }
+
+/// How long the configuration stays after a container it reads is gone. A new one closes the file,
+/// whose last lines Vector may not have read: it looks at quiet files every 2.05 s at most. The rest
+/// of that time is `vector validate` and the second Vector waits before it loads a change.
+const SETTLE: Duration = Duration::from_millis(1200);
+/// The longest wait while containers go one after another.
+const SETTLE_AT_MOST: Duration = Duration::from_secs(5);
 
 /// The names a source reads, a prefix with a `*`.
 fn names(docker: &DockerLogsSourceSpec) -> Vec<String> {
@@ -231,6 +241,7 @@ impl Containers {
             listed: BTreeMap::new(),
             complete: false,
             folders: BTreeMap::new(),
+            gone: None,
         }
     }
 
@@ -303,7 +314,19 @@ impl Containers {
                 seen.insert(id, known);
             }
         }
+        let mut read = self.listed.values().flatten();
+        if read.any(|found| self.seen.contains_key(&found.id)) {
+            let now = Instant::now();
+            self.gone = Some((self.gone.map_or(now, |(first, _)| first), now));
+        }
         self.seen = seen;
+    }
+
+    /// Whether a container that is read went a moment ago: the next pass waits for its last lines.
+    pub fn settling(&self) -> bool {
+        self.gone.is_some_and(|(first, last)| {
+            last.elapsed() < SETTLE && first.elapsed() < SETTLE_AT_MOST
+        })
     }
 
     /// What the source `id` reads of the containers seen last, the oldest first.
@@ -355,6 +378,7 @@ impl Containers {
         now_ms: i64,
     ) {
         self.look();
+        self.gone = None;
         self.complete |= all;
         let first = matches!(std::fs::symlink_metadata(&self.state),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
@@ -459,20 +483,23 @@ impl Containers {
         self.list() != self.listed
     }
 
-    /// The containers Docker compresses the rotated logs of, for `crate::unpack`; `None` while not
-    /// every source is known, so that no copy goes for that.
-    pub fn compressed(&self) -> Option<Vec<Wanted>> {
+    /// The containers Docker compresses the rotated logs of, for `crate::unpack`, with the sources
+    /// Vector has (`in_effect`): one it was refused reads nothing. `None` while not every source is
+    /// known, so that no copy goes for that.
+    pub fn compressed(&self, in_effect: &BTreeSet<String>) -> Option<Vec<Wanted>> {
         let mut wanted: BTreeMap<&str, Wanted> = BTreeMap::new();
         for (source, found) in &self.listed {
+            let folder = format!("{source}{CONTAINER_FILES}");
+            if !in_effect.contains(&folder) {
+                continue;
+            }
             for container in found.iter().filter(|container| container.compressed) {
                 let entry = wanted.entry(&container.id).or_insert_with(|| Wanted {
                     id: container.id.clone(),
                     name: container.name.clone(),
-                    sources: Default::default(),
-                    since_ms: container.since_ms,
+                    sources: BTreeMap::new(),
                 });
-                entry.sources.insert(format!("{source}{CONTAINER_FILES}"));
-                entry.since_ms = entry.since_ms.min(container.since_ms);
+                entry.sources.insert(folder.clone(), container.since_ms);
             }
         }
         self.complete.then(|| wanted.into_values().collect())
@@ -941,6 +968,25 @@ mod tests {
             .is_none());
     }
 
+    /// A container that is read and goes holds the next pass back; one nobody reads does not.
+    #[test]
+    fn a_container_that_goes_is_let_finish() {
+        let mut host = Host::new("gone");
+        let id = host.add('1', "shop-api", json!({"Type": "json-file"}));
+        let other = host.add('2', "web", json!({"Type": "json-file"}));
+        let sent = source(json!({"includeContainers": ["shop-"]}));
+        host.learn(&sent, 5);
+        let folder = host.containers.folder.clone();
+        fs::remove_dir_all(folder.join(other)).unwrap();
+        assert!(!host.containers.changed() && !host.containers.settling());
+        fs::remove_dir_all(folder.join(id)).unwrap();
+        assert!(host.containers.changed() && host.containers.settling());
+        std::thread::sleep(SETTLE);
+        assert!(host.containers.changed() && !host.containers.settling());
+        host.learn(&sent, 6);
+        assert!(!host.containers.changed());
+    }
+
     /// Only what Docker compresses is unpacked, for every source that reads it; nothing is asked
     /// for while a handover is missing, or the copies there are would go.
     #[test]
@@ -958,15 +1004,17 @@ mod tests {
         let configurations = [sent.clone()];
         host.containers
             .learn(configurations.iter(), false, Before::default, 5);
-        assert!(host.containers.compressed().is_none());
+        let both = ["other__files", "src__files"].map(String::from);
+        let in_effect = BTreeSet::from(both.clone());
+        assert!(host.containers.compressed(&in_effect).is_none());
         host.learn(&sent, 5);
-        let wanted = host.containers.compressed().unwrap();
+        let wanted = host.containers.compressed(&in_effect).unwrap();
         assert_eq!(wanted.len(), 1);
-        assert_eq!((&wanted[0].id, wanted[0].since_ms), (&id, 5));
-        assert_eq!(
-            wanted[0].sources.iter().collect::<Vec<_>>(),
-            ["other__files", "src__files"]
-        );
+        assert_eq!(wanted[0].id, id);
+        assert_eq!(wanted[0].sources, BTreeMap::from(both.map(|s| (s, 5))));
+        // A source the host's policy refuses is not in effect: nothing is unpacked for it.
+        let none = host.containers.compressed(&BTreeSet::new());
+        assert!(none.unwrap().is_empty());
         assert!(host.containers.rotated(&wanted));
         assert!(!host.containers.rotated(&wanted));
         let not_read = host.containers.not_unpacked(&[(id, "it waits".into())]);

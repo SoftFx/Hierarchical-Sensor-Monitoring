@@ -917,13 +917,15 @@ mod linux {
                 return ExitCode::SUCCESS;
             }
             let next = Instant::now() + PASS;
-            while Instant::now() < next {
+            loop {
                 if STOP.load(Ordering::SeqCst) {
                     eprintln!("hsm-linux-probe-logs: stopping");
                     return ExitCode::SUCCESS;
                 }
-                // A container that came, went or was made again does not wait for the next pass.
-                if helper.containers.changed() {
+                // A container that came, went or was made again does not wait for the next pass;
+                // the last lines of one that went are waited for.
+                let due = helper.containers.changed() || Instant::now() >= next;
+                if due && !helper.containers.settling() {
                     break;
                 }
                 helper.unpack_rotated();

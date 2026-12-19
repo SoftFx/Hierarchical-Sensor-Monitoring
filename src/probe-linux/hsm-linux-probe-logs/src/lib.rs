@@ -45,9 +45,8 @@
 //!   means for them, the same for every agent that runs the bundled Vector;
 //! * `claims` — a container several sources name on one host is read once, while the products
 //!   concerned have everything sent for them in effect; else it is read twice, and said;
-//! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
-//!   line in a loop, so the helper stops reading that one container until it is recreated or its
-//!   log changes (#2101);
+//! * `containers` — Docker's containers on this host: which of them a source names, since when each
+//!   is read, and which cannot be read and why (#2208);
 //! * `unpack` — Docker's compressed rotated logs, unpacked so that Vector goes on reading them
 //!   (#2208);
 //! * `configure` — the configuration step of a pass, the same on both agents (#2118 part 6c-2):

@@ -24,7 +24,7 @@ use crate::report::{
 use crate::service::{VectorService, HELPER_UNIT, UNIT as VECTOR_UNIT};
 use crate::status::{NotRead, Status, VectorStatus};
 use crate::topology::FileSource;
-use crate::unpack::{Limits, Unpacker};
+use crate::unpack::{Limits, Unpacker, Wanted};
 
 /// What the helper is told at start.
 #[derive(Clone, Debug)]
@@ -318,7 +318,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
 
     /// Unpack the compressed logs Vector still has to read, and drop the copies it has read.
     fn unpack(&mut self) {
-        let Some(wanted) = self.containers.compressed() else {
+        let Some(wanted) = self.compressed() else {
             return;
         };
         self.containers.rotated(&wanted);
@@ -340,9 +340,14 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         self.not_unpacked = outcome.problems;
     }
 
+    fn compressed(&self) -> Option<Vec<Wanted>> {
+        let in_effect = self.applier.sources_in_effect()?;
+        self.containers.compressed(&in_effect)
+    }
+
     /// Between two passes: a log Docker rotated is unpacked at once, as Docker may delete it soon.
     pub fn unpack_rotated(&mut self) {
-        let wanted = self.containers.compressed().unwrap_or_default();
+        let wanted = self.compressed().unwrap_or_default();
         if !wanted.is_empty() && self.containers.rotated(&wanted) {
             self.unpack();
         }
