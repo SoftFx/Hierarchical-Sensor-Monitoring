@@ -298,6 +298,8 @@ HDROP=/etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
 VDROP=/etc/systemd/system/hsm-vector.service.d/policy.conf
 [[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm" ]] ||
     fail "Vector's policy drop-in is missing or wrong: $(cat "$VDROP" 2>&1)"
+grep -qx 'Environment=MALLOC_CONF=narenas:2' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not limit the allocator's arenas"
 grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not start from an empty root"
 grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||

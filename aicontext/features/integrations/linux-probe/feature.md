@@ -1105,7 +1105,7 @@ Modules:
   not fully applied: hsm-linux-probe-logs.service has not taken it (see its journal)` when a helper
   pass that began after the write reports another version; (4) the helper's own `not fully
   applied: <problem>`.
-- `hsm-vector.service` now runs `--threads 2` as the system user `hsm-vector` (postinst creates it)
+- `hsm-vector.service` now runs `--threads 2` (and from 0.19.0 with `MALLOC_CONF=narenas:2`: about 1.2 MB a container instead of 14 on 24 CPUs, ADR-0026) as the system user `hsm-vector` (postinst creates it)
   with `AmbientCapabilities=CapabilityBoundingSet=CAP_DAC_READ_SEARCH` (inherited by the `journalctl`
   it runs), `StateDirectory=hsm-vector/data`: it cannot ask systemd over D-Bus to manage units
   (non-root, no polkit grant) or write its configuration. **It never has the Docker socket or the

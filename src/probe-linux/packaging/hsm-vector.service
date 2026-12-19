@@ -71,6 +71,10 @@ ConditionPathExists=/var/lib/hsm-vector/config/00-base.json
 [Service]
 Type=exec
 # --threads 2 (point 18): Vector's memory follows the CPUs it sees (505 MiB idle on 24, 152 on 2).
+# Two arenas of its allocator for the same reason: by default it makes four for each CPU, and every
+# thread that reads a source fills one. With a source per container (#2208), 40 containers took
+# 687 MB on 24 CPUs and 238 MB on 4; with two arenas 139 MB on either, and reading is as fast.
+Environment=MALLOC_CONF=narenas:2
 ExecStart=/usr/lib/hsm-linux-probe/vector/vector --config-dir /var/lib/hsm-vector/config --config-dir /var/lib/hsm-vector/local --watch-config --threads 2
 # --watch-config does not see a rotated secrets file (the configuration files are unchanged): the
 # helper sends SIGHUP after it writes new write logins (point 16), with
