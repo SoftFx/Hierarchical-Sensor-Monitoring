@@ -869,8 +869,9 @@ Modules:
     `excludeContainers`, `includeImages` and `includeLabels` as `docker_logs` took them (names only, no
     longer ids). The folder is looked at every 500 ms (a `stat` per container); when what a source
     reads changed, a pass runs at once and the new configuration is applied as any other.
-    **Limit: a container created and removed within about 1 to 2 seconds is not read** (the look and
-    `vector validate` take that long). A service that crashes at start and is restarted by its restart
+    **Limit: a container created and removed within about 2 seconds is not read** (the look,
+    `vector validate` and the second Vector waits after a change take that long; up to 4 seconds when
+    another change is being applied at that moment). A service that crashes at start and is restarted by its restart
     policy keeps its container and its file, so every line of it is read however short it lives.
   - *What is rendered* (`docker_files::render`). The source `x` becomes the `file` source `x__files`
     (explicit paths, oldest first: `<id>-json.log.<n>` for each file the rotation keeps, `<id>-json.log`,
@@ -885,8 +886,10 @@ Modules:
     before. The time is kept per source and name in `/var/lib/hsm-vector/container-sources.json`
     (format `hsm-container-sources` v1), so a container made while the helper did not run is read
     whole, and one made again goes on. A name taken out of the source is forgotten. On the first run
-    after an agent before 0.19.0, for the names that one read, it is the time systemd was last asked to
-    stop its Vector, so the upgrade leaves no gap. A file that cannot be read is a line in the journal
+    after an agent before 0.19.0, for the names that one read, it is two seconds before
+    its Vector was stopped (postinst leaves that time in `/var/lib/hsm-vector/upgraded`; else systemd's),
+    as systemd 257 killed it with up to a batch unsent: the upgrade leaves no gap, and stores up to
+    those two seconds twice. A file that cannot be read is a line in the journal
     and everything is read from now on.
   - *Compressed rotation* (`compress: "true"`). Vector would read a rotated file again from its `.gz`,
     and not read one that was compressed before it was finished; so it never gets a `.gz`, and the
@@ -909,7 +912,9 @@ Modules:
     container says nothing, as before. The data root is not taken from a `--data-root` argument of the
     daemon: the folder then does not exist, and that is said.
   - *Docker installed, or its folder made again, after Vector started*: Vector's view is made when it
-    starts, so the helper restarts it once for that folder.
+    starts, so the helper restarts it once for that folder. It compares Docker's folder with the one
+    in the running Vector's root (`/proc/<pid>/root`); the mounts of the view do not reach its own
+    mount namespace.
 - **What Vector does not read** (#2101, since 0.18.4; `metrics::ReadErrors`,
   `report::{ReadErrorTracker, not_read_sources, mark_not_read}`, `containers`). Field test
   2026-12-07: one container's damaged json-file log (NUL bytes) made Docker answer every
@@ -1158,7 +1163,10 @@ Modules:
   swap is closed as above. Mounts below a root are not part of the view (the bind is not recursive).
   A
   stuck reload ignores SIGTERM, so the restart ends with systemd's SIGKILL after
-  `TimeoutStopSec=75s`. Packaging: helper binary and unit in the .deb, `/var/lib/hsm-vector`
+  `TimeoutStopSec=75s`. The unit stops Vector itself (`ExecStop=`, since 0.19.0: SIGTERM, then it
+  waits for the process): with `PrivatePIDs=yes` systemd 257 does not take Vector for its child and
+  without that killed it at once on every stop and restart, so up to a second of lines was sent twice
+  (seen in a container with systemd 257.13). Packaging: helper binary and unit in the .deb, `/var/lib/hsm-vector`
   `root:hsm-vector` 0750 on every configure, the policy seeded once, both `policy.conf` drop-ins
   written from it, upgrade markers; prerm clears both views, remove deletes `applied.json`,
   `staging/`, `shared/` (logins and metrics socket), the views' empty folders (left in place if

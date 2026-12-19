@@ -190,7 +190,9 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             matches!(own, Ok(Some(_))) && handover.is_ok(),
             || Before {
                 names: applier.read_through_docker(),
-                stopped_ms: applier.service.last_stop().map(unix_ms),
+                stopped_ms: applier
+                    .stopped_before()
+                    .map(|at| unix_ms(at) - IN_FLIGHT_MS),
             },
             now_ms,
         );
@@ -349,6 +351,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
     /// Restart a running Vector that does not see Docker's folder as it is now (Docker came after
     /// Vector started): its view is made when it starts. Once for each folder.
     fn show_containers(&mut self) {
+        self.look_through_vector();
         let folder = self.containers.not_in_view();
         if folder.is_none() || folder == self.shown {
             return;
@@ -362,8 +365,22 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             Ok(()) => "Vector restarted to see Docker's folder".into(),
             Err(error) => format!("cannot restart Vector to see Docker's folder: {error}"),
         });
+        self.look_through_vector();
+    }
+
+    /// Docker's folder as the running Vector sees it. Not looked for where the view is made: this
+    /// service has mounts of its own, and the view's do not reach them.
+    fn look_through_vector(&mut self) {
+        let folder = &self.containers.folder;
+        let inside = folder.strip_prefix("/").unwrap_or(folder);
+        let root = self.applier.service.root();
+        self.containers.view = root.map(|root| root.join(inside));
     }
 }
+
+/// What the Vector of an agent before 0.19.0 had read from Docker and not sent yet when it was
+/// stopped: systemd 257 killed it at once (hsm-vector.service, ExecStop).
+const IN_FLIGHT_MS: i64 = 2_000;
 
 fn unix_ms(time: SystemTime) -> i64 {
     time.duration_since(std::time::UNIX_EPOCH)

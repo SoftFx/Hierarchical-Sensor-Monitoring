@@ -798,7 +798,11 @@ namespace HSMServer.Core.Tests.ProductLogs
             "read twice (container 'shop-api' is read here and by product Shop too; the agent's log on that host says why)")]
         [InlineData("error", "read by product Shop, which listed it first: container 'shop-api' is read there, not by this source",
             "error (read by product Shop, which listed it first: container 'shop-api' is read there, not by this source)")]
-        public void AnAgentOfAnotherProduct_IsNeverQuoted_ButForWhatItsClaimsSay(string state, string detail, string shown)
+        [InlineData("error", "container shop-api (5d20c97e41ab) is not read: its logging driver is 'local', and only json-file keeps the log where the agent reads it; line too long: /srv/other",
+            "error (container shop-api (5d20c97e41ab) is not read: its logging driver is 'local', and only json-file keeps the log where the agent reads it)")]
+        [InlineData("error", "its containers are not read: /var/lib/docker/containers does not exist: Docker is not on this host, or keeps its containers elsewhere",
+            "error (its containers are not read: /var/lib/docker/containers does not exist: Docker is not on this host, or keeps its containers elsewhere)")]
+        public void AnAgentOfAnotherProduct_IsNeverQuoted_ButForItsClaimsAndTheSourcesContainers(string state, string detail, string shown)
         {
             var type = Type();
             var product = Product();

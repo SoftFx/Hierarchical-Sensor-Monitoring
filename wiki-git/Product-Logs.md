@@ -384,7 +384,7 @@ A product type can have a `containers` source of its own instead.
 **How the Linux agent reads them (from 0.19.0).** It reads the log files Docker writes itself, from their read positions, like any log file. Lines written while Vector was stopped, before a rotation, or by a container that was made again under the same name are not lost. Vector has no access to the Docker socket. The limits:
 
 - Only Docker's `json-file` logging driver (its default) and Docker's default folder `/var/lib/docker` are read. For anything else the source turns `error` and says why.
-- A container that is created *and removed* within one or two seconds can be missed. A service that crashes at start and is restarted by Docker keeps its container, so all its lines are read.
+- A container that is created *and removed* within a few seconds can be missed. A service that crashes at start and is restarted by Docker keeps its container, so all its lines are read.
 - A container is read from the time its name came into the product. What it logged before is not sent.
 
 ### Which storage class a log goes to

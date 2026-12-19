@@ -13,6 +13,10 @@ restart_if_marked() {
     fi
     # The log shipper (#2040), stopped by prerm for the binary swap: shipping goes on.
     if [ -e /run/hsm-vector.restart-after-upgrade ]; then
+        # When it was stopped: the helper has the files of Docker's containers read from there,
+        # the first time after an agent that read them through the Docker socket (#2208).
+        [ -e /var/lib/hsm-vector/container-sources.json ] ||
+            touch -r /run/hsm-vector.restart-after-upgrade /var/lib/hsm-vector/upgraded || true
         rm -f /run/hsm-vector.restart-after-upgrade
         if [ -d /run/systemd/system ]; then
             systemctl start hsm-vector.service >/dev/null || true

@@ -103,11 +103,11 @@ The agent reads Docker's own files, `/var/lib/docker/containers/<id>/<id>-json.l
 
 Nothing is said when no container has the name: check it with `docker ps -a --format '{{.Names}}'`.
 
-**Short-lived containers.** A container created *and removed* (`docker run --rm`) within about 1 to 2 seconds is not read. A service that crashes at start and is restarted by its restart policy keeps its container, so all its lines are read.
+**Short-lived containers.** A container created *and removed* (`docker run --rm`) within about 2 seconds is not read (4 when another container changed just before). A service that crashes at start and is restarted by its restart policy keeps its container, so all its lines are read.
 
 **Since when.** A source reads a container from the time its name came into the product, not what Docker kept from before. `sudo cat /var/lib/hsm-vector/container-sources.json` shows the times (Unix, ms).
 
-**The upgrade to 0.19.0** goes on where the old agent's Vector was stopped. A line written in that very moment may be stored twice.
+**The upgrade to 0.19.0** goes on where the old agent's Vector was stopped. The last two seconds before it may be stored twice, once.
 
 **What Vector may read there.** `findmnt -o TARGET,OPTIONS | grep docker/containers` shows `idmapped`: Vector opens the logs and not the containers' configuration with their environment. Without it (Linux before 5.14, or a file system without idmapped mounts) the folder is bound as it is, read-only, and `journalctl -u hsm-vector-view` says so.
 

@@ -1277,7 +1277,7 @@ source, so a container's log has a read position like any file: what was written
 stopped, before a rotation, or by a container made again is read once. A compressed rotated log
 (`compress=true`) that Vector still needs is unpacked into `/var/lib/hsm-vector/shared/unpacked`, at
 most 1 GiB a file and 2 GiB in all with 1 GiB of the disk left free, and removed once read.
-A container created and removed within one or two seconds can be missed; one that is restarted is not.
+A container created and removed within about two seconds (four while another change is applied) can be missed; one that is restarted is not.
 
 **Troubleshooting: a container that is not read.** `Product logs/Not read` counts it, and its comment
 and `Sources/<source>` (`error`) name the container and the reason: another logging driver than

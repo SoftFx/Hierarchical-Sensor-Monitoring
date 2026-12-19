@@ -625,7 +625,7 @@ impl Unpacker {
         }
         if let Err(error) = self.save(&pass.target, &state) {
             let text = format!(
-                "cannot write {STATE_FILE} in {}: {error}; after a restart of the helper, logs \
+                "cannot write {STATE_FILE} in {}: {error}, so after a restart of the helper logs \
                  that were read may be sent again",
                 self.target.display()
             );
@@ -724,7 +724,7 @@ impl Unpacker {
 
     /// Remove the copies that every source has read, and those no longer wanted.
     fn clean(&mut self, pass: &mut Pass, state: &mut State, wanted: &BTreeMap<&str, &Wanted>) {
-        let mut removed: Vec<(String, String, String)> = Vec::new();
+        let mut removed: Vec<(String, String, Option<String>)> = Vec::new();
         for (id, copies) in &pass.copies {
             let wanted = wanted.get(id.as_str());
             let container = state.containers.entry(id.clone()).or_default();
@@ -749,19 +749,23 @@ impl Unpacker {
                     Some(wanted) => file.update(&wanted.sources, &mut pass.positions),
                     None => file.update_known(&mut pass.positions),
                 }
+                // Nothing is said of one that was read.
                 let why = match file.loss() {
-                    None => "it was read to the end".to_string(),
-                    Some(loss) if wanted.is_none() => format!("it is no longer wanted; {loss}"),
+                    None => None,
+                    Some(loss) if wanted.is_none() => {
+                        Some(format!("it is no longer wanted; {loss}"))
+                    }
                     Some(loss) if wanted.is_some_and(|w| copy.modified_ms < w.since_ms) => {
-                        format!("it is older than what is wanted now; {loss}")
+                        Some(format!("it is older than what is wanted now; {loss}"))
                     }
-                    Some(loss) if file.checksum.is_none() => {
-                        format!("Vector does not read it with these settings; {loss}")
-                    }
+                    Some(loss) if file.checksum.is_none() => Some(format!(
+                        "Vector does not read it with these settings; {loss}"
+                    )),
                     Some(_) => continue,
                 };
                 let name = &file.name;
-                let note = format!("{label}: the unpacked copy of {name} is removed: {why}");
+                let note = why
+                    .map(|why| format!("{label}: the unpacked copy of {name} is removed: {why}"));
                 if !file.done() {
                     container.files.remove(key);
                 }
@@ -779,12 +783,13 @@ impl Unpacker {
                 .child(&id)
                 .and_then(|dir| fs::remove_file(dir.at(&format!("{key}.log"))));
             if let Err(error) = result {
-                pass.out
-                    .notes
-                    .push(format!("{note}; it cannot be removed: {error}"));
+                let note = note.unwrap_or_else(|| format!("container {}", short_id(&id)));
+                pass.out.notes.push(format!(
+                    "{note}; the unpacked copy {key}.log cannot be removed: {error}"
+                ));
                 continue;
             }
-            pass.out.notes.push(note);
+            pass.out.notes.extend(note);
             if let Some(files) = pass.copies.get_mut(&id) {
                 files.remove(&key);
                 if files.is_empty() {
@@ -1255,8 +1260,7 @@ mod tests {
         assert_eq!(host.copies('a').len(), 1);
 
         host.positions("docker", &[(&log, log.len())]);
-        let out = host.run(&mut unpacker, &[wanted('a')]);
-        assert_eq!(mentions(&out.notes, "read to the end"), 1);
+        assert_eq!(host.run(&mut unpacker, &[wanted('a')]), Outcome::default());
         assert!(!host.copy_folder('a').exists());
         // Once to count it, once to write it.
         assert_eq!(unpacker.decompressed, 2);
@@ -1529,8 +1533,7 @@ mod tests {
         assert_eq!(host.run(&mut unpacker, &[wanted('a')]), Outcome::default());
         assert!(copy.exists());
         host.positions("docker", &[(&first, first.len())]);
-        let out = host.run(&mut unpacker, &[wanted('a')]);
-        assert_eq!(mentions(&out.notes, "json.log.2.gz is removed"), 1);
+        assert_eq!(host.run(&mut unpacker, &[wanted('a')]), Outcome::default());
         assert!(!copy.exists());
         assert_eq!(host.copies('a').len(), 1);
     }

@@ -302,6 +302,8 @@ grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not start from an empty root"
 grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service shares the host's PID namespace"
+grep -q '^ExecStop=+/bin/sh -c .exec 2>&-; kill -TERM "$MAINPID"' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not wait for Vector to stop (PrivatePIDs= with systemd 257)"
 grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/local /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service binds more of the helper's state than config/ and shared/"
 # A policy that names containers: Docker's containers folder too, from the same view, not the socket.

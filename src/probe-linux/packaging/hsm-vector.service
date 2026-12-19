@@ -77,6 +77,12 @@ ExecStart=/usr/lib/hsm-linux-probe/vector/vector --config-dir /var/lib/hsm-vecto
 # `systemctl kill --kill-whom=main --signal=SIGHUP` (no ExecReload=: /bin/kill is not essential).
 Restart=always
 RestartSec=5s
+# systemd sends SIGTERM by itself, but with PrivatePIDs= (below) systemd 257 takes Vector for a
+# process that is not its child, does not wait for it and kills it at once: what it had read and
+# not sent, or sent and not noted, was lost or sent twice on every stop. So this asks it to stop and
+# waits; as root, since Vector's PID is not seen from a PID namespace. It still runs in the empty
+# root below: no /dev/null there.
+ExecStop=+/bin/sh -c 'exec 2>&-; kill -TERM "$MAINPID" || exit 0; while kill -0 "$MAINPID"; do sleep 0.1; done'
 # Vector drains for up to 60 s on SIGTERM (--graceful-shutdown-limit-secs); this is the backstop.
 # It is also the only way out of a reload stuck behind a sink in retry: Vector 0.63 then does not
 # act on SIGTERM at all, and the helper's restart ends with this SIGKILL (read positions are those

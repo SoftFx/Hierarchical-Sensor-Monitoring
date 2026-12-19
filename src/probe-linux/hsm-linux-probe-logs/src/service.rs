@@ -6,7 +6,7 @@
 //! the server takes the last source away. Stopping it never touches its data directory (only the
 //! applier removes the read positions of a source that is gone, #2102).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -90,6 +90,11 @@ pub trait VectorService {
     }
     /// When the service was last asked to stop; `None`: not since the host started, or not known.
     fn last_stop(&mut self) -> Option<SystemTime> {
+        None
+    }
+    /// The root folder the running service sees (`/proc/<pid>/root`); `None`: it does not run, or
+    /// is not known.
+    fn root(&mut self) -> Option<PathBuf> {
         None
     }
     fn is_active(&mut self) -> Result<bool, String>;
@@ -190,6 +195,15 @@ impl VectorService for Systemd {
         let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
         let ago = now.checked_sub(Duration::from_micros(micros))?;
         (micros > 0).then(|| SystemTime::now() - ago)
+    }
+
+    fn root(&mut self) -> Option<PathBuf> {
+        let output = self.systemctl(&["show", "--value", "-p", "MainPID"]).ok()?;
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        (pid > 0).then(|| format!("/proc/{pid}/root").into())
     }
 
     fn is_active(&mut self) -> Result<bool, String> {

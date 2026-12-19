@@ -102,7 +102,10 @@ fn drop_of(names: &[&NamedContainer]) -> String {
     if tests.is_empty() {
         return String::new();
     }
-    format!("if {} {{ abort }}\n", tests.join(" || "))
+    format!(
+        "hsm_c = string(hsm_f.container_name) ?? \"\"\nif {} {{ abort }}\n",
+        tests.join(" || ")
+    )
 }
 
 /// The Vector components of the source `id` (see the module): what goes into `sources` and
@@ -252,7 +255,6 @@ if {} {{
     let fields = format!(
         r#"{NAMES}{}
 hsm_f = object(get({{{}}}, [.container_id]) ?? null) ?? {{}}
-hsm_c = string(hsm_f.container_name) ?? ""
 {}. = merge(., hsm_f)
 .container_created_at = parse_timestamp(.container_created_at, "%+") ?? null
 .source_type = "docker_logs"

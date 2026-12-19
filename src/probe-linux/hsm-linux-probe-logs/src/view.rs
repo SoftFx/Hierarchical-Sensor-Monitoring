@@ -41,7 +41,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use crate::policy::{is_plain_absolute, Policy, ViewKind, DOCKER_CONTAINERS, VIEW_DIR};
+use crate::policy::{is_plain_absolute, Policy, ViewKind, VIEW_DIR};
 
 fn c_path(path: &[u8]) -> io::Result<CString> {
     CString::new(path).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))
@@ -514,14 +514,6 @@ fn prepare_with(
     Ok(notes)
 }
 
-/// Where the read view under `view_dir` holds Docker's containers folder.
-pub fn container_view(view_dir: &Path) -> PathBuf {
-    let folder = Path::new(DOCKER_CONTAINERS);
-    view_dir
-        .join(ViewKind::Read.name())
-        .join(folder.strip_prefix("/").unwrap_or(folder))
-}
-
 /// [`prepare`] and [`clear`] under [`VIEW_DIR`], for the units.
 pub fn default_dir() -> &'static Path {
     Path::new(VIEW_DIR)
@@ -662,14 +654,6 @@ mod tests {
         assert!(!view_dir.join("read").exists());
         assert_eq!(fs::read(logs.join("app/a.log")).unwrap(), b"line\n");
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_containers_folder_has_its_place_in_the_read_view() {
-        assert_eq!(
-            container_view(Path::new(VIEW_DIR)),
-            ViewKind::Read.path_of(Path::new(DOCKER_CONTAINERS))
-        );
     }
 
     /// Vector's uid and gid in the tests below (no such user is needed).

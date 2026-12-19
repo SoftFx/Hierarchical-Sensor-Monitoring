@@ -31,7 +31,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /run/hsm-linux-probe-logs
     # applied.json records the configuration just removed; shared/ holds the write logins and the
     # helper's metrics socket (before 0.16.0 both were in /var/lib/hsm-vector itself).
-    rm -f /var/lib/hsm-vector/applied.json /var/lib/hsm-vector/shared/secrets.json \
+    rm -f /var/lib/hsm-vector/applied.json /var/lib/hsm-vector/upgraded /var/lib/hsm-vector/shared/secrets.json \
         /var/lib/hsm-vector/shared/metrics.sock /var/lib/hsm-vector/secrets.json \
         /var/lib/hsm-vector/metrics.sock
     rmdir /var/lib/hsm-vector/shared 2>/dev/null || true

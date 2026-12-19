@@ -252,15 +252,15 @@ impl Containers {
                 .find(|root| Path::new(root) != default);
             if let Some(root) = moved {
                 return Some(format!(
-                    "Docker keeps its containers in {root} (data-root in {file}); only those in \
-                     {shown} are read"
+                    "Docker keeps its containers in {root} (data-root in {file}), and only those \
+                     in {shown} are read"
                 ));
             }
             let remap = daemon["userns-remap"].as_str().unwrap_or_default();
             if !remap.is_empty() {
                 return Some(format!(
                     "Docker keeps its containers in a folder of its own for userns-remap \
-                     ({file}); only those in {shown} are read"
+                     ({file}), and only those in {shown} are read"
                 ));
             }
         }

@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -621,6 +621,16 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             }
         }
         names
+    }
+
+    /// When the Vector of an agent before 0.19.0 was stopped: what the package's postinst left, as
+    /// the new unit may have started and failed since (its old configuration needs the Docker
+    /// socket), else what systemd says.
+    pub fn stopped_before(&mut self) -> Option<SystemTime> {
+        let left = self.layout.state_dir().join("upgraded");
+        let upgraded = fs::symlink_metadata(&left).and_then(|m| m.modified()).ok();
+        let _ = fs::remove_file(&left);
+        upgraded.or_else(|| self.service.last_stop())
     }
 
     fn save_applied(&self, state: &AppliedState) -> Result<(), String> {
