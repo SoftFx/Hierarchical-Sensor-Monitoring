@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use crate::fingerprint::FingerprintSettings;
 use crate::platform::Platform;
 use crate::schema::{DockerLogsSourceSpec, NamedContainer, MULTILINE_TIMEOUT_MS};
-use crate::topology::CONTAINER_FILES;
+use crate::topology::{container_files, CONTAINER_FILES};
 
 /// How Vector tells those files apart, for the copies of the compressed ones (`crate::unpack`).
 pub fn fingerprint() -> FingerprintSettings {
@@ -119,12 +119,28 @@ pub fn render(
 ) {
     let part = |suffix: &str| format!("{id}{suffix}");
     let containers = platform.containers.display();
-    let mut include = Vec::new();
+    let mut files = Vec::new();
+    let mut read = |id: String, include: Vec<String>| {
+        sources.insert(
+            id.clone(),
+            json!({
+                "type": "file",
+                "include": include,
+                "read_from": "beginning",
+                // A record goes on in the next file: the older one is read to its end first.
+                "oldest_first": true,
+                "max_line_bytes": MAX_LINE_BYTES,
+                "glob_minimum_cooldown_ms": 1000,
+            }),
+        );
+        files.push(id);
+    };
     let mut since = Vec::new();
     let mut fields = Vec::new();
     for found in &docker.found {
         let log = format!("{containers}/{0}/{0}-json.log", found.id);
-        include.extend((1..=found.rotated).rev().map(|n| format!("{log}.{n}")));
+        let rotated = (1..=found.rotated).rev().map(|n| format!("{log}.{n}"));
+        let mut include: Vec<String> = rotated.collect();
         include.push(log);
         if found.compressed {
             include.push(format!(
@@ -133,6 +149,7 @@ pub fn render(
                 found.id
             ));
         }
+        read(container_files(id, &found.id), include);
         since.push(format!("\"{}\": {}", found.id, found.since_ms));
         let labels: Vec<String> = found
             .labels
@@ -148,22 +165,11 @@ pub fn render(
             labels.join(", ")
         ));
     }
-    if include.is_empty() {
+    if docker.found.is_empty() {
         // Vector needs one; no container has this id.
-        include.push(format!("{containers}/none/none-json.log"));
+        let none = format!("{containers}/none/none-json.log");
+        read(part(CONTAINER_FILES), vec![none]);
     }
-    sources.insert(
-        part(CONTAINER_FILES),
-        json!({
-            "type": "file",
-            "include": include,
-            "read_from": "beginning",
-            // A record goes on in the next file: the older one is read to its end first.
-            "oldest_first": true,
-            "max_line_bytes": MAX_LINE_BYTES,
-            "glob_minimum_cooldown_ms": 1000,
-        }),
-    );
     let parse = format!(
         r#"hsm_text = string!(.message)
 hsm_line, hsm_e = parse_json(hsm_text)
@@ -189,7 +195,7 @@ del(.file)
     );
     transforms.insert(
         part("__parse"),
-        json!({"type": "remap", "inputs": [part(CONTAINER_FILES)], "source": parse}),
+        json!({"type": "remap", "inputs": files, "source": parse}),
     );
     transforms.insert(
         part("__parts"),

@@ -26,13 +26,32 @@ use serde_json::{Map, Value};
 
 use crate::fingerprint::{FingerprintSettings, DEFAULT_MAX_LINE_BYTES};
 
-/// What the id of the `file` source that reads a container source's log files adds to the
-/// source's own (`crate::docker_files`).
+/// What the id of a `file` source that reads a container's log files adds to the id of the source
+/// that names the container (`crate::docker_files`); `_` and the container's short id follow, or
+/// nothing while there is no container.
 pub const CONTAINER_FILES: &str = "__files";
+
+/// The `file` source that reads the container `container` for `source`. Each container has its own:
+/// a new configuration closes the files of a source that changed, and the last lines of a
+/// container just deleted are read through an open file only.
+pub fn container_files(source: &str, container: &str) -> String {
+    let short = container.get(..12).unwrap_or(container);
+    format!("{source}{CONTAINER_FILES}_{short}")
+}
+
+/// The source and the container's short id (empty: none) `id` was made of by [`container_files`].
+pub fn container_files_of(id: &str) -> Option<(&str, &str)> {
+    if let Some(source) = id.strip_suffix(CONTAINER_FILES) {
+        return Some((source, ""));
+    }
+    let (source, short) = id.rsplit_once('_')?;
+    let hex = short.len() == 12 && short.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then_some((source.strip_suffix(CONTAINER_FILES)?, short))
+}
 
 /// The source of the configuration a source of Vector's is of.
 pub fn configured_source(id: &str) -> &str {
-    id.strip_suffix(CONTAINER_FILES).unwrap_or(id)
+    container_files_of(id).map_or(id, |(source, _)| source)
 }
 
 /// What kind of component an id names.
@@ -174,7 +193,7 @@ impl Topology {
             .filter(|component| {
                 component.kind == Kind::Source
                     && component.component_type == "file"
-                    && !component.id.ends_with(CONTAINER_FILES)
+                    && container_files_of(&component.id).is_none()
             })
             .map(|component| self.file_source(component))
             .collect()

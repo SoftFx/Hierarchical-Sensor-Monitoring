@@ -162,6 +162,7 @@ impl InEffect {
                     None => true,
                     Some((last, last_policy, report, at)) => {
                         *last != configuration
+                            || applier.containers.due()
                             || last_policy != policy
                             || (report.retry_wanted()
                                 && mono.saturating_duration_since(*at) >= retry_period)

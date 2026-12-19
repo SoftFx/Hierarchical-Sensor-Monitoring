@@ -854,6 +854,7 @@ mod linux {
             metrics,
             layout,
             timeouts: Timeouts::default(),
+            containers: Default::default(),
         };
         let settings = Settings {
             host_configuration: args.host_configuration.clone(),
@@ -917,15 +918,13 @@ mod linux {
                 return ExitCode::SUCCESS;
             }
             let next = Instant::now() + PASS;
-            loop {
+            while Instant::now() < next {
                 if STOP.load(Ordering::SeqCst) {
                     eprintln!("hsm-linux-probe-logs: stopping");
                     return ExitCode::SUCCESS;
                 }
-                // A container that came, went or was made again does not wait for the next pass;
-                // the last lines of one that went are waited for.
-                let due = helper.containers.changed() || Instant::now() >= next;
-                if due && !helper.containers.settling() {
+                // A container that came, went or was made again does not wait for the next pass.
+                if helper.containers.changed() {
                     break;
                 }
                 helper.unpack_rotated();

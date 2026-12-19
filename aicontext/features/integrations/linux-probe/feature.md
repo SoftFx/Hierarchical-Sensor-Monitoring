@@ -867,24 +867,29 @@ Modules:
     `compress`); nothing else of them is kept or logged, they hold the container's environment. A
     module source takes its names exactly or by prefix, any other source by prefix;
     `excludeContainers`, `includeImages` and `includeLabels` as `docker_logs` took them (names only, no
-    longer ids). The folder is looked at every 500 ms (a `stat` per container); when what a source
+    longer ids; of several labels all must match, as with `docker_logs`). The folder is looked at every 500 ms (a `stat` per container); when what a source
     reads changed, a pass runs at once and the new configuration is applied as any other.
     **Limit: a container created and removed within about 2 seconds is not read** (the look,
     `vector validate` and the second Vector waits after a change take that long; up to 4 seconds when
     another change is being applied at that moment). A service that crashes at start and is restarted by its restart
     policy keeps its container and its file, so every line of it is read however short it lives.
-    When a container that is read went, the pass waits until 1.2 s after the last one went (5 s at
-    most while more go): a new configuration closes its file, and Vector looks at a quiet file every
-    2 s only, so its last lines could be unread.
-  - *What is rendered* (`docker_files::render`). The source `x` becomes the `file` source `x__files`
-    (explicit paths, oldest first: `<id>-json.log.<n>` for each file the rotation keeps, `<id>-json.log`,
-    and the unpacked copies) and the transforms `x__parse` (Docker's JSON to message, stream and time;
+    A container Docker deleted stays in the configuration for 5 seconds and then as long as Vector
+    has a file of it open (`/proc/<pid>/fd`; an hour at most, while the log store does not answer):
+    its last lines can be read through that open file only. While a new version of a source is
+    refused, the version in effect goes on with the containers of now.
+  - *What is rendered* (`docker_files::render`). The source `x` becomes one `file` source for each
+    container, `x__files_<short id>` (explicit paths, oldest first: `<id>-json.log.<n>` for each file
+    the rotation keeps, 999 at most, `<id>-json.log`, and the unpacked copies; `x__files` with a path
+    that does not exist while there is none), and the transforms `x__parse` (Docker's JSON to message, stream and time;
     lines before *since* dropped; NUL bytes a host crash leaves before a line taken off; a line that is
     not Docker's kept as it is), `x__parts` (a line over 16 KB, which Docker cuts, is one again),
     `x__line`, with a start pattern `x__lines` and `x__records`, and last `x` itself with the fields
     `docker_logs` gave (`container_name`, `container_id`, `image`, `label.*`, `container_created_at`,
-    `stream`, `timestamp`). Whatever reads `x` is unchanged. The read positions are in
-    `data/x__files/`; the status, the read errors and the sweep name the source `x`.
+    `stream`, `timestamp`). Whatever reads `x` is unchanged. A source for each container because a
+    changed source is closed and opened again: with one source for all, the last lines of a container
+    that `docker compose up` removes were lost when another container's change was applied at that
+    moment. The read positions are in `data/x__files_<short id>/` and go when the container is
+    deleted; the status and the read errors name the source `x`.
   - *Since when.* A source reads a name from the time the name came into it, not what Docker kept from
     before. The time is kept per source and name in `/var/lib/hsm-vector/container-sources.json`
     (format `hsm-container-sources` v1), so a container made while the helper did not run is read

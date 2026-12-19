@@ -191,6 +191,7 @@ fn restricted_validate_reads_the_configuration_and_logins_under_the_agents_acls(
         service: Service(false),
         metrics: Metrics,
         timeouts: Timeouts::default(),
+        containers: Default::default(),
     };
     let report = applier.apply(&configuration, &policy);
     assert!(report.complete(), "{report:#?}");

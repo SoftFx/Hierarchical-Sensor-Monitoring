@@ -9,6 +9,10 @@
 //! * **A recreated container** has a new id and a new file. The helper looks at the folder twice a
 //!   second ([`Containers::changed`]) and applies again when what a source reads changed; the file
 //!   is read from its start. A container created and removed before that is not read.
+//! * **A deleted container** stays in the configuration while Vector still has a file of it open
+//!   ([`LINGER`]): its last lines are read through that file only.
+//! * **A configuration that stays** because the new one is refused goes on with the containers of
+//!   now ([`Containers::keep`], [`Containers::refreshed`]).
 //! * **From when on.** A source reads a container from the time the name came into the source, not
 //!   what Docker kept from before. That time is kept in [`STATE_FILE`] for each name, so a
 //!   container made while the helper did not run is read whole. On the first run after an agent that
@@ -29,7 +33,7 @@ use crate::policy::{read_regular, Policy, DOCKER_CONTAINERS};
 use crate::report::short_id;
 use crate::schema::{check_container_name, is_container_id, DockerLogsSourceSpec, FoundContainer};
 use crate::status::NotRead;
-use crate::topology::CONTAINER_FILES;
+use crate::topology::container_files;
 use crate::unpack::Wanted;
 use crate::view::open_root_trusting;
 
@@ -97,21 +101,24 @@ pub struct Containers {
     state_problem: Option<String>,
     /// The sources of the configuration learned last, and what each read then.
     sources: BTreeMap<String, DockerLogsSourceSpec>,
-    listed: BTreeMap<String, Vec<FoundContainer>>,
+    listed: Vec<(String, Vec<FoundContainer>)>,
     /// Those sources are all there are.
     complete: bool,
     /// When the folders of the compressed containers changed last, at the last [`Self::rotated`].
     folders: BTreeMap<String, (i64, i64)>,
-    /// The first and the last time a container that is read was found gone, since the last pass.
-    gone: Option<(Instant, Instant)>,
+    /// The containers of `seen` Docker has deleted, and when that was found.
+    gone: BTreeMap<String, Instant>,
+    /// [`LINGER`], shorter in the tests.
+    linger: Duration,
+    /// The container sources of the files in effect ([`Self::keep`]).
+    kept: Vec<(String, DockerLogsSourceSpec)>,
 }
 
-/// How long the configuration stays after a container it reads is gone. A new one closes the file,
-/// whose last lines Vector may not have read: it looks at quiet files every 2.05 s at most. The rest
-/// of that time is `vector validate` and the second Vector waits before it loads a change.
-const SETTLE: Duration = Duration::from_millis(1200);
-/// The longest wait while containers go one after another.
-const SETTLE_AT_MOST: Duration = Duration::from_secs(5);
+/// How long a deleted container stays configured at least. Vector looks at a quiet file every 2 s
+/// and closes a deleted one once it read it to its end; the container goes when it has.
+const LINGER: Duration = Duration::from_secs(5);
+/// The longest it stays while Vector does not get on (the log store does not answer).
+const LINGER_AT_MOST: Duration = Duration::from_secs(3600);
 
 /// The names a source reads, a prefix with a `*`.
 fn names(docker: &DockerLogsSourceSpec) -> Vec<String> {
@@ -164,7 +171,8 @@ fn read_by(docker: &DockerLogsSourceSpec, container: &Container) -> Vec<String> 
         .iter()
         .any(|x| name.starts_with(x.as_str()));
     let image = images.is_empty() || images.iter().any(|i| is_image(i, &container.image));
-    let label = labels.is_empty() || labels.iter().any(|l| has_label(l, &container.labels));
+    // Docker's filters: any of the images, all of the labels.
+    let label = labels.iter().all(|l| has_label(l, &container.labels));
     if excluded || !image || !label {
         return Vec::new();
     }
@@ -176,10 +184,12 @@ fn read_by(docker: &DockerLogsSourceSpec, container: &Container) -> Vec<String> 
 /// The `docker_logs` sources of a configuration, by id. One outside the schema has none: its file
 /// is refused.
 fn sources_of(configuration: &HostConfiguration) -> Vec<(String, DockerLogsSourceSpec)> {
-    configuration
-        .files
-        .iter()
-        .filter_map(|file| file.spec.get("sources")?.as_object())
+    sources_in(configuration.files.iter().map(|file| &file.spec))
+}
+
+fn sources_in<'a>(specs: impl Iterator<Item = &'a Value>) -> Vec<(String, DockerLogsSourceSpec)> {
+    specs
+        .filter_map(|spec| spec.get("sources")?.as_object())
         .flatten()
         .filter_map(|(id, source)| Some((id.clone(), container_source(source)?)))
         .collect()
@@ -219,7 +229,10 @@ fn read_container(folder: &Path) -> Option<Container> {
         labels: serde_json::from_value(config["Config"]["Labels"].clone()).unwrap_or_default(),
         driver: text(&log["Type"]),
         rotated,
-        compressed: rotated > 0 && option("compress") == Some("true"),
+        // As Docker reads it (Go's `strconv.ParseBool`).
+        compressed: rotated > 0
+            && option("compress")
+                .is_some_and(|on| ["1", "t", "T", "true", "TRUE", "True"].contains(&on)),
     })
 }
 
@@ -238,10 +251,12 @@ impl Containers {
             since: None,
             state_problem: None,
             sources: BTreeMap::new(),
-            listed: BTreeMap::new(),
+            listed: Vec::new(),
             complete: false,
             folders: BTreeMap::new(),
-            gone: None,
+            gone: BTreeMap::new(),
+            linger: LINGER,
+            kept: Vec::new(),
         }
     }
 
@@ -314,19 +329,67 @@ impl Containers {
                 seen.insert(id, known);
             }
         }
-        let mut read = self.listed.values().flatten();
-        if read.any(|found| self.seen.contains_key(&found.id)) {
-            let now = Instant::now();
-            self.gone = Some((self.gone.map_or(now, |(first, _)| first), now));
+        // What is left was there before.
+        let mut left = std::mem::take(&mut self.seen);
+        if self.folder_problem.is_some() {
+            left.clear();
         }
+        let read = self.listed.iter().flat_map(|(_, found)| found);
+        let read: BTreeSet<&str> = read.map(|found| found.id.as_str()).collect();
+        left.retain(|id, _| read.contains(id.as_str()));
+        self.gone.retain(|id, _| left.contains_key(id));
+        for id in left.keys() {
+            self.gone.entry(id.clone()).or_insert_with(Instant::now);
+        }
+        let due = |since: &Instant| since.elapsed() >= self.linger;
+        if self.gone.values().any(due) {
+            let open = self.open_in_vector();
+            left.retain(|id, _| {
+                let since = &self.gone[id];
+                !due(since)
+                    || (since.elapsed() < LINGER_AT_MOST && open.iter().any(|f| f.contains(id)))
+            });
+        }
+        seen.append(&mut left);
         self.seen = seen;
     }
 
-    /// Whether a container that is read went a moment ago: the next pass waits for its last lines.
-    pub fn settling(&self) -> bool {
-        self.gone.is_some_and(|(first, last)| {
-            last.elapsed() < SETTLE && first.elapsed() < SETTLE_AT_MOST
-        })
+    /// The files Vector has open, as the kernel names them.
+    fn open_in_vector(&self) -> Vec<String> {
+        // `/proc/<pid>/root/...`
+        let inside = self.folder.strip_prefix("/").unwrap_or(&self.folder);
+        let depth = inside.components().count();
+        let root = self.view.as_ref().and_then(|v| v.ancestors().nth(depth));
+        let files = root.and_then(|root| std::fs::read_dir(root.with_file_name("fd")).ok());
+        files
+            .into_iter()
+            .flatten()
+            .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The short ids of the containers there are, for the read positions of those that are gone;
+    /// `None`: not known now.
+    pub fn present(&self) -> Option<BTreeSet<String>> {
+        let ids = self.seen.keys().filter_map(|id| id.get(..12));
+        (self.folder_problem.is_none()).then(|| ids.map(String::from).collect())
+    }
+
+    /// The specs in effect: while a new version of one is refused it stays, so its containers are
+    /// looked for too.
+    pub fn keep(&mut self, specs: &BTreeMap<String, Value>) {
+        self.kept = sources_in(specs.values());
+    }
+
+    /// Those of `specs` (in effect) that name other containers by now, with these.
+    pub fn refreshed(&self, specs: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+        let now = specs.iter().map(|(name, spec)| {
+            let mut now = spec.clone();
+            self.fill_spec(&mut now);
+            (name.clone(), now)
+        });
+        now.filter(|(name, now)| specs[name] != *now).collect()
     }
 
     /// What the source `id` reads of the containers seen last, the oldest first.
@@ -378,7 +441,6 @@ impl Containers {
         now_ms: i64,
     ) {
         self.look();
-        self.gone = None;
         self.complete |= all;
         let first = matches!(std::fs::symlink_metadata(&self.state),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
@@ -400,25 +462,34 @@ impl Containers {
         } else {
             Before::default()
         };
-        for (id, docker) in &sources {
-            let old = kept.get(id);
+        let known = |id: &str, name: &str| {
             let read_before = before.names.get(id).map_or(&[][..], Vec::as_slice);
+            kept.get(id)
+                .into_iter()
+                .flatten()
+                // A name that a prefix took before was read before.
+                .filter(|(known, _)| *known == name || takes(known, name))
+                .map(|(_, &time)| time)
+                .min()
+                .or_else(|| {
+                    let read = read_before.iter().any(|prefix| name.starts_with(prefix));
+                    before.stopped_ms.filter(|_| read)
+                })
+        };
+        for (id, docker) in &sources {
             let times = names(docker).into_iter().map(|name| {
-                let time = old
-                    .into_iter()
-                    .flatten()
-                    // A name that a prefix took before was read before.
-                    .filter(|(known, _)| **known == name || takes(known, &name))
-                    .map(|(_, &time)| time)
-                    .min()
-                    .or_else(|| {
-                        let read = read_before.iter().any(|prefix| name.starts_with(prefix));
-                        before.stopped_ms.filter(|_| read)
-                    })
-                    .unwrap_or(now_ms);
+                let time = known(id, &name).unwrap_or(now_ms);
                 (name, time)
             });
             since.insert(id.clone(), times.collect());
+        }
+        for (id, docker) in &self.kept {
+            for name in names(docker) {
+                if let Some(time) = known(id, &name) {
+                    let times = since.entry(id.clone()).or_default();
+                    times.entry(name).or_insert(time);
+                }
+            }
         }
         if since != kept || (first && !sources.is_empty()) || self.state_problem.is_some() {
             self.write_state(&since);
@@ -467,16 +538,28 @@ impl Containers {
         });
     }
 
-    fn list(&self) -> BTreeMap<String, Vec<FoundContainer>> {
+    /// What each source reads; one whose version in effect differs, for both.
+    fn list(&self) -> Vec<(String, Vec<FoundContainer>)> {
+        let plain = |docker: &DockerLogsSourceSpec| DockerLogsSourceSpec {
+            found: Vec::new(),
+            left_out: Vec::new(),
+            ..docker.clone()
+        };
+        let kept = self.kept.iter().map(|(id, docker)| (id, docker));
+        let other = kept.filter(|(id, kept)| {
+            let sent = self.sources.get(*id);
+            sent.is_none_or(|sent| plain(sent) != plain(kept))
+        });
         self.sources
             .iter()
+            .chain(other)
             .map(|(id, docker)| (id.clone(), self.found(id, docker)))
             .collect()
     }
 
     /// Whether a source would read other containers than at the last pass.
     pub fn changed(&mut self) -> bool {
-        if self.sources.is_empty() {
+        if self.sources.is_empty() && self.kept.is_empty() {
             return false;
         }
         self.look();
@@ -489,17 +572,17 @@ impl Containers {
     pub fn compressed(&self, in_effect: &BTreeSet<String>) -> Option<Vec<Wanted>> {
         let mut wanted: BTreeMap<&str, Wanted> = BTreeMap::new();
         for (source, found) in &self.listed {
-            let folder = format!("{source}{CONTAINER_FILES}");
-            if !in_effect.contains(&folder) {
-                continue;
-            }
             for container in found.iter().filter(|container| container.compressed) {
+                let folder = container_files(source, &container.id);
+                if !in_effect.contains(&folder) {
+                    continue;
+                }
                 let entry = wanted.entry(&container.id).or_insert_with(|| Wanted {
                     id: container.id.clone(),
                     name: container.name.clone(),
                     sources: BTreeMap::new(),
                 });
-                entry.sources.insert(folder.clone(), container.since_ms);
+                entry.sources.insert(folder, container.since_ms);
             }
         }
         self.complete.then(|| wanted.into_values().collect())
@@ -520,8 +603,10 @@ impl Containers {
     pub fn not_unpacked(&self, problems: &[(String, String)]) -> Vec<NotRead> {
         let mut out = Vec::new();
         for (id, text) in problems {
+            let mut said = BTreeSet::new();
             for (source, found) in &self.listed {
-                if let Some(container) = found.iter().find(|container| container.id == *id) {
+                let container = found.iter().find(|container| container.id == *id);
+                if let Some(container) = container.filter(|_| said.insert(source)) {
                     out.push(NotRead {
                         source: source.clone(),
                         container: Some(format!("{} ({})", container.name, short_id(id))),
@@ -538,20 +623,22 @@ impl Containers {
     pub fn fill(&self, configuration: &HostConfiguration) -> HostConfiguration {
         let mut configuration = configuration.clone();
         for file in &mut configuration.files {
-            let Some(sources) = file.spec.get_mut("sources").and_then(Value::as_object_mut) else {
-                continue;
-            };
-            for (id, source) in sources {
-                let found = container_source(source).map(|docker| self.found(id, &docker));
-                if let Some(table) = source.as_object_mut() {
-                    table.remove("found");
-                    if let Some(found) = found.filter(|found| !found.is_empty()) {
-                        table.insert("found".into(), json!(found));
-                    }
+            self.fill_spec(&mut file.spec);
+        }
+        configuration
+    }
+
+    fn fill_spec(&self, spec: &mut Value) {
+        let sources = spec.get_mut("sources").and_then(Value::as_object_mut);
+        for (id, source) in sources.into_iter().flatten() {
+            let found = container_source(source).map(|docker| self.found(id, &docker));
+            if let Some(table) = source.as_object_mut() {
+                table.remove("found");
+                if let Some(found) = found.filter(|found| !found.is_empty()) {
+                    table.insert("found".into(), json!(found));
                 }
             }
         }
-        configuration
     }
 
     /// Docker's folder (device, inode) when Vector's view shows another one: Docker was installed,
@@ -968,23 +1055,62 @@ mod tests {
             .is_none());
     }
 
-    /// A container that is read and goes holds the next pass back; one nobody reads does not.
+    /// A container that is read stays a while after Docker deleted it, and as long as Vector has a
+    /// file of it open; one nobody reads goes at once.
     #[test]
-    fn a_container_that_goes_is_let_finish() {
+    fn a_deleted_container_stays_until_vector_read_it() {
         let mut host = Host::new("gone");
         let id = host.add('1', "shop-api", json!({"Type": "json-file"}));
         let other = host.add('2', "web", json!({"Type": "json-file"}));
         let sent = source(json!({"includeContainers": ["shop-"]}));
         host.learn(&sent, 5);
         let folder = host.containers.folder.clone();
+        let fd = host.dir.join("proc/7/fd");
+        fs::create_dir_all(&fd).unwrap();
+        let inside = folder.strip_prefix("/").unwrap();
+        host.containers.view = Some(host.dir.join("proc/7/root").join(inside));
+        host.containers.linger = Duration::from_millis(200);
         fs::remove_dir_all(folder.join(other)).unwrap();
-        assert!(!host.containers.changed() && !host.containers.settling());
-        fs::remove_dir_all(folder.join(id)).unwrap();
-        assert!(host.containers.changed() && host.containers.settling());
-        std::thread::sleep(SETTLE);
-        assert!(host.containers.changed() && !host.containers.settling());
-        host.learn(&sent, 6);
         assert!(!host.containers.changed());
+        fs::remove_dir_all(folder.join(&id)).unwrap();
+        assert!(!host.containers.changed());
+        let open = fd.join("9");
+        let deleted = format!("/{id}/{id}-json.log (deleted)");
+        std::os::unix::fs::symlink(deleted, &open).unwrap();
+        std::thread::sleep(host.containers.linger);
+        assert!(!host.containers.changed());
+        host.learn(&sent, 6);
+        assert_eq!(host.read(&sent), at(&[("shop-api", 5)]));
+        fs::remove_file(open).unwrap();
+        assert!(host.containers.changed());
+        host.learn(&sent, 7);
+        assert!(!host.containers.changed());
+        assert_eq!(host.read(&sent), at(&[]));
+    }
+
+    /// While the new version of a source is refused, the one in effect reads the containers of now,
+    /// each name since it was read first.
+    #[test]
+    fn a_source_kept_in_effect_goes_on_with_a_container_made_again() {
+        let mut host = Host::new("kept");
+        let first = host.add('1', "shop-api", json_file());
+        let old = module(&[("shop-api", false)]);
+        host.learn(&old, 5);
+        let spec = host.containers.fill(&old).files[0].spec.clone();
+        let in_effect = BTreeMap::from([("f.json".to_string(), spec)]);
+        let new = module(&[("shop-web", false)]);
+        host.containers.keep(&in_effect);
+        host.learn(&new, 6);
+        assert!(host.containers.refreshed(&in_effect).is_empty());
+        host.containers.linger = Duration::ZERO;
+        fs::remove_dir_all(host.containers.folder.join(first)).unwrap();
+        let second = host.add('2', "shop-api", json_file());
+        assert!(host.containers.changed());
+        host.learn(&new, 7);
+        let now = &host.containers.refreshed(&in_effect)["f.json"];
+        let found = container_source(&now["sources"]["src"]).unwrap().found;
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].id, found[0].since_ms), (&second, 5));
     }
 
     /// Only what Docker compresses is unpacked, for every source that reads it; nothing is asked
@@ -1004,7 +1130,7 @@ mod tests {
         let configurations = [sent.clone()];
         host.containers
             .learn(configurations.iter(), false, Before::default, 5);
-        let both = ["other__files", "src__files"].map(String::from);
+        let both = ["other", "src"].map(|source| container_files(source, &id));
         let in_effect = BTreeSet::from(both.clone());
         assert!(host.containers.compressed(&in_effect).is_none());
         host.learn(&sent, 5);

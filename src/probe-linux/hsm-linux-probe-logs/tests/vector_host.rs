@@ -293,6 +293,7 @@ impl Host {
                 start: Duration::from_secs(90),
                 poll: Duration::from_millis(250),
             },
+            containers: Default::default(),
         };
         let policy = Policy {
             sink_hosts: vec!["127.0.0.1".into()],

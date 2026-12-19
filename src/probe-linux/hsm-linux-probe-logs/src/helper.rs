@@ -179,9 +179,12 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
         // same set. A host whose names cannot be read has none, so every marked source is left
         // out (`HostConfiguration::for_host`). Read once, when there is something to apply.
         let names = std::cell::OnceCell::new();
+        self.look_through_vector();
         let host_names = &self.host_names;
         // Then the containers of this host are written into the sources that name them (#2208).
         let applier = &mut self.applier;
+        let in_effect = applier.applied_specs();
+        self.containers.keep(&in_effect);
         let products = handover.iter().flatten().flat_map(|h| &h.products);
         self.containers.learn(
             own.iter()
@@ -196,6 +199,8 @@ impl<V: Validator, S: VectorService, M: MetricsSource> Helper<V, S, M> {
             },
             now_ms,
         );
+        self.applier.containers.refreshed = self.containers.refreshed(&in_effect);
+        self.applier.containers.present = self.containers.present();
         let containers = &self.containers;
         let for_host = |c: &HostConfiguration| {
             let names = names.get_or_init(|| host_names.clone().unwrap_or_else(this_host_names));

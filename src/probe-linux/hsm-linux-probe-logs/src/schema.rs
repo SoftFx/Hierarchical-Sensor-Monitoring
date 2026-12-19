@@ -47,7 +47,7 @@ use crate::docker_files;
 use crate::host_config::SourcePolicy;
 use crate::platform::{self, PathFlavor, Platform};
 use crate::policy::{is_plain_absolute, Policy};
-use crate::topology::{configured_source, CONTAINER_FILES};
+use crate::topology::{configured_source, container_files_of};
 
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
 /// `reverse_dns`), read the environment (`get_env_var`), read or change secrets (`get_secret`,
@@ -980,7 +980,9 @@ impl FileSpec {
             if !ids.insert(id) {
                 return Err(format!("component id '{id}' is given twice"));
             }
-            if docker_files::SUFFIXES.iter().any(|s| id.ends_with(s)) {
+            if docker_files::SUFFIXES.iter().any(|s| id.ends_with(s))
+                || container_files_of(id).is_some()
+            {
                 return Err(format!("component id '{id}' is one the agent generates"));
             }
         }
@@ -1438,7 +1440,7 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
     let table = |section: &str| object.get(section).and_then(Value::as_object);
     for (id, source) in table("sources").into_iter().flatten() {
         match source.get("type").and_then(Value::as_str) {
-            Some("file") if id.ends_with(CONTAINER_FILES) && flavor == PathFlavor::Posix => {
+            Some("file") if container_files_of(id).is_some() && flavor == PathFlavor::Posix => {
                 check_container_files(id, source, &value, policy)
                     .map_err(|error| format!("source '{id}': {error}"))?;
             }
@@ -2767,7 +2769,7 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         let log = format!("/var/lib/docker/containers/{id}/{id}-json.log");
         assert_eq!(
-            value["sources"]["ctr__files"]["include"],
+            value["sources"]["ctr__files_5d20c97e41ab"]["include"],
             json!([
                 format!("{log}.2"),
                 format!("{log}.1"),
@@ -2797,7 +2799,12 @@ mod tests {
     #[test]
     fn an_id_the_rendering_makes_is_refused() {
         let text = module_containers().to_string();
-        for suffix in crate::docker_files::SUFFIXES {
+        for suffix in [
+            &crate::docker_files::SUFFIXES[..],
+            &["__files_0123456789ab"],
+        ]
+        .concat()
+        {
             let spec = text.replace("\"ctr\"", &format!("\"ctr{suffix}\""));
             let spec: Value = serde_json::from_str(&spec).unwrap();
             assert!(render(&spec, &policy()).is_err(), "{suffix}: accepted");

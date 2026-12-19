@@ -152,6 +152,7 @@ impl<V: crate::apply::Validator, S: VectorService, M: MetricsSource> WindowsAgen
                 service,
                 metrics,
                 timeouts: Timeouts::default(),
+                containers: Default::default(),
             },
             deleter: WinDeleter::new(Policy::defaults_for(platform.clone())),
             platform,

@@ -392,6 +392,7 @@ fn fake_applier(
             start: Duration::from_millis(300),
             poll: Duration::from_millis(10),
         },
+        containers: Default::default(),
     }
 }
 
@@ -1290,6 +1291,7 @@ impl WatchedHost {
             service,
             metrics,
             timeouts,
+            ..
         } = fake_applier(
             &dir,
             &world,
@@ -1309,6 +1311,7 @@ impl WatchedHost {
                 service,
                 metrics,
                 timeouts,
+                containers: Default::default(),
             },
         }
     }
@@ -3915,6 +3918,50 @@ fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
     assert!(host
         .convention()
         .contains("if hsm_c == \"app-api\" { abort }"));
+}
+
+/// #2208: while a new version of a container source is refused, the one in effect goes on with the
+/// containers of now; the read positions of a container go when Docker deleted it.
+#[test]
+fn a_kept_source_reads_a_container_made_again_and_the_deleted_ones_positions_go() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let (old, new) = ("1".repeat(64), "2".repeat(64));
+    let with = |id: &str, vrl: &str| {
+        let mut files = module_containers(vrl, &["app-api"]);
+        files[1].spec["sources"]["src-container-api"]["found"] = json!([{
+            "id": id, "name": "app-api", "created": "2026-12-01T10:00:00.5Z", "image": "img:1",
+            "labels": {}, "rotated": 0, "compressed": false, "sinceMs": 5
+        }]);
+        files[1].version = vrl.into();
+        files
+    };
+    let data = host.applier.layout.data_dir();
+    let folder = |id: &str| data.join(format!("src-container-api__files_{}", &id[..12]));
+    let (old_folder, new_folder) = (folder(&old), folder(&new));
+    host.applier.containers.present = Some([old[..12].to_string()].into());
+    host.step(&mut in_effect, &configuration("v1", with(&old, ".a = 1")));
+    let text = |host: &Host| host.config("source-container-api.json").unwrap();
+    assert!(text(&host).contains(&old));
+    fs::create_dir_all(&old_folder).unwrap();
+    fs::create_dir_all(&new_folder).unwrap();
+
+    let refused = configuration("v2", with(&new, ".x = \"INVALID\""));
+    let kept = with(&new, ".a = 1")[1].spec.clone();
+    let name = "source-container-api.json".to_string();
+    host.applier.containers.refreshed = [(name, kept)].into();
+    host.applier.containers.present = Some([new[..12].to_string()].into());
+    host.step(&mut in_effect, &refused);
+    let now = text(&host);
+    assert!(now.contains(&new) && !now.contains(&old), "{now}");
+    assert!(now.contains(".a = 1"), "{now}");
+    assert!(!old_folder.exists() && new_folder.exists());
+    let specs = host.applier.applied_specs();
+    let spec = &specs["source-container-api.json"];
+    assert_eq!(spec["sources"]["src-container-api"]["found"][0]["id"], new);
+    // Not due for the same containers again.
+    assert!(!host.applier.containers.due());
 }
 
 /// What a container source leaves out, as rendered: the line that drops it, if there is one.
