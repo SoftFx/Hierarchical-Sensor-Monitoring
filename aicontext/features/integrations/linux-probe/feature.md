@@ -873,6 +873,9 @@ Modules:
     `vector validate` and the second Vector waits after a change take that long; up to 4 seconds when
     another change is being applied at that moment). A service that crashes at start and is restarted by its restart
     policy keeps its container and its file, so every line of it is read however short it lives.
+    When a container that is read went, the pass waits until 1.2 s after the last one went (5 s at
+    most while more go): a new configuration closes its file, and Vector looks at a quiet file every
+    2 s only, so its last lines could be unread.
   - *What is rendered* (`docker_files::render`). The source `x` becomes the `file` source `x__files`
     (explicit paths, oldest first: `<id>-json.log.<n>` for each file the rotation keeps, `<id>-json.log`,
     and the unpacked copies) and the transforms `x__parse` (Docker's JSON to message, stream and time;
