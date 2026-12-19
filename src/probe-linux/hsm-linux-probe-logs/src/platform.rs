@@ -64,6 +64,10 @@ pub struct Platform {
     pub flavor: PathFlavor,
     pub conventional_root: PathBuf,
     pub policy_file: String,
+    /// Docker's containers folder and the copies of its compressed files, as Vector sees them
+    /// (`crate::docker_files`); a Windows agent reads no containers.
+    pub containers: PathBuf,
+    pub unpacked: PathBuf,
 }
 
 impl Platform {
@@ -73,6 +77,8 @@ impl Platform {
             flavor: PathFlavor::Posix,
             conventional_root: PathBuf::from(crate::policy::CONVENTIONAL_ROOT),
             policy_file: crate::policy::DEFAULT_PATH.to_string(),
+            containers: PathBuf::from(crate::policy::DOCKER_CONTAINERS),
+            unpacked: PathBuf::from("/var/lib/hsm-vector/shared/unpacked"),
         }
     }
 
@@ -97,6 +103,8 @@ impl Platform {
             flavor: PathFlavor::Windows,
             conventional_root: PathBuf::from(conventional_root),
             policy_file: join(&base, "logs-policy.json", PathFlavor::Windows),
+            containers: PathBuf::new(),
+            unpacked: PathBuf::new(),
         })
     }
 }

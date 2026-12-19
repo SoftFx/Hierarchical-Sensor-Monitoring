@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace HSMServer.Core.ProductLogs.Host
 {
@@ -333,6 +334,9 @@ namespace HSMServer.Core.ProductLogs.Host
         /// </summary>
         public const string SharedHostNotReported = "shipped by the agent of another product, which has not reported this source yet.";
 
+        private static readonly Regex ContainerNotRead = new(
+            @"^(its containers are not read: |container [A-Za-z0-9][A-Za-z0-9_.-]* \([0-9a-f]{12}\)( is not read)?: )", RegexOptions.CultureInvariant);
+
         /// <summary>What is said of a source's trouble on a host of another product's agent, whose words may name that product's files.</summary>
         public const string SharedHostLog = "the agent's log on that host says why";
 
@@ -509,7 +513,8 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>
         /// What an agent posts of a source. An "ok" of a configuration before the current one is not known to be of what is read
         /// now; any other state is worth showing whatever it is of. <paramref name="shared"/>: the agent of another product,
-        /// whose words may name that product's files: the claims' own are shown, else the state and a fixed sentence.
+        /// whose words may name that product's files: the claims' own are shown and what it says of the source's containers
+        /// (#2208), else the state and a fixed sentence.
         /// </summary>
         private static (ModuleLogState State, string Text) OfSource(string host, HostReportedSource source, bool shared, List<ModuleKindHostState> reports)
         {
@@ -519,7 +524,7 @@ namespace HSMServer.Core.ProductLogs.Host
                 return (ModuleLogState.Waiting, NotConfirmed);
 
             var isFolder = source.Detail?.Contains(ReadRootsRefusal, StringComparison.Ordinal) == true;
-            var words = !shared ? source.Detail : isOk ? null : ClaimsOf(source) ?? (isFolder ? "its folder is not allowed on this host" : SharedHostLog);
+            var words = !shared ? source.Detail : isOk ? null : ClaimsOf(source) ?? (isFolder ? "its folder is not allowed on this host" : ContainersOf(source) ?? SharedHostLog);
 
             reports.Add(new ModuleKindHostState(host, source.State, words));
 
@@ -539,6 +544,15 @@ namespace HSMServer.Core.ProductLogs.Host
 
             return source.State != "read twice" && !lines[0].StartsWith("read twice: ", StringComparison.Ordinal) && !lines[0].StartsWith("read by ", StringComparison.Ordinal) ? null
                 : lines.Length == 1 ? lines[0] : $"{lines[0]} {SharedHostLog}";
+        }
+
+        // Why the source's containers are not read (#2208; containers.rs, not_read and not_unpacked): the source reads the
+        // containers the product lists, so the words name nothing of another product. Any other entry of the detail is left out.
+        private static string ContainersOf(HostReportedSource source)
+        {
+            var said = (source.Detail ?? "").Split('\n').SelectMany(line => line.TrimEnd(';').Split("; ")).Where(e => ContainerNotRead.IsMatch(e)).ToList();
+
+            return said.Count == 0 ? null : string.Join("; ", said);
         }
 
         // The agents' own comparison (host_config.rs): a Linux host is also its name's first label, which is what a .NET

@@ -725,7 +725,7 @@ mod linux {
                 return ExitCode::SUCCESS;
             }
         };
-        match view::prepare(view::default_dir(), kind, &policy) {
+        match view::prepare(view::default_dir(), kind, &policy, user_of(VECTOR_USER)) {
             Ok(notes) => {
                 for note in notes {
                     eprintln!("hsm-linux-probe-logs: {} view: {note}", kind.name());
@@ -854,6 +854,7 @@ mod linux {
             metrics,
             layout,
             timeouts: Timeouts::default(),
+            containers: Default::default(),
         };
         let settings = Settings {
             host_configuration: args.host_configuration.clone(),
@@ -922,6 +923,11 @@ mod linux {
                     eprintln!("hsm-linux-probe-logs: stopping");
                     return ExitCode::SUCCESS;
                 }
+                // A container that came, went or was made again does not wait for the next pass.
+                if helper.containers.changed() {
+                    break;
+                }
+                helper.unpack_rotated();
                 std::thread::sleep(TICK);
             }
         }

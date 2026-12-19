@@ -1016,16 +1016,16 @@ logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
   the `Configuration` sensor; remove keeps it, purge deletes it), from 0.16.0 as its own system user `hsm-vector` (not root) with one
   ambient capability, `CAP_DAC_READ_SEARCH` (read every log file and the journal; nothing else in
   the bounding set), so a Vector made to misbehave cannot drive systemd over D-Bus or write outside
-  `/var/lib/hsm-vector/data`; the Docker socket only through a `docker.conf` drop-in, written where
-  the operator left the probe its Docker access (`docker-access.sh install hsm-vector`; the docker
-  group is root-equivalent). Because the capability reads any file it can reach, the unit starts
-  from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
+  `/var/lib/hsm-vector/data`. It has neither the Docker socket nor the docker group, which is
+  root-equivalent (#2208): it reads container logs from Docker's files, and postinst removes on every
+  configure the `hsm-vector.service.d/docker.conf` that earlier packages wrote. Because
+  the capability reads any file it can reach, the unit starts from an empty read-only root (`TemporaryFileSystem=/:ro`) and binds in only programs, CA
   certificates, name resolution, its configuration and logins (`config/`, `local/` and `shared/` of
   `/var/lib/hsm-vector`, read-only; not the helper's `staging/`, `applied.json` or `deleting.json`),
   its `data/`, and — from the `hsm-vector.service.d/policy.conf` drop-in the policy makes — the
-  policy's read folders, the journal (only when `journaldUnits` names a unit) and the Docker socket
-  (only when `containers` names a prefix). It has a PID namespace of its own (`PrivatePIDs=yes`), so
-  no other process, not even one of its own user, is in its `/proc`. The read folders come from a
+  policy's read folders, the journal (only when `journaldUnits` names a unit) and Docker's folder of
+  containers, `/var/lib/docker/containers` (only when `containers` names a prefix). It has
+  a PID namespace of its own (`PrivatePIDs=yes`), so no other process, not even one of its own user, is in its `/proc`. The read folders come from a
   view root prepares before each start (`hsm-vector-view.service`, `hsm-linux-probe-logs --prepare-view read`,
   under `/run/hsm-linux-probe-view`): only a folder no other user can replace (no link in its path,
   every folder above it root's and not writable by group or others, a sticky one aside), bound from
@@ -1033,7 +1033,13 @@ logs on ([First setup](../../wiki-git/Product-Logs.md#first-setup)):
   not one a local user plants (to `/root/...`, `/etc/shadow`, `/proc/<pid>/root/...`, the raw
   journal or Vector's own logins), and not an application's own either — a log file that is a link
   is neither shipped nor deleted. A read folder that fails the check is left out and reported (the
-  `Configuration` sensor and `--write-unit-drop-ins`). Its state in
+  `Configuration` sensor and `--write-unit-drop-ins`). The containers folder comes from the same view,
+  checked the same way, as an idmapped bind (Linux 5.14 on ext4 or xfs, 5.15 on btrfs): through it
+  Vector can open a container's `*-json.log` files, but not its `config.v2.json` and
+  `hostconfig.json`, which hold its environment, and can list no folder. On a kernel or file system
+  that cannot do that the folder is bound like a read folder, so Vector could read those files too;
+  `journalctl -u hsm-vector-view` says so and why. A folder that is not there when Vector starts
+  (Docker installed later) is bound at Vector's next restart. Its state in
   `/var/lib/hsm-vector`. Its own name, binary and directories, so a Vector installed by other means
   keeps running beside it. Upgrade stops and restarts it like the probe (its read positions stay);
   remove deletes its configuration and the log store's login; purge deletes everything.
@@ -1079,11 +1085,12 @@ defence is its input.
   `deleteUndelivered` whether a file that was never delivered is deleted after its retention
   (default `true`; `false` keeps such files on this host for good); `journaldUnits` the journal units a `journald` source may
   read (glob patterns such as `app-*.service`; none by default); `containers` the container name
-  prefixes a `docker_logs` source may read (none by default, so container logs are refused). A
+  prefixes a `docker_logs` source may read (none by default, so container logs are refused); with
+  one, Vector's unit also sees Docker's folder of containers. A
   policy that is not a root-owned regular file writable by root only, or does not parse, stops the
   helper from applying or deleting anything. The policy becomes two drop-ins: the helper's unit may
-  write only the deletion folders, Vector's unit sees only the read folders (and the journal and the
-  Docker socket where allowed). After editing it run `sudo hsm-linux-probe-logs --write-unit-drop-ins
+  write only the deletion folders, Vector's unit sees only the read folders (and the journal and
+  Docker's folder of containers where allowed). After editing it run `sudo hsm-linux-probe-logs --write-unit-drop-ins
   && sudo systemctl daemon-reload && sudo systemctl try-restart hsm-linux-probe-logs hsm-vector`;
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
@@ -1257,27 +1264,26 @@ defence is its input.
 | `…/Errors` | Int, per minute | component errors and failed or refused requests (each retry counts) |
 | `…/Discarded events` | Int, per minute | events Vector discarded (a class route's unmatched lines included, and the lines of containers skipped on purpose because only the start of their name matches), except the internal metrics the base file's own filter `hsm_metric_series` drops |
 | `…/Undelivered files deleted` | Int, per minute | files deleted without being delivered, after their retention (0.18.0); Error with the last file, its size, age and why in the comment when above 0; alert above 0, hourly |
-| `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container held; status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
+| `…/Not read` | Int | sources and containers Vector does not read now (0.18.4, #2101): a source whose errors of one kind grew by 10 or more in one 30 s pass, or in two passes in a row (a single error, such as one on a log rotation, counts only in `Errors`), kept for 60 s so the probe sees it, and each container whose log cannot be read (0.19.0, #2208); status Ok, `<source>: <detail>; …` in the comment (20 at most); alert above 0, hourly, warning |
 | `…/Configuration` | String | `<version> applied`, or Error with what was not applied: not fetched (and what is in effect), not taken by the helper, or refused in part |
 | `…/Host` | String | this host's name, as its log lines carry it in `host` (0.18.16, #2118): the server shows it as the host that ships the product's logs, the probe having no computer name in its path by default; no value when the name is empty or cannot be read |
 | `…/Sources/<source>` | String | `ok`, `repeated first line`, `deletion off`, `line too long`, `undelivered deleted` (until the next deletion pass), `read twice` (0.18.18: containers another source reads too), `not applied`, `error`; the file, container or reason in the comment; at most 100 sources, the own product's first |
 
 A missing or stale status (older than 90 s) posts nothing but `Host`, so `Vector running` turns to Timeout.
 
-**Troubleshooting: a container that is not read (#2101).** When Docker cannot read a container's
-log (a json-file log with NUL bytes after a crash, say), it answers each request of Vector's with
-one error line, `Error grabbing logs: …`, and Vector 0.63 asks again at once, tens of times a
-second. The helper sees it from Vector's own error counter (`parser_failed` for that container)
-and, at 10 or more in one pass, holds the container: it adds the container's id to that docker
-source's excludes, so Vector stops asking and Docker stops writing the error to its journal; the
-other containers read on. `Product logs/Not read` counts it, the comment and `Sources/<source>`
-(`error`) read `container <name> (<id>) is not read: Docker cannot read its log …; not read until
-it is recreated, its log file changes, or <time>`, and `journalctl -u hsm-linux-probe-logs` has the
-line `container <name> (<id>) is not read until …`. To read it again, recreate the container
-(`docker compose up -d --force-recreate <service>`) or remove the damaged log
-(`truncate -s 0 /var/lib/docker/containers/<id>/<id>-json.log`, which drops what Docker had kept);
-otherwise the hold runs out after an hour (two after the next one, up to a day) and is tried again.
-Holds are kept in `/var/lib/hsm-vector/unread-containers.json`.
+**Container logs (#2208, 0.19.0).** The server names containers, never a path. The helper finds them
+in `/var/lib/docker/containers` and has Vector read Docker's own json-file logs with its `file`
+source, so a container's log has a read position like any file: what was written while Vector was
+stopped, before a rotation, or by a container made again is read once. A compressed rotated log
+(`compress=true`) that Vector still needs is unpacked into `/var/lib/hsm-vector/shared/unpacked`, at
+most 1 GiB a file and 2 GiB in all with 1 GiB of the disk left free, and removed once read.
+A container created and removed within about two seconds (four while another change is applied) can be missed; one that is restarted is not.
+
+**Troubleshooting: a container that is not read.** `Product logs/Not read` counts it, and its comment
+and `Sources/<source>` (`error`) name the container and the reason: another logging driver than
+`json-file`, Docker's containers kept elsewhere than `/var/lib/docker` (`data-root`, `userns-remap`),
+no such folder, or a compressed log that is too large, damaged or waits for room. What was skipped,
+and how many bytes of it were not read, is in `journalctl -u hsm-linux-probe-logs`.
 
 **Troubleshooting: why a file is not deleted.** Most reasons a pass keeps a file (changed within
 the quiet period, no read position, read in more than one source, not read to its end, held for
@@ -1324,7 +1330,7 @@ src/probe-linux/
                        apply/unix.rs the Linux state folder and vector validate), sensors.rs (the
                        Product logs sensor table and readings the probe posts)
   packaging/           systemd units (probe, helpers, Vector), config skeleton, maintainer scripts, build-deb.sh,
-                       smoke-deb.sh (install smoke), docker-access.sh (Docker socket drop-in),
+                       smoke-deb.sh (install smoke), docker-access.sh (the probe's socket drop-in),
                        hsm-linux-probe.tmpfiles (log ageing)
   RUNBOOK.md           install / upgrade / rollback, retention, disk-standby acceptance, cost
 ```

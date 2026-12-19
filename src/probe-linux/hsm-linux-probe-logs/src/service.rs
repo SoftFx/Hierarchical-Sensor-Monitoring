@@ -6,7 +6,7 @@
 //! the server takes the last source away. Stopping it never touches its data directory (only the
 //! applier removes the read positions of a source that is gone, #2102).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -87,6 +87,15 @@ pub trait VectorService {
     fn unit_state(&mut self, unit: &str) -> Result<Option<UnitState>, String> {
         let _ = unit;
         Ok(None)
+    }
+    /// When the service was last asked to stop; `None`: not since the host started, or not known.
+    fn last_stop(&mut self) -> Option<SystemTime> {
+        None
+    }
+    /// The root folder the running service sees (`/proc/<pid>/root`); `None`: it does not run, or
+    /// is not known.
+    fn root(&mut self) -> Option<PathBuf> {
+        None
     }
     fn is_active(&mut self) -> Result<bool, String>;
     /// Enable and start (`enable --now`); a running one is left running.
@@ -169,6 +178,32 @@ impl VectorService for Systemd {
         Ok(Some(UnitState::parse(&String::from_utf8_lossy(
             &output.stdout,
         ))))
+    }
+
+    fn last_stop(&mut self) -> Option<SystemTime> {
+        let output = self
+            .systemctl(&["show", "--value", "-p", "ActiveExitTimestampMonotonic"])
+            .ok()?;
+        let micros: u64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        // SAFETY: timespec is plain data that clock_gettime fills.
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid clock and a timespec to write into.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        let now = Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        let ago = now.checked_sub(Duration::from_micros(micros))?;
+        (micros > 0).then(|| SystemTime::now() - ago)
+    }
+
+    fn root(&mut self) -> Option<PathBuf> {
+        let output = self.systemctl(&["show", "--value", "-p", "MainPID"]).ok()?;
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        (pid > 0).then(|| format!("/proc/{pid}/root").into())
     }
 
     fn is_active(&mut self) -> Result<bool, String> {

@@ -168,6 +168,7 @@ fn vector_for_windows_takes_the_windows_golden_as_the_agent_writes_it() {
         service: Service(false),
         metrics: Metrics,
         timeouts: Timeouts::default(),
+        containers: Default::default(),
     };
     let report = applier.apply(&configuration, &policy);
     eprintln!("{report:#?}");
@@ -297,6 +298,7 @@ fn apply_this_hosts_folder(
             poll: std::time::Duration::from_millis(100),
             ..Timeouts::default()
         },
+        containers: Default::default(),
     };
     let report = applier.apply(&mine, &two_hosts_policy(dir));
     eprintln!("{report:#?}");
@@ -464,6 +466,7 @@ fn a_broken_local_file_is_reported_and_holds_hsms_configuration_as_it_was() {
             start: Duration::from_secs(1),
             poll: Duration::from_millis(100),
         },
+        containers: Default::default(),
     };
     let in_effect = |state: &WinState| -> Vec<(String, String)> {
         let mut files: Vec<(String, String)> = std::fs::read_dir(state.config_dir())
@@ -650,6 +653,7 @@ fn vector_for_windows_runs_other_products_beside_the_own_one() {
             start: Duration::from_secs(1),
             poll: Duration::from_millis(100),
         },
+        containers: Default::default(),
     };
     let mut in_effect = InEffect::default();
     let step = |in_effect: &mut InEffect,

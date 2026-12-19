@@ -45,9 +45,10 @@
 //!   means for them, the same for every agent that runs the bundled Vector;
 //! * `claims` — a container several sources name on one host is read once, while the products
 //!   concerned have everything sent for them in effect; else it is read twice, and said;
-//! * `containers` — the containers whose log Docker cannot read: Vector re-reads Docker's error
-//!   line in a loop, so the helper stops reading that one container until it is recreated or its
-//!   log changes (#2101);
+//! * `containers` — Docker's containers on this host: which of them a source names, since when each
+//!   is read, and which cannot be read and why (#2208);
+//! * `unpack` — Docker's compressed rotated logs, unpacked so that Vector goes on reading them
+//!   (#2208);
 //! * `configure` — the configuration step of a pass, the same on both agents (#2118 part 6c-2):
 //!   the own configuration and the other products' applied together, a refused product held;
 //! * `helper` — one pass of the helper (`src/main.rs` runs it every 30 s).
@@ -86,6 +87,8 @@ pub mod configure;
 pub mod containers;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod deletion;
+#[cfg(feature = "helper")]
+pub mod docker_files;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod explain;
 #[cfg(all(any(target_os = "linux", windows), feature = "helper"))]
@@ -99,6 +102,8 @@ pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod secrets;
 pub mod service;
+#[cfg(all(target_os = "linux", feature = "helper"))]
+pub mod unpack;
 #[cfg(all(target_os = "linux", feature = "helper"))]
 pub mod view;
 #[cfg(all(windows, feature = "helper"))]

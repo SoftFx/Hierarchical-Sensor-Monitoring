@@ -139,7 +139,7 @@ pub struct LagStatus {
 }
 
 /// Something Vector does not read now (#2101): a source it reported read errors for in the last
-/// pass, or a container the agent stopped reading because Docker cannot read its log. The
+/// pass, or a container whose log cannot be read where Docker keeps it (#2208). The
 /// `Not read` sensor counts them and names them in its comment; the source's state is `error`
 /// with the same text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -253,11 +253,24 @@ echo "$PASSWD"
 getent group hsm-probe >/dev/null || fail "postinst did not create the hsm-probe group"
 cmp /usr/share/hsm-linux-probe/config.example.json /etc/hsm-linux-probe/config.json ||
     fail "postinst did not seed /etc/hsm-linux-probe/config.json from the skeleton"
-# No docker group in this container, so docker-access.sh must not have written the drop-in.
+# No docker group in this container, so docker-access.sh must not have written the probe's drop-in.
 [[ ! -e /etc/systemd/system/hsm-linux-probe.service.d/docker.conf ]] ||
     fail "the Docker drop-in was written on a host without a docker group"
-[[ ! -e /etc/systemd/system/hsm-vector.service.d/docker.conf ]] ||
-    fail "Vector's Docker drop-in was written on a host without a docker group"
+# Vector gets neither the Docker socket nor the docker group (#2208): not from its units, not from
+# a drop-in. (Comments aside: they say why.)
+no_docker_for_vector() {
+    local files=(/lib/systemd/system/hsm-vector.service /lib/systemd/system/hsm-vector-view.service)
+    files+=(/etc/systemd/system/hsm-vector.service.d/*)
+    if grep -HnE '^[^#]*(docker\.sock|SupplementaryGroups)' "${files[@]}"; then
+        fail "$1: Vector's unit has the Docker socket or a group of its own"
+    fi
+    [[ ! -e /etc/systemd/system/hsm-vector.service.d/docker.conf ]] ||
+        fail "$1: Vector's Docker drop-in is there"
+    if id -nG hsm-vector | grep -qw docker; then
+        fail "$1: hsm-vector is in the docker group"
+    fi
+}
+no_docker_for_vector "fresh install"
 # Product logs (#2040): Vector's own user, its state folder, the policy and the helper's drop-in.
 VPASSWD="$(getent passwd hsm-vector)" || fail "postinst did not create the hsm-vector user"
 [[ "$VPASSWD" == *":/nonexistent:/usr/sbin/nologin" ]] || fail "hsm-vector has an unexpected home or shell"
@@ -285,12 +298,26 @@ HDROP=/etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
 VDROP=/etc/systemd/system/hsm-vector.service.d/policy.conf
 [[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm" ]] ||
     fail "Vector's policy drop-in is missing or wrong: $(cat "$VDROP" 2>&1)"
+grep -qx 'Environment=MALLOC_CONF=narenas:2' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not limit the allocator's arenas"
 grep -qx 'TemporaryFileSystem=/:ro' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not start from an empty root"
 grep -qx 'PrivatePIDs=yes' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service shares the host's PID namespace"
+grep -q '^ExecStop=+/bin/sh -c .exec 2>&-; kill -TERM "$MAINPID"' /lib/systemd/system/hsm-vector.service ||
+    fail "hsm-vector.service does not wait for Vector to stop (PrivatePIDs= with systemd 257)"
 grep -qx 'BindReadOnlyPaths=/var/lib/hsm-vector/config /var/lib/hsm-vector/local /var/lib/hsm-vector/shared' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service binds more of the helper's state than config/ and shared/"
+# A policy that names containers: Docker's containers folder too, from the same view, not the socket.
+CONTAINERS="$(mktemp -d)"
+sed 's/"containers": \[\]/"containers": ["app-"]/' /etc/hsm-linux-probe/logs-policy.json >"$CONTAINERS/policy.json"
+chmod 0644 "$CONTAINERS/policy.json"
+hsm-linux-probe-logs --policy "$CONTAINERS/policy.json" --unit-folder "$CONTAINERS/units" --write-unit-drop-ins ||
+    fail "the logs helper wrote no drop-ins for a policy with containers"
+CDROP="$CONTAINERS/units/hsm-vector.service.d/policy.conf"
+[[ "$(grep -E '^[^#[]' "$CDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm
+BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/lib/docker/containers:/var/lib/docker/containers" ]] ||
+    fail "Vector's drop-in for a policy with containers is wrong: $(cat "$CDROP" 2>&1)"
 # Each unit requires the unit that makes its view, which is part of it.
 for unit in hsm-vector:read hsm-linux-probe-logs:delete; do
     name="${unit%%:*}"
@@ -392,6 +419,11 @@ EDITED="$(sha256sum /etc/hsm-linux-probe/config.json)"
 chown nobody /var/lib/hsm-vector/local
 chmod 0777 /var/lib/hsm-vector/local
 printf '# kept\n' > /var/lib/hsm-vector/local/kept.toml
+# A host with Docker where an earlier package gave the probe and Vector the docker group: the
+# configure takes it from Vector and leaves the probe's.
+groupadd --system docker
+/usr/lib/hsm-linux-probe/docker-access.sh install
+cp /etc/systemd/system/hsm-linux-probe.service.d/docker.conf /etc/systemd/system/hsm-vector.service.d/docker.conf
 apt-get install -y -qq --reinstall "$DEB" </dev/null >/dev/null
 [[ "$(stat -c '%U:%G %a' /var/lib/hsm-vector/local)" == "root:hsm-vector 750" ]] ||
     fail "the reinstall left /var/lib/hsm-vector/local $(stat -c '%U:%G %a' /var/lib/hsm-vector/local)"
@@ -401,6 +433,17 @@ rm /var/lib/hsm-vector/local/kept.toml
 if ls /etc/hsm-linux-probe/*.dpkg-* >/dev/null 2>&1; then
     fail "dpkg left conffile debris: $(ls /etc/hsm-linux-probe/)"
 fi
+no_docker_for_vector "an upgrade over Vector's docker.conf"
+[[ -e /etc/systemd/system/hsm-linux-probe.service.d/docker.conf ]] || fail "the reinstall took the probe's Docker access"
+# As the first install and as the upgrade from before product logs, which once gave it to Vector.
+for from in "" 0.15.0; do
+    "$CONTROL/postinst" configure "$from" >/dev/null || fail "postinst configure '$from' failed"
+    no_docker_for_vector "postinst configure '$from' on a host with Docker"
+done
+if /usr/lib/hsm-linux-probe/docker-access.sh install hsm-vector 2>/dev/null; then
+    fail "docker-access.sh still takes hsm-vector"
+fi
+no_docker_for_vector "docker-access.sh install hsm-vector"
 
 echo "==> remove keeps Vector's read positions, drops its configuration and the store login"
 # What the agent and Vector create at run time (later parts of #2040).
@@ -443,7 +486,7 @@ apt-get remove -y -qq hsm-linux-probe >/dev/null
 [[ ! -e /usr/bin/hsm-linux-probe-logs ]] || fail "remove left the logs helper"
 [[ ! -L /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service ]] ||
     fail "remove left the logs helper's enablement link"
-[[ ! -e /etc/systemd/system/hsm-vector.service.d ]] || fail "remove left Vector's Docker drop-in"
+[[ ! -e /etc/systemd/system/hsm-vector.service.d ]] || fail "remove left Vector's drop-ins"
 [[ ! -e /etc/systemd/system/hsm-linux-probe-logs.service.d ]] || fail "remove left the logs helper's policy drop-in"
 [[ -e /var/lib/hsm-vector/deleting.json ]] ||
     fail "remove dropped the journal of hidden files (a reinstall puts them back)"

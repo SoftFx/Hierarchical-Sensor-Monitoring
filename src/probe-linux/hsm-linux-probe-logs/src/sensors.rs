@@ -24,8 +24,8 @@
 //! delivery-bound retention deleted without their delivery (case 3, `crate::rule`): kept for
 //! their retention and unchanged for longer; `Oldest undelivered` is its early warning. `Not read`
 //! (#2101) counts what Vector does not read now: the sources it reported read errors for since
-//! the helper's last pass, and the containers the agent stopped reading because Docker cannot read
-//! their log (Linux); each also turns its source's sensor to `error`.
+//! the helper's last pass, and the containers whose log cannot be read where Docker keeps it
+//! (Linux, #2208); each also turns its source's sensor to `error`.
 
 use std::time::Duration;
 
@@ -156,9 +156,9 @@ pub const NOT_READ_DESCRIPTION: &str =
     "Log sources and containers Vector does not read now, each named in the comment with \
      why: a source Vector keeps failing to read (its read errors grew by 10 or more at once, \
      or in two passes in a row; a single error, such as one on a log rotation, counts only in \
-     Errors; its own log names the file or the reason), and a container whose log Docker cannot read (Docker \
-     answers with an error line, which Vector re-reads in a loop: the agent stops reading that \
-     container until it is recreated, its log file changes or the hold ends; Linux only). \
+     Errors; its own log names the file or the reason), and a container whose log the agent cannot \
+     read (another logging driver than `json-file`, Docker's folder moved or missing, a compressed \
+     log that cannot be unpacked; Linux only). \
      Status Ok; the source's own sensor is `error` with the same text. Alert above 0.";
 pub const CONFIGURATION_DESCRIPTION: &str =
     "The host configuration the server sent for this host's Vector: its \
@@ -978,7 +978,7 @@ mod tests {
         looping.not_read = vec![NotRead {
             source: "src-containers".into(),
             container: Some("shop-seq (5d20c97e41ab)".into()),
-            detail: "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log"
+            detail: "container shop-seq (5d20c97e41ab) is not read: its logging driver is 'local'"
                 .into(),
         }];
         assert_eq!(
@@ -987,8 +987,8 @@ mod tests {
                 value: 1,
                 status: SensorStatus::Ok,
                 comment: Some(
-                    "src-containers: container shop-seq (5d20c97e41ab) is not read: Docker \
-                     cannot read its log"
+                    "src-containers: container shop-seq (5d20c97e41ab) is not read: its \
+                     logging driver is 'local'"
                         .into()
                 )
             }

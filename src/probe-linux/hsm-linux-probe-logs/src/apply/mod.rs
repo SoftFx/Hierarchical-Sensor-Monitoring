@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,7 +67,7 @@ use crate::prune::{self, Pruned};
 use crate::schema;
 use crate::service::VectorService;
 use crate::status::LocalStatus;
-use crate::topology::Topology;
+use crate::topology::{configured_source, container_files_of, Topology};
 
 pub mod local;
 #[cfg(target_os = "linux")]
@@ -483,6 +483,25 @@ pub struct Applier<V, S, M, L = HostState> {
     pub service: S,
     pub metrics: M,
     pub timeouts: Timeouts,
+    pub containers: ContainersNow,
+}
+
+/// What the helper knows of the host's containers for an apply (#2208).
+#[derive(Debug, Default)]
+pub struct ContainersNow {
+    /// The specs in effect whose containers changed, with those of now, by file.
+    pub refreshed: BTreeMap<String, Value>,
+    /// The last of them an apply took: it is not due for the same ones again.
+    tried: BTreeMap<String, Value>,
+    /// The short ids of the containers there are; `None`: not known.
+    pub present: Option<BTreeSet<String>>,
+}
+
+impl ContainersNow {
+    /// Whether files in effect are to read other containers than at the last apply.
+    pub fn due(&self) -> bool {
+        !self.refreshed.is_empty() && self.refreshed != self.tried
+    }
 }
 
 pub(crate) fn io_error(what: &str, path: &Path, error: std::io::Error) -> String {
@@ -560,6 +579,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         topology_in(&self.layout.config_dir())
     }
 
+    /// The specs of `applied.json`, as they were rendered.
+    pub fn applied_specs(&self) -> BTreeMap<String, Value> {
+        AppliedState::read(&self.layout.applied_file()).specs
+    }
+
     /// The spec of each file in effect; of one only its text is known of, what that says.
     fn specs_in_effect(&self, policy: &Policy) -> BTreeMap<String, Value> {
         let mut specs = AppliedState::read(&self.layout.applied_file()).specs;
@@ -603,6 +627,50 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             }
         }
         products
+    }
+
+    /// The container names each source of the files in effect reads through the Docker socket, as an
+    /// agent before 0.19.0 rendered them.
+    pub fn read_through_docker(&self) -> BTreeMap<String, Vec<String>> {
+        let mut names = BTreeMap::new();
+        for text in read_set(&self.layout.config_dir())
+            .unwrap_or_default()
+            .values()
+        {
+            let file: Value = serde_json::from_str(text).unwrap_or_default();
+            for (id, source) in file["sources"].as_object().into_iter().flatten() {
+                if let Ok(read) = serde_json::from_value(source["include_containers"].clone()) {
+                    names.insert(id.clone(), read);
+                }
+            }
+        }
+        names
+    }
+
+    /// The ids of the sources in the files Vector has; `None`: not known.
+    pub fn sources_in_effect(&self) -> Option<BTreeSet<String>> {
+        let mut ids = BTreeSet::new();
+        for text in read_set(&self.layout.config_dir()).ok()?.values() {
+            let file: Value = serde_json::from_str(text).ok()?;
+            ids.extend(
+                file["sources"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        Some(ids)
+    }
+
+    /// When the Vector of an agent before 0.19.0 was stopped: what the package's postinst left, as
+    /// the new unit may have started and failed since (its old configuration needs the Docker
+    /// socket), else what systemd says.
+    pub fn stopped_before(&mut self) -> Option<SystemTime> {
+        let left = self.layout.state_dir().join("upgraded");
+        let upgraded = fs::symlink_metadata(&left).and_then(|m| m.modified()).ok();
+        let _ = fs::remove_file(&left);
+        upgraded.or_else(|| self.service.last_stop())
     }
 
     fn save_applied(&self, state: &AppliedState) -> Result<(), String> {
@@ -1024,9 +1092,17 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         // The set in effect with nothing left out for another source: what every change is tried on
         // top of, so a file that stays because its new version is refused leaves nothing out for a
         // source that may be gone (#2118).
+        // With the containers of now: one made again goes on to be read (#2208).
+        self.containers.tried.clone_from(&self.containers.refreshed);
+        let mut kept = applied.specs.clone();
+        for (name, spec) in &mut kept {
+            if let Some(now) = self.containers.refreshed.get(name) {
+                spec.clone_from(now);
+            }
+        }
         let mut plain = current.clone();
         for (name, text) in &mut plain {
-            let Some(spec) = applied.specs.get(name) else {
+            let Some(spec) = kept.get(name) else {
                 continue;
             };
             if claims::reads_containers(spec) {
@@ -1045,10 +1121,11 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             self.write_set(&current, &plain, None)?;
             current.clone_from(&plain);
             applied.files.retain(|name, _| plain.contains_key(name));
-            applied.specs.retain(|name, _| plain.contains_key(name));
-            for spec in applied.specs.values_mut() {
+            kept.retain(|name, _| plain.contains_key(name));
+            for spec in kept.values_mut() {
                 *spec = claims::as_sent(spec);
             }
+            applied.specs.clone_from(&kept);
             self.save_applied(&applied)?;
         }
 
@@ -1240,7 +1317,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 }
                 _ => (
                     version_of(name).unwrap_or_default(),
-                    applied.specs.get(name).map(claims::as_sent),
+                    kept.get(name).map(claims::as_sent),
                 ),
             };
             state.files.insert(name.clone(), version);
@@ -1480,10 +1557,17 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         keep.extend(desired.known_sources.iter().flatten().cloned());
         keep.extend(report.additional.known_sources().cloned());
         let own = desired.known_sources.is_some();
+        // A container that is deleted takes its read positions with it, its source in effect or not.
+        let deleted = |name: &str| {
+            let (_, container) = container_files_of(name).unwrap_or_default();
+            let present = self.containers.present.as_ref();
+            !container.is_empty() && present.is_some_and(|ids| !ids.contains(container))
+        };
         remove_checkpoints(
             &self.layout.data_dir(),
             |name| {
                 !keep.contains(name)
+                    && (!keep.contains(configured_source(name)) || deleted(name))
                     && if additional::tag_of_name(name).is_some() {
                         report.additional.may_sweep(name)
                     } else {
@@ -1739,7 +1823,11 @@ fn removal_notes(names: &[String]) -> Vec<String> {
     names
         .iter()
         .map(|name| {
-            format!("removed the read positions {name}: its source is no longer configured")
+            let why = match container_files_of(name) {
+                Some((_, container)) if !container.is_empty() => "its container is gone",
+                _ => "its source is no longer configured",
+            };
+            format!("removed the read positions {name}: {why}")
         })
         .collect()
 }

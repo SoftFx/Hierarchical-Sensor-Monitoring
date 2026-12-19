@@ -1,9 +1,9 @@
 #!/bin/sh
 set -e
-# The Docker socket drop-in postinst wrote (docker-access.sh install). Removed here rather than by
-# the script, which is already gone by the time postrm runs. Kept across upgrades: the new
-# postinst rewrites it. Likewise the top-CPU drop-in (ProtectProc=default) the server bundle's
-# install.sh writes when "Report top processes by CPU" is on (#1479); upgrades keep it.
+# The probe's Docker socket drop-in postinst wrote (docker-access.sh install). Removed here rather
+# than by the script, which is already gone by the time postrm runs. Kept across upgrades.
+# Likewise the top-CPU drop-in (ProtectProc=default) the server bundle's install.sh writes when
+# "Report top processes by CPU" is on (#1479); upgrades keep it.
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     rm -f /etc/systemd/system/hsm-linux-probe.service.d/docker.conf
     rm -f /etc/systemd/system/hsm-linux-probe.service.d/top-cpu.conf
@@ -20,8 +20,8 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # reinstall does not send every file still on the host again.
     rm -f /etc/systemd/system/multi-user.target.wants/hsm-vector.service
     rm -f /etc/systemd/system/multi-user.target.wants/hsm-linux-probe-logs.service
-    # Their drop-ins: Vector's Docker socket access and its view of the host, the helper's
-    # writable deletion folders.
+    # Their drop-ins: Vector's view of the host, the helper's writable deletion folders, and the
+    # Docker socket access packages before #2208 gave Vector (postinst removes it too).
     rm -f /etc/systemd/system/hsm-vector.service.d/docker.conf
     rm -f /etc/systemd/system/hsm-vector.service.d/policy.conf
     rmdir /etc/systemd/system/hsm-vector.service.d 2>/dev/null || true
@@ -31,7 +31,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
         /run/hsm-linux-probe-logs
     # applied.json records the configuration just removed; shared/ holds the write logins and the
     # helper's metrics socket (before 0.16.0 both were in /var/lib/hsm-vector itself).
-    rm -f /var/lib/hsm-vector/applied.json /var/lib/hsm-vector/shared/secrets.json \
+    rm -f /var/lib/hsm-vector/applied.json /var/lib/hsm-vector/upgraded /var/lib/hsm-vector/shared/secrets.json \
         /var/lib/hsm-vector/shared/metrics.sock /var/lib/hsm-vector/secrets.json \
         /var/lib/hsm-vector/metrics.sock
     rmdir /var/lib/hsm-vector/shared 2>/dev/null || true

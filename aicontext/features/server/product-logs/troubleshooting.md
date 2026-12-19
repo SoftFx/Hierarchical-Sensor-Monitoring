@@ -1,7 +1,7 @@
 # Product logs: the operator's troubleshooting reference
 
 > Owner: server | Last reviewed: 2026-12-07 | Canonical: yes
-> Scope: the technical detail an administrator's question about product logs needs and the user guide (`wiki-git/Product-Logs.md`, for people) leaves out: where each operator detail is documented, the `--explain` verdicts and `KEEP` reasons, the source states, the log lines the hosts write, the container that resends one line (#2101), and measuring log sizes in the store. Behaviour and invariants stay in the feature docs this file points to; nothing here is a second copy of them.
+> Scope: the technical detail an administrator's question about product logs needs and the user guide (`wiki-git/Product-Logs.md`, for people) leaves out: where each operator detail is documented, the `--explain` verdicts and `KEEP` reasons, the source states, the log lines the hosts write, the containers that are not read (#2208), and measuring log sizes in the store. Behaviour and invariants stay in the feature docs this file points to; nothing here is a second copy of them.
 
 ---
 
@@ -86,9 +86,32 @@ The sensor `Product logs/Sources/<source>` (both agents; `SourceState` in `statu
 - Read positions removed: `removed the read positions src-<id>: its source is no longer configured`.
 - The helper's journal: `journalctl -u hsm-linux-probe-logs`.
 
-## A container that resends one line (#2101)
+## A container is not read (#2208, the Linux agent 0.19.0)
 
-A container whose `json-file` log is damaged can make Vector's `docker_logs` loop: it ships the same error line about 66 times a second, without end. Signs: `Product logs/Errors` far above normal, and the container's `.logs/<container>/…/Lines` very high with one distinct message (the last query below finds it). The source state stays `ok`. Remedy: add the container to `excludeNames` of the containers source until its log is repaired.
+The agent reads Docker's own files, `/var/lib/docker/containers/<id>/<id>-json.log`; Vector has no access to the Docker socket. A source whose containers cannot be read is `error` on the page and the detail says which and why:
+
+| Detail | What to do |
+|---|---|
+| `its logging driver is 'journald'` (`local`, `none`, …) | Run the container with `json-file` (Docker's default), or have the module write files |
+| `Docker keeps its containers in <folder> (data-root in /etc/docker/daemon.json)`, `… for userns-remap` | Not supported: only `/var/lib/docker/containers` is read |
+| `/var/lib/docker/containers does not exist` | Docker is not installed, or was started with `--data-root` |
+| `Vector does not see /var/lib/docker/containers` | `journalctl -u hsm-vector-view`; `sudo systemctl restart hsm-vector` makes the view again |
+| `this version of Docker keeps the container's folder for root alone` | Update Docker (20.10 or newer) |
+| `json.log.2.gz: it is not unpacked, as it is larger than the limit of 1073741824 bytes` | A lower `max-size` on the container, or `compress=false` |
+| `json.log.2.gz: it waits for room: …` | Free space on the disk of `/var/lib/hsm-vector`, or let Vector catch up (the store is down?) |
+| `json.log.2.gz: it is damaged or cut short: …` | That file is lost; the others are read |
+
+Nothing is said when no container has the name: check it with `docker ps -a --format '{{.Names}}'`.
+
+**Short-lived containers.** A container created *and removed* (`docker run --rm`) within about 2 seconds is not read (4 when another container changed just before). A service that crashes at start and is restarted by its restart policy keeps its container, so all its lines are read.
+
+**Since when.** A source reads a container from the time its name came into the product, not what Docker kept from before. `sudo cat /var/lib/hsm-vector/container-sources.json` shows the times (Unix, ms).
+
+**The upgrade to 0.19.0** goes on where the old agent's Vector was stopped. The last two seconds before it may be stored twice, once.
+
+**What Vector may read there.** `findmnt -o TARGET,OPTIONS | grep docker/containers` shows `idmapped`: Vector opens the logs and not the containers' configuration with their environment. Without it (Linux before 5.14, or a file system without idmapped mounts) the folder is bound as it is, read-only, and `journalctl -u hsm-vector-view` says so.
+
+**One message repeated without end (#2101)** could only happen before 0.19.0, when Vector asked Docker for a log with NUL bytes in it.
 
 ## Measuring log sizes in the store
 

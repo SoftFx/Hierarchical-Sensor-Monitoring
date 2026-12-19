@@ -392,6 +392,7 @@ fn fake_applier(
             start: Duration::from_millis(300),
             poll: Duration::from_millis(10),
         },
+        containers: Default::default(),
     }
 }
 
@@ -1290,6 +1291,7 @@ impl WatchedHost {
             service,
             metrics,
             timeouts,
+            ..
         } = fake_applier(
             &dir,
             &world,
@@ -1309,6 +1311,7 @@ impl WatchedHost {
                 service,
                 metrics,
                 timeouts,
+                containers: Default::default(),
             },
         }
     }
@@ -2420,6 +2423,18 @@ fn read_key(source: &str, kind: &str, container: Option<&str>) -> ReadErrorKey {
 
 type NotReadHelper = hsm_linux_probe_logs::helper::Helper<FakeValidator, FakeService, FakeMetrics>;
 
+/// The two files Docker keeps of a container, as far as the helper reads them.
+fn write_container(folder: &Path, name: &str, driver: &str) {
+    fs::create_dir_all(folder).unwrap();
+    let config = json!({
+        "Name": format!("/{name}"), "Created": "2026-12-01T10:00:00.5Z",
+        "Config": {"Image": "img:1", "Labels": {}}
+    });
+    let host = json!({"LogConfig": {"Type": driver, "Config": {}}});
+    fs::write(folder.join("hostconfig.json"), host.to_string()).unwrap();
+    fs::write(folder.join("config.v2.json"), config.to_string()).unwrap();
+}
+
 /// A helper with no policy, a Docker folder holding container [`NOT_READ_ID`] (`shop-seq`),
 /// and Vector's state folder, for the not-read tests (#2101).
 fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
@@ -2470,11 +2485,13 @@ fn not_read_helper(name: &str) -> (PathBuf, Shared, NotReadHelper) {
     );
     let folder = dir.join("docker").join("containers").join(NOT_READ_ID);
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("config.v2.json"), r#"{"Name": "/shop-seq"}"#).unwrap();
+    write_container(&folder, "shop-seq", "json-file");
     // Vector's state folder, which the package makes.
     fs::create_dir_all(dir.join("hsm-vector")).unwrap();
     let mut helper = Helper::new(applier, deleter, settings);
-    helper.containers.docker_root = dir.join("docker");
+    helper.containers.folder = dir.join("docker").join("containers");
+    helper.containers.daemon_file = dir.join("daemon.json");
+    helper.containers.owners = vec![0, me];
     (dir, world, helper)
 }
 
@@ -2499,9 +2516,8 @@ fn not_read_pass(
 }
 
 /// #2101: a pass reads what Vector failed to read since the last one. A source whose read errors
-/// grow by 10 or more turns `error`, is named in `problems` and in `notRead`; a container whose
-/// timestamp errors loop is held, named by its name from Docker's folder, and its source shows
-/// it, not the loop's errors. A Vector that does not answer measures nothing.
+/// grow by 10 or more turns `error`, is named in `problems` and in `notRead`. A Vector that does
+/// not answer measures nothing.
 #[test]
 fn a_pass_names_what_vector_does_not_read() {
     use hsm_linux_probe_logs::status::SourceState;
@@ -2539,14 +2555,10 @@ fn a_pass_names_what_vector_does_not_read() {
         .find(|entry| entry.source == "src-containers")
         .unwrap()
         .clone();
-    assert_eq!(
-        container.container.as_deref(),
-        Some("shop-seq (5d20c97e41ab)")
-    );
     assert!(
-        container.detail.starts_with(
-            "container shop-seq (5d20c97e41ab) is not read: Docker cannot read its log"
-        ),
+        container
+            .detail
+            .starts_with("Vector reported 1980 read errors for it"),
         "{}",
         container.detail
     );
@@ -2572,23 +2584,15 @@ fn a_pass_names_what_vector_does_not_read() {
         "{:#?}",
         status.problems
     );
-    assert!(
-        dir.join("hsm-vector")
-            .join("unread-containers.json")
-            .is_file(),
-        "the hold is kept for a restart"
-    );
-
-    // No new errors for longer than the probe's period: the source is read again, the held
-    // container stays named.
+    // No new errors for longer than the probe's period: the source is read again.
     let status = pass(200, Some(reading(15.0, 2080.0)));
-    assert_eq!(status.not_read, vec![container.clone()], "{status:#?}");
+    assert!(status.not_read.is_empty(), "{status:#?}");
     assert_eq!(status.sources.get("src-app").and_then(|s| s.state), None);
 
-    // Vector does not answer: nothing is measured, the hold is still named.
+    // Vector does not answer: nothing is measured.
     world.borrow_mut().active = false;
     let status = pass(230, Some(reading(50.0, 9000.0)));
-    assert_eq!(status.not_read, vec![container], "{status:#?}");
+    assert!(status.not_read.is_empty(), "{status:#?}");
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -3808,9 +3812,10 @@ impl Host {
         status
     }
 
-    fn stamp_of_convention(&self) -> String {
+    /// The last transform of the convention's source, which drops what it leaves out.
+    fn convention(&self) -> String {
         let text = self.config("source-containers.json").unwrap();
-        serde_json::from_str::<Value>(&text).unwrap()["transforms"]["stamp-containers"]["source"]
+        serde_json::from_str::<Value>(&text).unwrap()["transforms"]["src-containers"]["source"]
             .as_str()
             .unwrap()
             .to_string()
@@ -3857,11 +3862,10 @@ fn a_convention_leaves_out_what_its_products_applied_module_source_reads() {
 
     assert!(host.config("source-container-api.json").is_some());
     assert!(
-        host.stamp_of_convention().starts_with(
-            "if includes([\"app-api\"], replace(string(.container_name) ?? \"\", r'^/', \"\")) { abort }\n"
-        ),
+        host.convention()
+            .contains("\nif hsm_c == \"app-api\" { abort }\n"),
         "{}",
-        host.stamp_of_convention()
+        host.convention()
     );
 }
 
@@ -3882,7 +3886,7 @@ fn a_module_source_the_policy_refuses_leaves_its_container_to_the_convention() {
     );
 
     assert_eq!(host.config("source-container-api.json"), None);
-    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+    assert!(!host.convention().contains("hsm_c =="));
 }
 
 /// The same when Vector refuses the module's file: the helper applies again without the
@@ -3896,7 +3900,7 @@ fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
     host.step(&mut in_effect, &refused);
 
     assert_eq!(host.config("source-container-api.json"), None);
-    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+    assert!(!host.convention().contains("hsm_c =="));
     let validations = *host.validations.borrow();
     host.step(&mut in_effect, &refused);
     assert_eq!(
@@ -3904,7 +3908,7 @@ fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
         validations,
         "the same configuration again is not applied again"
     );
-    assert_eq!(host.stamp_of_convention(), ".kind = \"c\"");
+    assert!(!host.convention().contains("hsm_c =="));
 
     // A version Vector takes divides the containers again.
     let mut fixed = module_containers(".kind = \"api\"", &["app-api"]);
@@ -3912,19 +3916,72 @@ fn a_module_source_vector_refuses_leaves_its_container_to_the_convention() {
     host.step(&mut in_effect, &configuration("v2", fixed));
     assert!(host.config("source-container-api.json").is_some());
     assert!(host
-        .stamp_of_convention()
-        .starts_with("if includes([\"app-api\"]"));
+        .convention()
+        .contains("if hsm_c == \"app-api\" { abort }"));
+}
+
+/// #2208: while a new version of a container source is refused, the one in effect goes on with the
+/// containers of now; the read positions of a container go when Docker deleted it.
+#[test]
+fn a_kept_source_reads_a_container_made_again_and_the_deleted_ones_positions_go() {
+    let mut host = Host::new();
+    host.policy = containers_policy();
+    let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
+    let (old, new) = ("1".repeat(64), "2".repeat(64));
+    let with = |id: &str, vrl: &str| {
+        let mut files = module_containers(vrl, &["app-api"]);
+        files[1].spec["sources"]["src-container-api"]["found"] = json!([{
+            "id": id, "name": "app-api", "created": "2026-12-01T10:00:00.5Z", "image": "img:1",
+            "labels": {}, "rotated": 0, "compressed": false, "sinceMs": 5
+        }]);
+        files[1].version = vrl.into();
+        files
+    };
+    let data = host.applier.layout.data_dir();
+    let folder = |id: &str| data.join(format!("src-container-api__files_{}", &id[..12]));
+    let (old_folder, new_folder) = (folder(&old), folder(&new));
+    host.applier.containers.present = Some([old[..12].to_string()].into());
+    host.step(&mut in_effect, &configuration("v1", with(&old, ".a = 1")));
+    let text = |host: &Host| host.config("source-container-api.json").unwrap();
+    assert!(text(&host).contains(&old));
+    fs::create_dir_all(&old_folder).unwrap();
+    fs::create_dir_all(&new_folder).unwrap();
+
+    let refused = configuration("v2", with(&new, ".x = \"INVALID\""));
+    let kept = with(&new, ".a = 1")[1].spec.clone();
+    let name = "source-container-api.json".to_string();
+    host.applier.containers.refreshed = [(name, kept)].into();
+    host.applier.containers.present = Some([new[..12].to_string()].into());
+    host.step(&mut in_effect, &refused);
+    let now = text(&host);
+    assert!(now.contains(&new) && !now.contains(&old), "{now}");
+    assert!(now.contains(".a = 1"), "{now}");
+    assert!(!old_folder.exists() && new_folder.exists());
+    let specs = host.applier.applied_specs();
+    let spec = &specs["source-container-api.json"];
+    assert_eq!(spec["sources"]["src-container-api"]["found"][0]["id"], new);
+    // Not due for the same containers again.
+    assert!(!host.applier.containers.due());
+}
+
+/// What a container source leaves out, as rendered: the line that drops it, if there is one.
+fn drops(text: &str) -> String {
+    let file: Value = serde_json::from_str(text).unwrap();
+    let transforms = file["transforms"].as_object();
+    transforms
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, transform)| transform["source"].as_str())
+        .flat_map(str::lines)
+        .filter(|line| line.starts_with("if hsm_c == ") || line.starts_with("if starts_with(hsm_c"))
+        .collect()
 }
 
 /// Where each container source of the files in effect leaves something out, as rendered.
 fn left_out(host: &Host) -> Vec<String> {
     let mut found = Vec::new();
     for name in host.config_names() {
-        let file: Value = serde_json::from_str(&host.config(&name).unwrap()).unwrap();
-        let text = file.to_string();
-        if name != "00-base.json"
-            && (text.contains("exclude_containers") || text.contains("if includes("))
-        {
+        if !drops(&host.config(&name).unwrap()).is_empty() {
             found.push(name);
         }
     }
@@ -3990,12 +4047,10 @@ fn a_product_whose_new_version_is_refused_reads_twice_and_says_so() {
     }
 }
 
-/// Leaving names out never makes a source's file refused. Here the convention is read by a
-/// filter, not a remap, so an exact name has nowhere to be dropped: the file with it is refused,
-/// so everything is applied as sent, read twice and said, and not applied again at every pass
-/// (finding 16).
+/// The source itself drops what it leaves out, so it does so whatever reads it: here a filter, not
+/// a remap (finding 16).
 #[test]
-fn a_source_whose_file_the_claims_would_make_refused_reads_twice_instead() {
+fn a_source_that_a_filter_reads_leaves_names_out_too() {
     let mut host = Host::new();
     host.policy = containers_policy();
     let mut in_effect = hsm_linux_probe_logs::configure::InEffect::default();
@@ -4007,7 +4062,8 @@ fn a_source_whose_file_the_claims_would_make_refused_reads_twice_instead() {
 
     assert!(host.config("source-containers.json").is_some());
     assert!(host.config("source-container-api.json").is_some());
-    assert_eq!(in_effect.claims.read_twice.len(), 2);
+    assert_eq!(left_out(&host), ["source-containers.json"]);
+    assert!(in_effect.claims.read_twice.is_empty());
     assert!(in_effect.applied.as_ref().unwrap().2.complete());
     let validations = *host.validations.borrow();
     host.step(&mut in_effect, &sent);
@@ -4244,19 +4300,11 @@ fn a_container_source_vector_refuses_takes_nothing_from_another_product() {
 
     host.step_with(&mut in_effect, &own(".x = \"INVALID\"", "v1"), Some(&shop));
     assert_eq!(host.config("source-admin.json"), None);
-    assert!(
-        !of_shop(&host).contains("exclude_containers"),
-        "{}",
-        of_shop(&host)
-    );
+    assert!(drops(&of_shop(&host)).is_empty(), "{}", of_shop(&host));
 
     host.step_with(&mut in_effect, &own(".kind = \"a\"", "v2"), Some(&shop));
     assert!(host.config("source-admin.json").is_some());
-    assert!(
-        of_shop(&host).contains("exclude_containers"),
-        "{}",
-        of_shop(&host)
-    );
+    assert!(!drops(&of_shop(&host)).is_empty(), "{}", of_shop(&host));
 }
 
 /// After a restart a broken new product makes the set apply in steps, without every other
@@ -4879,57 +4927,6 @@ fn a_product_goes_back_to_what_ran_last_not_to_what_the_agent_found_at_its_start
     assert_eq!(found, "applied ?", "its version is not known");
 }
 
-/// Finding 18: a container held for its source's read errors is remembered for hours, its source
-/// may be gone meanwhile. The source then has no state, so it takes no place among the 100.
-#[test]
-#[ignore = "needs root: a root-owned policy; CI: the probe-linux job's root step"]
-fn a_source_that_is_gone_has_no_state_though_its_container_is_held() {
-    let (dir, world, mut helper) = not_read_helper("gone-hold");
-    let start = std::time::Instant::now();
-    let write = |files: Vec<ConfigFile>| {
-        let path = dir.join("host-configuration.json");
-        let _ = fs::remove_file(&path);
-        fs::write(
-            &path,
-            serde_json::to_string(&configuration("v1", files)).unwrap(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    };
-    fs::write(
-        &helper.settings.policy,
-        r#"{"sinkHosts": ["logs.example.com"], "containers": ["app-"]}"#,
-    )
-    .unwrap();
-    let mut files = module_containers(".x = 1", &["app-api"]);
-    write(files.clone());
-    let errors = |count: f64| {
-        let key = read_key("src-container-api", "parser_failed", Some(NOT_READ_ID));
-        Some(ReadErrors(BTreeMap::from([(key, count)])))
-    };
-    not_read_pass(&mut helper, &world, start, 0, errors(0.0));
-    let status = not_read_pass(&mut helper, &world, start, 30, errors(2000.0));
-    assert_eq!(status.not_read.len(), 1, "{status:#?}");
-    assert!(status.sources.contains_key("src-container-api"));
-
-    files.remove(1);
-    files[1].spec = pipeline(&["stamp-containers"]);
-    files[0].version = "r2".into();
-    files[0].spec["sources"]["src-containers"]
-        .as_object_mut()
-        .unwrap()
-        .remove("leaveOut");
-    files[1].version = "r2".into();
-    write(files);
-    let status = not_read_pass(&mut helper, &world, start, 60, errors(2000.0));
-    assert!(status.sources.contains_key("src-containers"), "{status:#?}");
-    assert!(
-        !status.sources.contains_key("src-container-api"),
-        "{status:#?}"
-    );
-    assert!(status.not_read.is_empty());
-}
-
 /// A small deterministic generator (xorshift).
 struct Random(u64);
 
@@ -5112,7 +5109,7 @@ fn random_product(random: &mut Random, tag: Option<&str>, version: usize) -> Hos
 struct InEffectSource {
     id: String,
     sent: Value,
-    excluded: Vec<String>,
+    drops: String,
     stamp: String,
     shipped: bool,
 }
@@ -5145,13 +5142,17 @@ impl InEffectSource {
 
     /// What Vector reads of it.
     fn reads(&self, name: &str, blue: bool) -> bool {
-        let guard = self
-            .stamp
-            .lines()
-            .find(|line| line.starts_with("if includes([\"app-"));
-        self.wants(name, blue)
-            && !self.excluded.iter().any(|x| name.starts_with(x.as_str()))
-            && !guard.is_some_and(|guard| guard.contains(&format!("\"{name}\"")))
+        let mut tests = self
+            .drops
+            .trim_start_matches("if ")
+            .trim_end_matches(" { abort }")
+            .split(" || ");
+        let dropped = tests.any(|test| {
+            let of = |start: &str, end: &str| test.strip_prefix(start)?.strip_suffix(end);
+            of("hsm_c == \"", "\"").is_some_and(|x| x == name)
+                || of("starts_with(hsm_c, \"", "\")").is_some_and(|x| name.starts_with(x))
+        });
+        self.wants(name, blue) && !dropped
     }
 }
 
@@ -5182,23 +5183,18 @@ fn sources_in_effect(host: &Host, sent: &BTreeMap<(String, String), Value>) -> V
     {
         let spec = &sent[&(name.clone(), version_of_text(&file.to_string()))];
         for (id, source) in file["sources"].as_object().unwrap() {
+            assert_eq!(source["type"], "file");
+            let id = hsm_linux_probe_logs::topology::configured_source(id).to_string();
             let (stamp, remap) = file["transforms"]
                 .as_object()
                 .unwrap()
                 .iter()
-                .next()
+                .find(|(name, _)| name.contains("stamp"))
                 .unwrap();
-            let excluded = source["exclude_containers"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
             found.push(InEffectSource {
-                id: id.clone(),
-                sent: spec["sources"][id].clone(),
-                excluded: excluded
-                    .iter()
-                    .map(|x| x.as_str().unwrap().to_string())
-                    .collect(),
+                sent: spec["sources"][&id].clone(),
+                drops: drops(&file.to_string()),
+                id,
                 stamp: remap["source"].as_str().unwrap().to_string(),
                 shipped: shipped.contains(stamp),
             });
