@@ -456,8 +456,8 @@ of `includeContainers`) and `leaveOut` (at most 256 names in all, each entry a s
 least one valid name): both are read by the claims (below) and rendered as nothing of their own.
 `leftOut` (`{container: {name, prefix}, to: "<source id>"}`, at most 256 exact names) and `found`
 (since 0.19.0, the containers read, below) are the helper's own; the server never sends them, and
-what it did send there is replaced; an id ending in `__files`, `__parse`, `__parts`, `__line`, `__lines`
-or `__records` is refused (the rendering makes those); `auth` is `basic {user, password}` or `bearer {token}`, each
+what it did send there is replaced; an id ending in `__files`, `__parse`, `__parts`, `__line`, `__lines`,
+`__records` or `__files_<12 hex digits>` is refused (the rendering makes those); `auth` is `basic {user, password}` or `bearer {token}`, each
 exactly `SECRET[store.<key>]`; `SECRET[` and `{{` appear nowhere else; headers are 1–64 of
 `[A-Za-z0-9-]` and not `Host`, `Authorization`, `Proxy-Authorization`, `Connection`,
 `Content-Length/Type/Encoding`, `Transfer-Encoding`; the URI is `https://host[:port][/path?query]`
