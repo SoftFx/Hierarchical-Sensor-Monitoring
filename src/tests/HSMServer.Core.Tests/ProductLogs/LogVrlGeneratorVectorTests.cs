@@ -464,6 +464,11 @@ namespace HSMServer.Core.Tests.ProductLogs
                 ["tests"] = new JsonArray([.. tests]),
             };
 
+            RunConfig(config, secrets);
+        }
+
+        private static void RunConfig(JsonObject config, JsonObject secrets = null)
+        {
             var folder = Path.Combine(Path.GetTempPath(), "hsm-vrl-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
 
@@ -485,6 +490,33 @@ namespace HSMServer.Core.Tests.ProductLogs
             {
                 Directory.Delete(folder, recursive: true);
             }
+        }
+
+
+        // The built-in template of the agents' own logs: both line formats, and a line of neither stays as it is.
+        [VectorFact]
+        public void TheAgentTemplatesParsing_TakesTimeAndLevel_OfBothAgents()
+        {
+            var parsing = Assert.Single(ProductLogsService.AgentTemplate().Parsings);
+            JsonObject Agent(string name, string message, params string[] conditions) =>
+                TestAt("p", name, new JsonObject { ["message"] = message }, "p", conditions);
+
+            var config = new JsonObject
+            {
+                ["timezone"] = "Europe/Riga",
+                ["sources"] = new JsonObject { ["in"] = new JsonObject { ["type"] = "demo_logs", ["format"] = "shuffle", ["lines"] = new JsonArray("x") } },
+                ["transforms"] = new JsonObject
+                {
+                    ["p"] = new JsonObject { ["type"] = "remap", ["inputs"] = new JsonArray("in"), ["source"] = parsing.Vrl },
+                },
+                ["sinks"] = new JsonObject { ["out"] = new JsonObject { ["type"] = "blackhole", ["inputs"] = new JsonArray("p") } },
+                ["tests"] = new JsonArray(
+                    Agent("Linux", "2026-12-20 10:00:00|WARN| two\nlines", ".level == \"warn\"", ".message == \"two\\nlines\"", ".timestamp == t'2026-12-20T10:00:00Z'"),
+                    Agent("Windows", "2026-12-20 10:00:00 [ERROR] a [b] c", ".level == \"error\"", ".message == \"a [b] c\"", ".timestamp == t'2026-12-20T08:00:00Z'"),
+                    Agent("neither", "no time here", "!exists(.level)", ".message == \"no time here\"")),
+            };
+
+            RunConfig(config);
         }
 
 

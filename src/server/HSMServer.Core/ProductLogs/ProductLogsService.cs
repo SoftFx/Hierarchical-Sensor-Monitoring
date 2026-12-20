@@ -224,6 +224,7 @@ namespace HSMServer.Core.ProductLogs
             _store = store ?? new UnconfiguredLogStore();
 
             Load();
+            CreateAgentTemplate();
 
             _cache.ChangeProductEvent += ChangeProductHandler;
         }
@@ -896,15 +897,26 @@ namespace HSMServer.Core.ProductLogs
                         ? $"The log folder is taken; {declaredKinds.Count - takenKinds.Count} of its {declaredKinds.Count} declared kinds are refused and not stored: {refusedKinds}"
                         : null;
 
+                // The first report of the product's agent decides whether the product takes the agent's template: also one
+                // a server before 3.46.26 already stored.
+                var decides = module == AgentModuleName && !current.AgentTemplateDecided;
+                var same = index >= 0 && rows[index] == next;
+
                 // The same report again changes nothing (a collector reports at every start); the answer is the same.
-                if (index >= 0 && rows[index] == next)
+                if (same && !decides)
                     return partial;
 
                 var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : DescribeReported(rows[index]), DescribeReported(next));
 
+                if (decides)
+                    nextModel = nextModel with { AgentTemplateDecided = true };
+
                 // A failure of the database is the server's own: thrown, so that the collector sends the report again.
-                if (Save(product, nextModel, initiator, [change]) is { } failure)
+                if (Save(product, nextModel, initiator, same ? [] : [change]) is { } failure)
                     throw new InvalidOperationException(failure);
+
+                if (decides && TakesAgentTemplate(current))
+                    GiveAgentTemplate(product);
 
                 SourcesChanged?.Invoke(productId);
                 return partial;
@@ -1496,11 +1508,7 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Ok(_globalMasking);
 
-                var saved = TryWrite(() => _database.PutLogSettings(new LogSettingsEntity
-                {
-                    MaskingRules = [.. rules.Select(ProductLogsEntityMapper.ToEntity)],
-                    Revision = _globalMaskingRevision + 1,
-                }), "The masking rules of all types could not be saved");
+                var saved = TryWrite(() => _database.PutLogSettings(LogSettings(rules, _globalMaskingRevision + 1, _agentTemplateCreated)), "The masking rules of all types could not be saved");
 
                 if (!saved)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict("The masking rules could not be saved: the database refused the change.");
@@ -1763,6 +1771,7 @@ namespace HSMServer.Core.ProductLogs
                 {
                     _globalMasking = [.. (settings.MaskingRules ?? []).Where(r => r is not null).Select(ProductLogsEntityMapper.FromEntity)];
                     _globalMaskingRevision = settings.Revision;
+                    _agentTemplateCreated = settings.AgentTemplateCreated;
                 }
             }
             catch (Exception ex)

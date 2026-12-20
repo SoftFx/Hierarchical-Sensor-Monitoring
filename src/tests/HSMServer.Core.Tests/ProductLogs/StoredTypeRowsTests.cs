@@ -77,7 +77,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             {
                 // The rows hold nothing up: they are no part of the model, the unreadable ones included.
                 Assert.Empty(model.UnreadableRows);
-                Assert.Equal(["gateway", "spare"], model.GetProductTypes().Select(t => t.Name).Order());
+                Assert.Equal(["gateway", "spare"], model.GetProductTypes().Where(t => t.Name != ProductLogsService.AgentTemplateName).Select(t => t.Name).Order());
 
                 // Saved.
                 Assert.True(model.UpdateTypeDescription("gateway", "changed", Admin).Success);
@@ -95,7 +95,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             WithModel(model =>
             {
                 Assert.Empty(model.UnreadableRows);
-                Assert.Equal(["renamed", "spare"], model.GetProductTypes().Select(t => t.Name).Order());
+                Assert.Equal(["renamed", "spare"], model.GetProductTypes().Where(t => t.Name != ProductLogsService.AgentTemplateName).Select(t => t.Name).Order());
                 Assert.True(model.CreateType("gateway", null, Admin).Success);
             });
             AssertRowsAsStored();

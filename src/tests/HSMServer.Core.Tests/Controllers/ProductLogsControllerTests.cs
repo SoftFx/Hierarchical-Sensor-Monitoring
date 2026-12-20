@@ -77,6 +77,7 @@ namespace HSMServer.Core.Tests.Controllers
         {
             _journal.Setup(j => j.AddRecord(It.IsAny<JournalRecordModel>())).Callback<JournalRecordModel>(_records.Enqueue);
             _model = new ProductLogsService(_databaseCoreManager.DatabaseCore, _valuesCache, _journal.Object, new UnconfiguredLogStore());
+            _records.Clear(); // the first server of a database journals the built-in template
             _hosts = new HostLogConfigurationService(_model, _valuesCache, LogStoreOptions.Off, new MemorySecrets());
 
             _users.Setup(u => u[TokenOwnerId]).Returns(new User("token-admin") { Id = TokenOwnerId, IsAdmin = true });

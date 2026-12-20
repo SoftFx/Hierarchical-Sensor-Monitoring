@@ -51,6 +51,12 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<LogModuleSinceEntity> DefaultContainersSince { get; set; }
 
+        // The product's agent has reported its own log folder once, and whether the product takes the agent's template was
+        // decided then (server 3.46.26). Not written while false, so a row without it is stored byte for byte as before; a
+        // server before it ignores the field and drops it on its next write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AgentTemplateDecided { get; set; }
+
         public long Revision { get; set; }
 
 
@@ -366,6 +372,10 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         public List<LogMaskingRuleEntity> MaskingRules { get; set; } = [];
 
         public long Revision { get; set; }
+
+        // The template of the agents' own logs was created once (server 3.46.26): not again when an administrator deletes it.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AgentTemplateCreated { get; set; }
     }
 
 

@@ -556,6 +556,8 @@ namespace HSMServer.Core.Tests.ProductLogs
             _databaseCoreManager.DatabaseCore.PutFolderLogTenant(new FolderLogTenantEntity { FolderId = folder, Tenant = "not a tenant" });
 
             var service = CreateService();
+            // The first server of a database creates the built-in template, and journals it.
+            _records.Clear();
 
             Assert.Contains(key, service.UnreadableRows);
             Assert.True(service.IsRowUnreadable(key));
@@ -920,6 +922,8 @@ namespace HSMServer.Core.Tests.ProductLogs
         public async Task Changes_AreJournaled_AsProductLogs_AndTheProductRowIsUntouched()
         {
             var service = CreateService();
+            // The first server of a database creates the built-in template, and journals it.
+            _records.Clear();
             var a = await AddProductAsync();
             var productRow = JsonSerializer.Serialize(_databaseCoreManager.DatabaseCore.GetProduct(a.Id.ToString()));
 
