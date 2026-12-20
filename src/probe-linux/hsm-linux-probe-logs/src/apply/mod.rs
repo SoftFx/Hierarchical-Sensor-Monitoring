@@ -282,6 +282,9 @@ pub enum FileOutcome {
     RemovalRefused { version: String, reason: String },
 }
 
+/// How the refusal of a file pruned of every component starts, before the notes of what it lost.
+const LEFT_TO_RUN: &str = "nothing of it is left to run: ";
+
 impl FileOutcome {
     /// Refused only because the computer's own log is not allowed on this host.
     pub fn waits_for_system_log(&self) -> bool {
@@ -830,7 +833,7 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
                 let text = if pruned.emptied.contains(name) {
                     // Nothing of it can run: it goes like a file no longer sent.
                     let why = notes.map(|notes| notes.join("; ")).unwrap_or_default();
-                    emptied.insert(name.clone(), format!("nothing of it is left to run: {why}"));
+                    emptied.insert(name.clone(), format!("{LEFT_TO_RUN}{why}"));
                     Err(String::new())
                 } else {
                     if let Some(notes) = notes {
@@ -1274,21 +1277,67 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
             .pruned
             .retain(|name, _| matches!(report.files.get(name), Some(FileOutcome::Applied { .. })));
         // Nor what reads the computer's own log where that is not allowed: no fault of the pipeline.
+        let mut unread = Vec::new();
+        let mut waiting_ids = BTreeSet::new();
+        let mut waiting = None;
         for file in &desired.files {
-            if report
+            if let Some(outcome) = report
                 .files
                 .get(&file.name)
-                .is_some_and(FileOutcome::waits_for_system_log)
+                .filter(|outcome| outcome.waits_for_system_log())
             {
+                if let FileOutcome::Refused { reason, .. } = outcome {
+                    waiting.get_or_insert_with(|| reason.clone());
+                }
                 for id in file.spec["transforms"].as_object().into_iter().flatten() {
-                    let unread = prune::no_longer_reads(id.0);
-                    for notes in report.pruned.values_mut() {
-                        notes.retain(|note| !note.ends_with(&unread));
-                    }
+                    unread.push(prune::no_longer_reads(id.0));
+                    waiting_ids.insert(id.0.clone());
                 }
             }
         }
+        for notes in report.pruned.values_mut() {
+            notes.retain(|note| !unread.iter().any(|end| note.ends_with(end.as_str())));
+        }
         report.pruned.retain(|_, notes| !notes.is_empty());
+        // A file left with nothing to run only because the computer's own log waits (what it read
+        // from other files was only that) waits with it: the same reason, no failed apply.
+        if let Some(waiting) = waiting {
+            for file in &desired.files {
+                let Some(FileOutcome::Refused { reason, .. }) = report.files.get_mut(&file.name)
+                else {
+                    continue;
+                };
+                let Some(why) = reason.strip_prefix(LEFT_TO_RUN) else {
+                    continue;
+                };
+                // Its own components: what it lost of them follows from what it lost outside.
+                let own: Vec<&String> = ["sources", "transforms", "sinks"]
+                    .iter()
+                    .filter_map(|kind| file.spec[*kind].as_object())
+                    .flat_map(|components| components.keys())
+                    .collect();
+                let is_own = |input: &str| {
+                    own.iter().any(|id| {
+                        input == id.as_str()
+                            || input
+                                .strip_prefix(id.as_str())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                    })
+                };
+                let outside: Vec<&str> = why
+                    .split("; ")
+                    .filter_map(|note| {
+                        note.strip_suffix("' (not in effect)")
+                            .and_then(|note| note.split_once("' no longer reads '"))
+                            .map(|(_, input)| input)
+                    })
+                    .filter(|input| !is_own(input))
+                    .collect();
+                if !outside.is_empty() && outside.iter().all(|input| waiting_ids.contains(*input)) {
+                    *reason = waiting.clone();
+                }
+            }
+        }
         for name in disallowed.keys() {
             report
                 .files

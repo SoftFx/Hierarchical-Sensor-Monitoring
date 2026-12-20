@@ -92,6 +92,10 @@ namespace HSMServer.Core.Tests.ProductLogs
             var system = SystemLog(logs, hosts, product);
             Assert.Equal(ModuleLogState.Problem, system.State);
             Assert.Equal("web-1: Needs Linux agent 0.21.0 or later: the agent on this computer is older.", system.Text);
+
+            // Another host's newer agent takes the newest configuration with the same key: web-1 still needs the newer agent.
+            Assert.Equal(HostConfigurationAnswerStatus.Ok, hosts.Serve(key.Id.ToString(), "10.0.0.2", HostPlatform.Linux, "0.21.0").Status);
+            Assert.Equal(ModuleLogState.Problem, SystemLog(logs, hosts, product).State);
         }
 
         // On Windows the computer's log reads System and Application. Vector reads an Event Log channel with one source only:

@@ -953,6 +953,46 @@ fn a_system_log_not_allowed_yet_is_no_failed_apply() {
     );
 }
 
+/// The computer's own log the only source (a template of it alone, the convention switched off):
+/// not allowed yet, the pipeline has nothing left to run, and that waits with it, no failed apply.
+#[test]
+fn a_pipeline_that_reads_only_the_waiting_system_log_waits_too() {
+    let mut host = Host::new();
+    let mut system = source("sys", ".a = 1");
+    system["sources"]["src-sys"] = json!({"type": "journald", "wholeJournal": true});
+    let wanted = configuration(
+        "v1",
+        vec![
+            file("system.json", "r1", system),
+            file("pipeline.json", "r1", pipeline(&["stamp-sys"])),
+        ],
+    );
+    let report = host.apply(&wanted);
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(hsm_linux_probe_logs::report::problem_of(&report), None);
+    assert!(
+        report.files["pipeline.json"].waits_for_system_log(),
+        "{report:#?}"
+    );
+
+    // A pipeline emptied for another reason too stays a failed apply.
+    let wanted = configuration(
+        "v2",
+        vec![
+            file("system.json", "r1", {
+                let mut spec = source("sys", ".a = 1");
+                spec["sources"]["src-sys"] = json!({"type": "journald", "wholeJournal": true});
+                spec
+            }),
+            file("b.json", "r1", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-sys", "stamp-b"])),
+        ],
+    );
+    let report = host.apply(&wanted);
+    assert!(!report.complete(), "{report:#?}");
+    assert!(!report.files["pipeline.json"].waits_for_system_log());
+}
+
 /// One source outside the policy: it is refused, the pipeline stops reading it and ships the
 /// other one, and the report says what was taken out.
 #[test]

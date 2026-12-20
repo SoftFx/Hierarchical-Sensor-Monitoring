@@ -571,8 +571,10 @@ namespace HSMServer.Core.ProductLogs.Host
                 else if (!newest.IsVersion(host.Version))
                 {
                     // On the configuration of an older agent, unless a newer one took it a moment ago, before the module was added.
+                    // Only a delivery of the version this host runs tells: a delivery names no host, and another host's agent
+                    // taking the newest configuration says nothing of this one.
                     var isOld = composition.IsVersion(host.Version) &&
-                        !hosts.Deliveries.Any(d => newest.IsVersion(d.Version) || d.Version == host.Version && HostConfiguration.TakesSystemLog(platform, d.AgentVersion));
+                        !hosts.Deliveries.Any(d => d.Version == host.Version && HostConfiguration.TakesSystemLog(platform, d.AgentVersion));
 
                     Say(isOld ? ModuleLogState.Problem : ModuleLogState.Waiting,
                         isOld ? $"Needs {platform} agent {HostConfiguration.SystemLogSince(platform)} or later: the agent on this computer is older." : "The host has not taken the configuration yet.");
