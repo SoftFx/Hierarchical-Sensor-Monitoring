@@ -1,5 +1,5 @@
 {
-  "version": "4c459d29c962c4b8",
+  "version": "591f770715a00f5a",
   "files": [
     {
       "name": "pipeline.json",
@@ -175,7 +175,7 @@
     },
     {
       "name": "source-system-system-system-d099084f.json",
-      "version": "b99f6e5e324afc5e",
+      "version": "6042e6ec9d66b688",
       "spec": {
         "sources": {
           "src-system-system-system-d099084f": {
@@ -183,7 +183,8 @@
             "channels": [
               "System",
               "Application"
-            ]
+            ],
+            "systemLog": true
           }
         },
         "transforms": {

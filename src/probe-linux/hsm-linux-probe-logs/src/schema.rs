@@ -294,6 +294,10 @@ pub struct WindowsEventLogSourceSpec {
     pub channels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_query: Option<String>,
+    /// The computer's own log: the two channels whole, only where the policy says so
+    /// ([`Policy::check_system_log_channels`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_log: bool,
 }
 
 /// What a Linux agent takes, exactly as it always did: the serde types each platform parses with,
@@ -1404,13 +1408,13 @@ fn check_event_log(
     if let Some(query) = &events.event_query {
         platform::check_event_query(query).map_err(|error| format!("{what}: {error}"))?;
     }
-    // The computer's own log: the two channels whole.
-    if events.event_query.is_none()
-        && seen.len() == SYSTEM_LOG_CHANNELS.len()
-        && SYSTEM_LOG_CHANNELS
-            .iter()
-            .all(|channel| seen.contains(&channel.to_ascii_lowercase()))
-    {
+    if events.system_log {
+        if events.event_query.is_some() || events.channels != SYSTEM_LOG_CHANNELS {
+            return Err(format!(
+                "{what}: systemLog is the channels {} whole",
+                SYSTEM_LOG_CHANNELS.join(" and ")
+            ));
+        }
         return policy
             .check_system_log_channels()
             .map_err(|error| format!("{what}: {error}"));
@@ -2869,5 +2873,29 @@ mod tests {
         check_rendered(&text, &policy()).unwrap();
         spec["sources"]["ctr"]["startPattern"] = json!(r"^(\d{4}-");
         assert!(render(&spec, &policy()).is_err());
+    }
+
+    /// The server's mark tells the computer's own log from an administrator's source of the same
+    /// channels: only the first one's refusal is a permission waited for.
+    #[test]
+    fn only_the_marked_event_log_source_waits_for_the_system_log() {
+        let policy =
+            Policy::parse_for("{}", Platform::windows(r"C:\ProgramData").unwrap()).unwrap();
+        let refusal = |system_log: bool, channels: &[&str]| {
+            let events = WindowsEventLogSourceSpec {
+                channels: channels.iter().map(|c| c.to_string()).collect(),
+                event_query: None,
+                system_log,
+            };
+            check_event_log("source 'src-x'", &events, &policy).unwrap_err()
+        };
+        let both = ["System", "Application"];
+        assert!(crate::policy::is_system_log_not_allowed(&refusal(
+            true, &both
+        )));
+        assert!(!crate::policy::is_system_log_not_allowed(&refusal(
+            false, &both
+        )));
+        assert!(refusal(true, &["System", "Security"]).contains("systemLog is the channels"));
     }
 }

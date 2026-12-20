@@ -585,8 +585,11 @@ namespace HSMServer.Core.ProductLogs.Host
                     return null;
 
                 case "windows_event_log":
-                    if (Unknown(source, "type", "channels", "eventQuery") is { } unknownEvents)
+                    if (Unknown(source, "type", "channels", "eventQuery", "systemLog") is { } unknownEvents)
                         return $"{what}: unknown field '{unknownEvents}'";
+
+                    if (NotBoolean(source, "systemLog"))
+                        return $"{what}: systemLog is not a boolean";
 
                     var channels = Strings(source, "channels");
 

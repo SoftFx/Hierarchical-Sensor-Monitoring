@@ -680,6 +680,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
             if (platform == HostPlatform.Windows)
             {
+                // Tells the agent this source from an administrator's own one with the same channels: its refusal is no fault.
+                spec["sources"]![componentId]!["systemLog"] = true;
                 own = $"(string(.provider_name) ?? \"\") == {LogVrlGenerator.Str(WindowsAgentProvider)}";
                 // 0 and 4 are information, 5 verbose.
                 level = "hsm_n = to_int(.level_value) ?? 4\n" +

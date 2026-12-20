@@ -491,8 +491,11 @@ export function initTemplatesPage(data: PageData): void {
             }
 
             // Another place drops what the module read until now: said before, as a removal is.
-            if (!docker && !module.docker && !module.systemLog && systemLog && module.sources.length > 0 && !isNew
-                && !window.confirm(`Read the system log instead? The module ${module.name} loses its ${module.sources.length === 1 ? 'source' : 'sources'} ${module.sources.map(s => s.name).join(', ')}.`))
+            const lost = isNew || !systemLog ? null
+                : module.docker ? (module.sources.some(s => s.startPattern || s.vrl) ? 'its parsing' : null)
+                : module.sources.length > 0 ? `its ${module.sources.length === 1 ? 'source' : 'sources'} ${module.sources.map(s => s.name).join(', ')}` : null;
+
+            if (lost && !window.confirm(`Read the system log instead? The module ${module.name} loses ${lost}.`))
                 return;
 
             if (removing && !window.confirm(`Remove the source ${source.name} of the module ${module.name}?`))
