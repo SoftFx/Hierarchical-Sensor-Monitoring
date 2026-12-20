@@ -480,6 +480,41 @@ pub fn pattern_folder(pattern: &str, flavor: PathFlavor) -> &str {
     }
 }
 
+/// May the glob `pattern` match a file in `folder` or below it? Part by part: a part with a wildcard
+/// is compared by the text before its first and after its last one only, so the answer errs to yes.
+pub fn may_reach(pattern: &str, folder: &Path, flavor: PathFlavor) -> bool {
+    let parts = |path: &[u8]| -> Option<Vec<Vec<u8>>> {
+        let parts = match flavor {
+            PathFlavor::Posix => posix_components(path),
+            PathFlavor::Windows => windows_components(path)?,
+        };
+        Some(parts.iter().map(|part| part.to_ascii_lowercase()).collect())
+    };
+    let (Some(pattern), Some(folder)) = (parts(pattern.as_bytes()), parts(bytes(folder))) else {
+        return false;
+    };
+    for (at, name) in folder.iter().enumerate() {
+        let Some(part) = pattern.get(at) else {
+            return false;
+        };
+        if part == b"**" {
+            return true;
+        }
+        let wild = |byte: &u8| b"*?[]{}".contains(byte);
+        let fits = match (part.iter().position(wild), part.iter().rposition(wild)) {
+            (Some(first), Some(last)) => {
+                name.starts_with(&part[..first]) && name.ends_with(&part[last + 1..])
+            }
+            _ => part == name,
+        };
+        if !fits {
+            return false;
+        }
+    }
+    // The folder itself is no file: the pattern must go on into it.
+    pattern.len() > folder.len()
+}
+
 // --- Windows Event Log: the server's CheckChannel and CheckEventQuery. -------------------------
 
 /// Vector 0.63's `windows_event_log`: at most 63 channels a source.

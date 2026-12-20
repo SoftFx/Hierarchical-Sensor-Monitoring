@@ -1022,7 +1022,7 @@ impl FileSpec {
                             check_log_file_pattern(&format!("{what}: include"), pattern)?;
                         }
                         policy
-                            .check_read_by(id, Path::new(pattern_folder(pattern)))
+                            .check_read_by(id, pattern)
                             .map_err(|error| format!("{what}: {error}"))?;
                     }
                     for pattern in &file.exclude {
@@ -1343,10 +1343,7 @@ fn check_windows_file(id: &str, file: &FileSourceSpec, policy: &Policy) -> Resul
         }
         if include {
             policy
-                .check_read_by(
-                    id,
-                    Path::new(platform::pattern_folder(&pattern, PathFlavor::Windows)),
-                )
+                .check_read_by(id, &pattern)
                 .map_err(|error| format!("{what}: {error}"))?;
         }
     }
@@ -1459,7 +1456,7 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                         PathFlavor::Windows => check_windows_pattern(&what, pattern)?,
                     }
                     policy
-                        .check_read_by(id, Path::new(platform::pattern_folder(pattern, flavor)))
+                        .check_read_by(id, pattern)
                         .map_err(|error| format!("source '{id}': {error}"))?;
                 }
             }

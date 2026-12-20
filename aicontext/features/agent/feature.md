@@ -1155,8 +1155,8 @@ of its own product, at every start (`ReportLogFolderFor`; the computer name is t
 The server reads it through "HSM Agent template" (`aicontext/features/server/product-logs/feature.md`).
 
 - **Allowed by default, for the own product only.** The folder is a read root whatever `logs-policy.json` says. A
-  configuration of another product that reads it, or a folder in it, is refused on the host; a folder above it is
-  read by nobody unless the host's administrator allowed that one.
+  configuration of another product that reads it is refused on the host, also with wildcards from a folder above
+  it that the host's administrator allowed.
   It is no deletion root: the agent rolls its log itself.
 - **Vector's rights.** `NT SERVICE\HsmVector` may read `logs\` and pass through the data directory, nothing else.
   The account's SID is computed from the service name, so the rights are there before the service is.

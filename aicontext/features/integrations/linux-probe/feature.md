@@ -587,8 +587,8 @@ computer name is the one the product logs compare). The server reads it through 
   the same lines as before. A file that cannot be opened is a warning in the journal, as before.
 - **Allowed by default, for the own product only.** `/var/log/hsm-linux-probe` is a read root whatever
   `logs-policy.json` says (it is not written there; `--allow-folder` answers "covered"), and Vector's view has it.
-  `Policy::check_read_by` refuses a source of another product (its ids carry a product tag) in it; a pattern
-  that starts above it needs a root the host's administrator listed, as any. It is no deletion root: `systemd-tmpfiles` deletes files after 30 days, shipped or not. A
+  `Policy::check_read_by` refuses a source of another product (its ids carry a product tag) that reads it, also
+  with wildcards from a folder above it that the host's administrator allowed (`platform::may_reach`). It is no deletion root: `systemd-tmpfiles` deletes files after 30 days, shipped or not. A
   `logging.directory` elsewhere is reported as it is and needs `--allow-folder` like any folder.
 - **No loop.** The agent logs changes of the product logs, not amounts; Vector's log goes to the journal.
 

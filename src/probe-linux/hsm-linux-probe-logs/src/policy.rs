@@ -459,17 +459,19 @@ impl Policy {
         }
     }
 
-    /// [`Policy::check_read`] for the source `component`. The agent's own log is its own product's:
-    /// a source of another product this agent serves (a tagged name) may not read it, although
-    /// the host allows the folder.
-    pub fn check_read_by(&self, component: &str, prefix: &Path) -> Result<(), String> {
-        self.check_read(prefix)?;
+    /// [`Policy::check_read`] of the folder of `pattern`, for the source `component`. The agent's own
+    /// log is its own product's: a source of another product this agent serves (a tagged name) may
+    /// not read it, although the host allows the folder, nor reach it with wildcards from a folder
+    /// above it that the host allows.
+    pub fn check_read_by(&self, component: &str, pattern: &str) -> Result<(), String> {
+        self.check_read(Path::new(platform::pattern_folder(pattern, self.flavor())))?;
+        let own = &self.platform.agent_logs;
         if crate::additional::tag_of_name(component).is_some()
-            && platform::is_under(prefix, &self.platform.agent_logs, self.flavor())
+            && platform::may_reach(pattern, own, self.flavor())
         {
             return Err(format!(
-                "'{}' is the agent's own log folder: read for the agent's own product only",
-                prefix.display()
+                "'{pattern}' reads the agent's own log folder '{}': read for the agent's own product only",
+                own.display()
             ));
         }
         Ok(())
@@ -1264,24 +1266,45 @@ mod tests {
             ),
         ] {
             let policy = Policy::parse_for(text, platform.clone()).unwrap();
-            let logs = Path::new(logs);
-            assert!(policy.check_read_by("src-agent", logs).is_ok());
+            let pattern = format!(
+                "{logs}{}*.log",
+                if logs.contains('\\') { '\\' } else { '/' }
+            );
+            assert!(policy.check_read_by("src-agent", &pattern).is_ok());
             let error = policy
-                .check_read_by("p0000000a-src-agent", logs)
+                .check_read_by("p0000000a-src-agent", &pattern)
                 .unwrap_err();
             assert!(error.contains("own product only"), "{error}");
             assert!(policy.check_read(Path::new(beside)).is_err());
             assert!(matches!(
-                allow_read_root(text, platform, &logs.to_string_lossy()).unwrap(),
+                allow_read_root(text, platform, logs).unwrap(),
                 Allowed::Covered { .. }
             ));
         }
         // A listed folder above it covers it: one root, and other products still do not read it.
         let policy = Policy::parse(r#"{"readRoots": ["/var/log"]}"#).unwrap();
         assert_eq!(policy.read_roots, vec![PathBuf::from("/var/log")]);
-        assert!(policy
-            .check_read_by("p0000000a-src-app", Path::new(AGENT_LOGS))
-            .is_err());
+        for (pattern, reaches) in [
+            ("/var/log/hsm-linux-probe/*.log", true),
+            ("/var/log/*/*.log", true),
+            ("/var/log/hsm-*probe/*.log", true),
+            ("/var/log/**/*.log", true),
+            ("/var/log/*.log", false),
+            ("/var/log/app*/*.log", false),
+            ("/var/log/hsm/*/*.log", false),
+        ] {
+            let other = policy.check_read_by("p0000000a-src-app", pattern);
+            assert_eq!(other.is_err(), reaches, "{pattern}: {other:?}");
+            assert!(policy.check_read_by("src-app", pattern).is_ok());
+        }
+        let policy = Policy::parse_for(r#"{"readRoots": ["C:\\ProgramData"]}"#, windows()).unwrap();
+        for (pattern, reaches) in [
+            (r"C:\ProgramData\hsm agen*\logs\*.log", true),
+            (r"C:\ProgramData\App\logs\*.log", false),
+        ] {
+            let other = policy.check_read_by("p0000000a-src-app", pattern);
+            assert_eq!(other.is_err(), reaches, "{pattern}: {other:?}");
+        }
     }
 
     /// A folder a listed root covers changes nothing; a file without readRoots (or no file, `{}`)
