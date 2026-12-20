@@ -185,21 +185,30 @@ test.describe('Product logs page: products and templates', () => {
     await expect(docker.getByRole('button')).toHaveCount(0);
     await expect(folder.getByRole('button')).toHaveText(['+ source']);
 
-    // A refused question deletes nothing.
+    let removals = 0;
+    page.on('request', request => {
+      if (request.url().includes('/ProductLogs/RemoveTemplateModule'))
+        removals++;
+    });
+
+    // A refused question deletes nothing: no request is sent.
     const remove = card.getByRole('button', { name: 'Delete module' });
     await expect(remove).toBeHidden();
     await more.click();
     page.once('dialog', dialog => dialog.dismiss());
     await remove.click();
+    await more.click();
+    await expect(remove).toBeVisible();
+    expect(removals).toBe(0);
     await expect(docker).toBeVisible();
 
-    await more.click();
     page.once('dialog', dialog => {
       expect(dialog.message()).toContain('Remove the module billing');
       return dialog.accept();
     });
     await remove.click();
     await expect(docker).toHaveCount(0);
+    expect(removals).toBe(1);
 
     // A Folder module has the same menu.
     await page.locator('#plTree [data-pl-tree-source="importer/requests"]').click();
