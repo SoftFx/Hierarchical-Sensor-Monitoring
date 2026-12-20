@@ -6,6 +6,7 @@ using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
 using HSMServer.Core.Tests.ProductLogs;
 using HSMServer.LogStore;
+using HSMServer.Model.ManagementApi.ProductLogs;
 using Moq;
 using System;
 using System.Collections.Generic;
@@ -131,6 +132,25 @@ namespace HSMServer.Core.Tests.LogStore
 
             Assert.Empty(new LogsUiLinks(LogReadGateTests.Bundled(), service).ForProduct(product.Id));
             Assert.Empty(new LogsUiLinks(LogReadGateTests.Bundled(), service).ForProduct(Guid.NewGuid()));
+        }
+
+
+        // "Open logs" of a row of the products grid (#2034) is the one of the product's Details.
+        [Fact]
+        public async Task TheProductsGrid_GivesTheAddressOfDetails_AndNoneWithoutLogsOrAStore()
+        {
+            var (links, product, _) = await WithLogsAsync();
+            var quiet = await _valuesCache.AddProductAsync($"quiet_{Guid.NewGuid():N}", Guid.Empty);
+            var access = Mock.Of<IProductLogsAccess>(a => a.CanRead == true);
+            var page = new ProductLogsTemplatesService(_services[^1], null, links);
+
+            string InGrid(ProductLogsTemplatesService service, Guid id) =>
+                service.GetGrid(access).Value.Products.Single(p => p.ProductId == id).LogsUrl;
+
+            Assert.Equal(links.ForProduct(product.Id)[0].Url, InGrid(page, product.Id));
+            Assert.Equal(page.GetDetails(product.Id, access).Value.LogsUrl, InGrid(page, product.Id));
+            Assert.Null(InGrid(page, quiet.Id));
+            Assert.Null(InGrid(new ProductLogsTemplatesService(_services[^1], null, new LogsUiLinks(LogStoreOptions.Off, _services[^1])), product.Id));
         }
 
 
