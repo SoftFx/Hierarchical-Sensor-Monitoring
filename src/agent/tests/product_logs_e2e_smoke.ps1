@@ -40,7 +40,8 @@
 #      kept, a second run changes nothing): Vector reads both channels as NT SERVICE\HsmVector, with the
 #      event's level, channel and provider; no event from before the command; the agent's own provider is
 #      left out; an event written while Vector is stopped comes once, and the earlier ones do not repeat.
-#   6. A second version with the Event Log source (Application, System): fetched, applied with
+#   6. A second version with an Event Log source of a product (Application, System) in place of the
+#      computer's own log: fetched, applied with
 #      Vector running, and an Application event written now is delivered (Vector reads the Event Log
 #      as NT SERVICE\HsmVector). Whether Vector reloaded or was restarted is reported.
 #   7. uninstall-hsmagent-service.cmd: no HSMAgent, no HsmVector, no Vector beside the exe; HSM\logs,
@@ -637,6 +638,7 @@ try {
     Wait-Until "the agent to fetch $($versions[2])" 90 { Read-Jsonl 'fetches.jsonl' | Where-Object { $_.version -eq $versions[2] } } | Out-Null
     Wait-Until "applied.json to say $($versions[2])" 90 { (Get-AppliedVersion) -eq $versions[2] } | Out-Null
     if (-not (Test-Path -LiteralPath (Join-Path $state 'config\source-events.json'))) { throw "config\source-events.json was not written" }
+    if (Test-Path -LiteralPath $systemConfig) { throw "$systemConfig stayed although the second version has no system log" }
     Wait-Until 'HsmVector running' 60 { (Get-ServiceState $vectorService) -eq 'Running' } | Out-Null
     $newPid = (Get-CimInstance Win32_Service -Filter "Name='$vectorService'").ProcessId
     Ok "applied $($versions[2]); Vector $(if ($newPid -eq $vectorPid) { "reloaded in place (pid $newPid)" } else { "restarted (pid $vectorPid -> $newPid)" })"
@@ -651,7 +653,7 @@ try {
             if ($LASTEXITCODE -ne 0) { Write-Host "eventcreate failed ($LASTEXITCODE), written again in 10 s: $said" }
         }
         $script:sent++
-        # The computer's own log (step 5a) stores it too, as the module system.
+        # Until Vector has the second version, the computer's own log (step 5a) stores it, as the module system.
         Read-Jsonl 'sink.jsonl' | Where-Object { $_.line.module -ne 'system' -and ($_.line | ConvertTo-Json -Compress -Depth 6) -match [regex]::Escape($event) } | Select-Object -First 1
     } | ForEach-Object {
         if ($_.line.module -ne 'windows' -or $_.line.kind -ne 'events') { throw "the event came with module '$($_.line.module)' and kind '$($_.line.kind)', not windows and events" }

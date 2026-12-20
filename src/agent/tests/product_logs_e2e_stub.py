@@ -3,7 +3,8 @@
 Run by src/agent/tests/product_logs_e2e_smoke.ps1, standard library only (Python 3.9+):
 
     python product_logs_e2e_stub.py --golden <host-configuration.windows.json>
-        --system-log-golden <host-configuration.windows-system-log.json> --agent-port <n> --sink-port <n> --cert <pem> --key <pem> --access-key <key> --out <dir>
+        --system-log-golden <host-configuration.windows-system-log.json> --agent-port <n>
+        --sink-port <n> --cert <pem> --key <pem> --access-key <key> --out <dir>
 
 Two listeners:
 
@@ -28,8 +29,10 @@ source outside the conventional root is dropped (no such folder here), the conve
 retention is one day (the policy's minimum) so a file dated back is deletable, and the Event Log
 source is in phase 2 only. A source of the agent's own log is added (%ProgramData%\\HSM Agent\\logs,
 module agent, kind log), shaped as the golden's folder source: the policy does not list that folder,
-the agent allows it by itself. The computer's own log is in both phases, the source file the server
-composes for the agents' template (--system-log-golden, host-configuration.windows-system-log.json).
+the agent allows it by itself. The computer's own log is in phase 1, the source file the server
+composes for the agents' template (--system-log-golden, host-configuration.windows-system-log.json);
+the golden's Event Log source takes its place in phase 2, because Vector reads a channel with one
+source only (it refuses a second one of the same channels).
 Everything else (masking, parsing, routing, guard, stamps) is the golden's.
 """
 
@@ -83,7 +86,7 @@ def compose(golden, system_log, phase, sink_port):
         if name == "source-events.json" and phase < 2:
             continue
         if name == "pipeline.json":
-            stamps = ["stamp-root", "stamp-agent-logs", *system_log["spec"]["transforms"]] + (["stamp-events"] if phase >= 2 else [])
+            stamps = ["stamp-root", "stamp-agent-logs", *(["stamp-events"] if phase >= 2 else system_log["spec"]["transforms"])]
             spec["transforms"]["logs_mask"]["inputs"] = stamps
             for sink in spec["sinks"].values():
                 sink["uri"] = sink["uri"].replace("https://logs.example.com/", f"https://localhost:{sink_port}/", 1)
@@ -91,7 +94,8 @@ def compose(golden, system_log, phase, sink_port):
         if name == "source-root.json":
             spec["sources"]["src-root"]["retentionSecs"] = 86400
         files.append(file)
-    files.append(copy.deepcopy(system_log))
+    if phase < 2:
+        files.append(copy.deepcopy(system_log))
     configuration["files"] = files
     return configuration
 
