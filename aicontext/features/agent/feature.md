@@ -888,6 +888,27 @@ folder of product logs on the host. Unelevated it says so and changes nothing (e
    `readRoots` never names a folder Vector cannot read. Nothing restarts: the worker reads the policy on
    every pass (30 s), and a changed policy applies the configuration again.
 
+**`hsm-agent --allow-system-log`** (#2034, 0.11.0; `AllowSystemLog` in `allow_logs_folder.cpp`): the one action that
+lets Vector read the computer's own log. Elevated only, like `--allow-logs-folder`; it takes no other argument and
+nothing the server sends calls it. The Rust core's `hsm_logs_allow_system_log` adds the missing ones of `System` and
+`Application` to `eventLogChannels` of `%ProgramData%\HSM\logs-policy.json`, every other key kept, and the file is
+replaced as above; a policy that allows both already is not written ("already allowed; nothing to do"). No ACL is
+set: `NT SERVICE\HsmVector` reads both channels with the rights Windows gives every service account (the elevated
+smoke reads them as that account). Nothing restarts; the next pass applies the source. `Security` is never read.
+
+**The computer's own log on Windows** (#2034, 0.11.0). The server sends it, for the agent's own product only, as a
+`windows_event_log` source of `System` and `Application` marked `systemLog: true`; the shared crate checks that the
+mark comes with exactly those channels and that `eventLogChannels` names both (`check_system_log_channels`). Until
+the host's administrator runs the command, that source alone is refused with "the system log: Event Log channel
+'System' is not in eventLogChannels of …": its sensor `Product logs/Sources/<id>` says `not applied` with that text and
+status Ok, every other source is applied, and `Configuration` says "applied" (`FileOutcome::waits_for_system_log`; the
+server shows it as a yellow wait). Any other refusal of it stays a problem. An administrator's own Event Log source
+with the same channels has no mark, so its refusal is a problem as before. Vector reads a channel with one source
+only, so the server leaves the computer's log out while another source of the product reads either channel
+(`aicontext/features/server/product-logs/feature.md`). The stamp keeps the level, `channel`, `provider` and
+`event_id`; the agent's own events (provider `HSMAgent`) are dropped while the module `agent` reads its file. The
+elevated end-to-end smoke (step 5a, below) runs it on a real Event Log.
+
 **`%ProgramData%\HSM\logs-policy.json`**, written by `--install` only when missing, from the Windows
 defaults (`WindowsPolicyExample`: `sinkHosts` empty, `readRoots` and `deletionRoots` the conventional
 root, `minRetentionSecs` 3600 (the quiet period; 86400 before 0.9.0, which an existing file keeps),
@@ -1147,6 +1168,9 @@ change.
 
 0.10.0 (#2118): the agent's own logs are shipped like a module's (next section). The bundled native collector is
 0.21.0; the shared library is the Linux agent's 0.20.0.
+
+0.11.0 (#2034): the computer's own log (`hsm-agent --allow-system-log` and *The computer's own log on Windows*,
+above). The shared library is the Linux agent's 0.21.0. A server before 3.46.27 sends no such source.
 
 ## The agent's own logs (#2118, 0.10.0)
 

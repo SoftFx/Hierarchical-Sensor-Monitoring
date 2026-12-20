@@ -193,6 +193,8 @@ namespace HSMServer.Core.ProductLogs.Host
             var keys = new HashSet<string>(StringComparer.Ordinal);
             // The agent's own log is read from its file (the system log's source comes after every other).
             var agentIsRead = false;
+            // The Event Log channels the sources composed so far read, and what reads each (Vector reads a channel with one source only).
+            var channelReaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var otherContainers = new List<(int File, int Entry, LogSource Source, string ComponentId, string StampId)>();
             var moduleContainers = new List<(int File, int Entry, ModuleContainerSource Source, string Output, string ComponentId)>();
 
@@ -224,6 +226,9 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleContainer is { } containers)
                     (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
+                if (skipped is null && effective.SystemLog && platform == HostPlatform.Windows)
+                    skipped = SystemLogChannelsTaken(channelReaders);
+
                 if (skipped is null && effective.SystemLog)
                     AddSystemLog(platform, spec, componentId, stampId, agentIsRead);
 
@@ -247,6 +252,10 @@ namespace HSMServer.Core.ProductLogs.Host
                     continue;
 
                 agentIsRead |= effective.ModuleFolder?.Module == ProductLogsService.AgentModuleName;
+
+                if (source.Kind == LogSourceKind.WindowsEventLog)
+                    foreach (var channel in source.Channels ?? [])
+                        channelReaders.TryAdd(channel, source.Module ?? source.Id);
 
                 if (effective.ModuleContainer is { } read)
                     moduleContainers.Add((files.Count, entries.Count - 1, read, output, componentId));
@@ -663,6 +672,15 @@ namespace HSMServer.Core.ProductLogs.Host
         private const string WindowsAgentProvider = "HSMAgent";
 
         private static readonly string[] SystemLogChannels = ["System", "Application"];
+
+        /// <summary>
+        /// Why the computer's own log is not read on Windows: another source of the configuration already reads one of its
+        /// channels. Vector refuses a second source of a channel, so that one keeps working and the computer's log is left out.
+        /// </summary>
+        internal static string SystemLogChannelsTaken(IReadOnlyDictionary<string, string> channelReaders) =>
+            SystemLogChannels.Select(c => channelReaders.GetValueOrDefault(c)).FirstOrDefault(r => r is not null) is { } reader
+                ? $"System or Application is already read by {reader} of this product: remove that source to read the computer's log here."
+                : null;
 
         // The computer's own log as a source of the platform.
         private static LogSource SystemLogOn(HostPlatform platform, LogSource source) => platform == HostPlatform.Windows

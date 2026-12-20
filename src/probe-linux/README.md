@@ -1096,6 +1096,13 @@ defence is its input.
   until then the helper reports the drop-ins, and a unit that started before they or the policy
   changed, as out of date.
 
+- **Allowing the computer's own log** (#2034, 0.21.0): `sudo hsm-linux-probe-logs --allow-system-log`
+  adds `*` to `journaldUnits`, keeps every other key, writes the drop-ins and restarts the logs helper and
+  Vector, as `--allow-folder` does. Then the whole journal (every boot, kernel lines included, new lines from
+  then on) is read into the product of this host's agent, when its template has a System log module. Until
+  then the page shows "Not allowed on this computer" with this command, and everything else is read. It needs
+  root and takes no other argument.
+
 - **Allowing a folder** (#2118 part 7, 0.18.7): `sudo hsm-linux-probe-logs --allow-folder
   /srv/billing/logs` does all of the above for one folder in one action: it adds the folder to
   `readRoots` (unless a listed root already covers it: then it changes nothing; allowing a parent

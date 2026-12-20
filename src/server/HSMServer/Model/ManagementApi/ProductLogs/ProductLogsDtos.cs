@@ -306,6 +306,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // "files" (the default: null or left out reads as it) or "container" (#2118, server 3.46.18): the module's
         // containers, named on each product (LogModuleContainerDto); at most one per module, listed after its file
         // categories. Read from server 3.46.19: one docker_logs source per product that lists containers for the module.
+        // "systemLog" (#2034, server 3.46.27): the computer's own log (the whole journal on Linux, the Event Log channels
+        // System and Application on Windows), no mask; the module's only category, one module of a type, no folder.
         public string ReadsFrom { get; init; }
     }
 

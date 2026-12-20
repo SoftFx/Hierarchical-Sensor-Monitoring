@@ -33,6 +33,10 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // The system log's only: the hosts run the agent of another product, which stores the computer's log there.
         OtherProduct = 7,
+
+        // The system log's only: the product's configuration leaves it out on the platform's hosts, with the reason (on Windows,
+        // another source of the product already reads one of its Event Log channels).
+        Skipped = 8,
     }
 
 
@@ -573,6 +577,8 @@ namespace HSMServer.Core.ProductLogs.Host
                     Say(isOld ? ModuleLogState.Problem : ModuleLogState.Waiting,
                         isOld ? $"Needs {platform} agent {HostConfiguration.SystemLogSince(platform)} or later: the agent on this computer is older." : "The host has not taken the configuration yet.");
                 }
+                else if (composition.WithSystemLog.Sources.First(s => s.SourceId == sourceId) is { Skipped: { } skipped })
+                    Say(ModuleLogState.Skipped, skipped);
                 else
                 {
                     var component = composition.WithSystemLog.Sources.First(s => s.SourceId == sourceId).ComponentId;
@@ -586,15 +592,24 @@ namespace HSMServer.Core.ProductLogs.Host
                 }
             }
 
+            // No host yet: the reason it would be left out on every one of them.
+            if (states.Count == 0 && compositions.Values.Select(c => c.WithSystemLog.Sources.FirstOrDefault(s => s.SourceId == sourceId)?.Skipped).ToList() is var skips &&
+                skips.All(s => s is not null) && !AgentsOf(productHosts).Any(h => h.Shared))
+                return new SystemLogState(module, ModuleLogState.Skipped, skips[0], []);
+
             if (states.Count == 0)
                 return AgentsOf(productHosts).Any(h => h.Shared)
                     ? new SystemLogState(module, ModuleLogState.OtherProduct, StoredInOtherProduct, [])
                     : new SystemLogState(module, ModuleLogState.Waiting, "No host reports it yet.", []);
 
-            // A fault on one host before a permission another one waits for.
-            var worst = states.MinBy(s => s.State switch { ModuleLogState.NotAllowed => 1, ModuleLogState.Waiting => 2, ModuleLogState.Read => 3, _ => 0 });
+            // A fault on one host before a permission another one waits for; a host where it is left out before one that reads it.
+            var worst = states.MinBy(s => s.State switch
+            {
+                ModuleLogState.NotAllowed => 1, ModuleLogState.Waiting => 2, ModuleLogState.Skipped => 3, ModuleLogState.Read => 4, _ => 0,
+            });
 
-            return new SystemLogState(module, worst.State, worst.Text is null ? null : $"{worst.Host}: {worst.Text}", states);
+            // The reason it is left out is the product's, the same on each host of the platform: no host named.
+            return new SystemLogState(module, worst.State, worst.Text is null ? null : worst.State == ModuleLogState.Skipped ? worst.Text : $"{worst.Host}: {worst.Text}", states);
         }
 
         private static IEnumerable<ProductLogHost> AgentsOf(IReadOnlyList<ProductLogHost> hosts) => (hosts ?? []).SelectMany(h => h.Others.Prepend(h));

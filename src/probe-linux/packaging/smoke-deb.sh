@@ -385,6 +385,43 @@ cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "a refused --allow-fold
 rm -rf /srv/billing /srv/open
 # (end of the --allow-folder checks)
 
+echo "==> allowing the computer's own log in one action (#2034)"
+# The policy as --allow-folder left it: only journaldUnits changes, to the whole journal.
+: >"$ALLOW/systemctl.log"
+allow_system_log() {
+    PATH="$ALLOW/bin:$PATH" hsm-linux-probe-logs --policy "$ALLOW/policy.json" --unit-folder "$ALLOW/units" \
+        --allow-system-log "$@"
+}
+allow_system_log >"$ALLOW/out.log" 2>&1 || fail "--allow-system-log failed: $(cat "$ALLOW/out.log")"
+cat "$ALLOW/out.log"
+grep -qF '"journaldUnits": ["*"]' "$ALLOW/policy.json" ||
+    fail "--allow-system-log did not add the whole journal: $(cat "$ALLOW/policy.json")"
+for kept in '"sinkHosts": []' '"readRoots": ["/var/log/hsm","/srv/billing/logs"]' '"deletionRoots": ["/var/log/hsm"]' \
+    '"minRetentionSecs": 3600' '"deleteUndelivered": true' '"containers": []'; do
+    grep -qF "$kept" "$ALLOW/policy.json" || fail "--allow-system-log lost $kept: $(cat "$ALLOW/policy.json")"
+done
+[[ "$(stat -c '%U %a' "$ALLOW/policy.json")" == "root 644" ]] ||
+    fail "--allow-system-log left the policy $(stat -c '%U %a' "$ALLOW/policy.json"), expected root 644"
+[[ "$(cat "$ALLOW/systemctl.log")" == $'daemon-reload\ntry-restart hsm-linux-probe-logs hsm-vector' ]] ||
+    fail "--allow-system-log asked systemd for: $(cat "$ALLOW/systemctl.log")"
+# Again: nothing to do, nothing written, systemd not asked.
+cp -p "$ALLOW/policy.json" "$ALLOW/before.json"
+allow_system_log >"$ALLOW/out.log" 2>&1 || fail "--allow-system-log again failed: $(cat "$ALLOW/out.log")"
+grep -q "already allowed" "$ALLOW/out.log" || fail "--allow-system-log again: $(cat "$ALLOW/out.log")"
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "--allow-system-log changed an allowing policy"
+[[ "$(wc -l <"$ALLOW/systemctl.log")" -eq 2 ]] || fail "--allow-system-log asked systemd again"
+# Never without root; and the server has no way to it: the command takes no other argument.
+if setpriv --reuid=hsm-vector --regid=hsm-vector --clear-groups \
+    hsm-linux-probe-logs --policy "$ALLOW/policy.json" --allow-system-log >"$ALLOW/out.log" 2>&1; then
+    fail "--allow-system-log ran without root"
+fi
+grep -q "run it as root" "$ALLOW/out.log" || fail "--allow-system-log without root: $(cat "$ALLOW/out.log")"
+if allow_system_log --allow-folder /srv >"$ALLOW/out.log" 2>&1; then
+    fail "--allow-system-log took another action with it"
+fi
+cmp -s "$ALLOW/before.json" "$ALLOW/policy.json" || fail "a refused --allow-system-log changed the policy"
+# (end of the --allow-system-log checks)
+
 echo "==> run against an unreachable server, then SIGTERM"
 WORK="$(mktemp -d)"
 (umask 077 && printf 'smoke-not-a-real-key\n' >"$WORK/access-key")

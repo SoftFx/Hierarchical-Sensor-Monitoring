@@ -432,17 +432,18 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     {
                         ModuleLogState.NotAllowed => "Not allowed on this computer",
                         ModuleLogState.OtherProduct => "Stored in another product",
+                        ModuleLogState.Skipped => "Not read",
                         _ => StateWord(system.State),
                     },
-                    Detail = system.State == ModuleLogState.OtherProduct ? null : system.Text,
+                    Detail = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped ? null : system.Text,
                     // Not allowed yet is a permission waited for, not a fault.
                     Tone = system.State switch
                     {
-                        ModuleLogState.OtherProduct => None,
+                        ModuleLogState.OtherProduct or ModuleLogState.Skipped => None,
                         ModuleLogState.NotAllowed => Waiting,
                         _ => ToneOf(system.State),
                     },
-                    Note = system.State == ModuleLogState.OtherProduct ? system.Text : null,
+                    Note = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped ? system.Text : null,
                     Allow = [.. system.Hosts.Where(h => h.State == ModuleLogState.NotAllowed)
                         .Select(h => new LogProductAllowDto(h.Host, ModuleLogStates.AllowFolderWhere(h.Platform), ModuleLogStates.AllowSystemLogCommand(h.Platform)))],
                 });
