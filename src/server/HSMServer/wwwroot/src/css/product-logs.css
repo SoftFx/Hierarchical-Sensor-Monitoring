@@ -661,3 +661,5 @@
 .pl-v4 a[role="button"] { cursor: pointer; }
 .pl-v4 .pl-kind { width: 110px; flex: none; }
 .pl-v4 .pl-card-title { font-size: 15px; font-weight: 500; }
+.pl-v4 .pl-more { color: var(--bs-secondary-color); padding: 0 6px; line-height: 1.4; }
+.pl-v4 .pl-more:hover, .pl-v4 .pl-more.show { color: var(--bs-body-color); background: var(--bs-secondary-bg); }

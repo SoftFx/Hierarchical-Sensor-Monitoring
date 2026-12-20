@@ -140,6 +140,85 @@ test.describe('Product logs page: products and templates', () => {
     expect((await state.textContent())?.length ?? 0).toBeLessThan(40);
   });
 
+  test('Open logs: a row has the link only when the server gives an address', async ({ adminPage: page }) => {
+    const address = '/logs/short/select/vmui/#/?query=test';
+    let logsUrl: string | null = address;
+    await page.route('**/ProductLogs/Grid', async route => {
+      const response = await route.fetch();
+      const grid = await response.json();
+      for (const p of grid.products)
+        p.logsUrl = p.productName === productName ? logsUrl : null;
+      await route.fulfill({ response, json: grid });
+    });
+
+    await page.goto('/ProductLogs');
+    const link = productRow(page).getByRole('link', { name: 'Open logs' });
+    await expect(link).toHaveAttribute('href', address);
+    await expect(link).toHaveAttribute('target', '_blank');
+    await expect(link).toHaveAttribute('rel', 'noopener');
+    await expect(page.locator('#plProductRows').getByRole('link', { name: 'Open logs' })).toHaveCount(1);
+
+    logsUrl = null;
+    await page.reload();
+    await expect(productRow(page)).toBeVisible();
+    await expect(page.locator('#plProductRows').getByRole('link', { name: 'Open logs' })).toHaveCount(0);
+  });
+
+  test('Delete module is in the menu of the card, not in the list', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Edit template' }).click();
+    const card = page.locator('#plCard');
+    const more = card.getByRole('button', { name: /^More actions/ });
+
+    // A module not saved yet has no menu.
+    await page.locator('#plAddModule').click();
+    await expect(card.getByRole('textbox', { name: 'Module name' })).toBeVisible();
+    await expect(more).toHaveCount(0);
+
+    await card.getByRole('textbox', { name: 'Module name' }).fill('billing');
+    await card.getByRole('textbox', { name: 'Container name' }).fill('shop-billing');
+    await card.getByRole('button', { name: 'Save' }).click();
+
+    const docker = page.locator('#plTree [data-pl-tree-module="billing"]');
+    const folder = page.locator('#plTree [data-pl-tree-module="importer"]');
+    await expect(docker).toBeVisible();
+    await expect(docker.getByRole('button')).toHaveCount(0);
+    await expect(folder.getByRole('button')).toHaveText(['+ source']);
+
+    let removals = 0;
+    page.on('request', request => {
+      if (request.url().includes('/ProductLogs/RemoveTemplateModule'))
+        removals++;
+    });
+
+    // A refused question deletes nothing: no request is sent.
+    const remove = card.getByRole('button', { name: 'Delete module' });
+    await expect(remove).toBeHidden();
+    await more.click();
+    page.once('dialog', dialog => dialog.dismiss());
+    await remove.click();
+    await more.click();
+    await expect(remove).toBeVisible();
+    expect(removals).toBe(0);
+    await expect(docker).toBeVisible();
+
+    page.once('dialog', dialog => {
+      expect(dialog.message()).toContain('Remove the module billing');
+      return dialog.accept();
+    });
+    await remove.click();
+    await expect(docker).toHaveCount(0);
+    expect(removals).toBe(1);
+
+    // A Folder module has the same menu.
+    await page.locator('#plTree [data-pl-tree-source="importer/requests"]').click();
+    await more.click();
+    await expect(remove).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(remove).toBeHidden();
+    await expect(folder).toBeVisible();
+  });
+
   test('New template: the name gets the fixed suffix', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs');
     await page.locator('#plTabTemplates').click();

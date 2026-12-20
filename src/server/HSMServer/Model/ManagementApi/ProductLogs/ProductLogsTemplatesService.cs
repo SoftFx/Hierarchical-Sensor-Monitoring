@@ -36,6 +36,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // read, waiting, problem or none: how the state is shown.
         public string Tone { get; init; }
+
+        // The address LogProductDetailsDto.LogsUrl gives; null when there is none.
+        public string LogsUrl { get; init; }
     }
 
 
@@ -195,6 +198,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     TemplateNotMade = p.ProductType is null,
                     State = state,
                     Tone = tone,
+                    LogsUrl = LogsUrlOf(p.ProductId),
                 };
             }).ToList();
 
@@ -229,7 +233,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     string.IsNullOrEmpty(h.Host) ? "A host" : h.Host,
                     h.Silent ? "Not reporting" : h.State.ToString(),
                     h.Silent || h.State == ProductLogHostState.Refused ? Problem : h.State == ProductLogHostState.Waiting ? Waiting : Read))],
-                LogsUrl = links?.ForProduct(productId).FirstOrDefault()?.Url,
+                LogsUrl = LogsUrlOf(productId),
             });
         }
 
@@ -312,6 +316,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         private IReadOnlyList<ProductLogsSummary> NotMadeOwners(string name) =>
             name is null || model.GetProductType(name).Success ? []
                 : [.. model.GetProducts().Where(p => p.ProductType is null && model.FreeOwnTemplateName(p.ProductName) == name)];
+
+
+        private string LogsUrlOf(Guid productId) => links?.ForProduct(productId).FirstOrDefault()?.Url;
 
 
         // === Answers ===

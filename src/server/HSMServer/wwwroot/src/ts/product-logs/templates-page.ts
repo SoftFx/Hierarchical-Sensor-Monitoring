@@ -12,6 +12,7 @@ interface ProductRow {
     templateNotMade: boolean;
     state: string;
     tone: string;
+    logsUrl: string | null;
 }
 
 interface Grid {
@@ -122,6 +123,10 @@ export function initTemplatesPage(data: PageData): void {
             select.value = row.template;
             select.addEventListener('change', () => void setTemplate(row, select.value));
 
+            const logs = row.logsUrl
+                ? el('a', { className: 'small12 me-3', text: 'Open logs', attrs: { href: row.logsUrl, target: '_blank', rel: 'noopener' } })
+                : null;
+
             const details = el('a', { className: 'small12', text: 'Details', attrs: { role: 'button', tabindex: '0' } });
             details.addEventListener('click', event => { event.preventDefault(); void openDetails(row.productId); });
 
@@ -132,7 +137,7 @@ export function initTemplatesPage(data: PageData): void {
                 el('td', { text: row.productName }),
                 el('td', {}, select),
                 el('td', { className: `pl-tone-${row.tone}`, text: row.state }),
-                el('td', { className: 'text-end' }, details, edit)));
+                el('td', { className: 'text-end' }, logs, details, edit)));
         }
     }
 
@@ -278,21 +283,11 @@ export function initTemplatesPage(data: PageData): void {
             return;
 
         template.modules.forEach((m, mi) => {
-            const remove = el('a', { className: 'tree-act ms-2', text: '\u00d7', attrs: { role: 'button', tabindex: '0', title: `Remove the module ${m.name}`, 'aria-label': `Remove the module ${m.name}` } });
-            remove.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); void removeModule(m); });
-
-            const actions = el('span', {});
-
-            if (!m.docker) {
-                const add = el('a', { className: 'tree-act', text: '+ source', attrs: { role: 'button', tabindex: '0' } });
-                add.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); select({ module: mi, source: -1 }); });
-                actions.append(add);
-            }
-
-            actions.append(remove);
+            const add = m.docker ? null : el('a', { className: 'tree-act', text: '+ source', attrs: { role: 'button', tabindex: '0' } });
+            add?.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); select({ module: mi, source: -1 }); });
 
             const head = el('div', { className: `tree-mod${m.docker ? ' tree-pick' : ''}${m.docker && selection?.module === mi ? ' sel' : ''}`, attrs: { 'data-pl-tree-module': m.name } },
-                el('span', { text: `\u{1F4C1} ${m.name}` }), actions);
+                el('span', { text: `\u{1F4C1} ${m.name}` }), add);
 
             if (m.docker)
                 head.addEventListener('click', () => select({ module: mi, source: 0 }));
@@ -317,6 +312,17 @@ export function initTemplatesPage(data: PageData): void {
     }
 
     byId('plAddModule').addEventListener('click', event => { event.preventDefault(); select({ module: -1, source: -1 }); });
+
+    // Deleting a module is rare: it is kept in a menu of the card, away from the list (owner, 2026-12-20).
+    function moduleMenu(m: Module): HTMLElement {
+        const remove = el('button', { className: 'dropdown-item small12', text: 'Delete module', attrs: { type: 'button' } });
+        remove.addEventListener('click', () => void removeModule(m));
+
+        return el('div', { className: 'dropdown' },
+            el('button', { className: 'btn btn-sm pl-more', attrs: { type: 'button', 'data-bs-toggle': 'dropdown', 'aria-expanded': 'false', 'aria-label': `More actions of the module ${m.name}` } },
+                el('i', { className: 'fa-solid fa-ellipsis' })),
+            el('div', { className: 'dropdown-menu dropdown-menu-end' }, remove));
+    }
 
     function renderCard(): void {
         const card = byId('plCard');
@@ -419,7 +425,7 @@ export function initTemplatesPage(data: PageData): void {
         copy.addEventListener('click', event => { event.preventDefault(); showNameForm(true); });
 
         card.append(
-            el('div', { className: 'd-flex justify-content-between align-items-baseline mb-2' }, title),
+            el('div', { className: 'd-flex justify-content-between align-items-baseline mb-2' }, title, isNew ? null : moduleMenu(module)),
             ...(isNew ? field('name', el('span', {})) : []),
             el('div', { className: 'mod-defaults' },
                 where,
