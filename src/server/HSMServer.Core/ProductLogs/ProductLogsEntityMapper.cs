@@ -36,6 +36,7 @@ namespace HSMServer.Core.ProductLogs
             })],
             DefaultContainersSince = model.DefaultContainersSince.Count == 0 ? null
                 : [.. model.DefaultContainersSince.Select(s => new LogModuleSinceEntity { Module = s.Module, SinceTicks = s.Since.Ticks })],
+            AgentTemplateDecided = model.AgentTemplateDecided,
             Revision = model.Revision,
         };
 
@@ -68,6 +69,7 @@ namespace HSMServer.Core.ProductLogs
             })],
             DefaultContainersSince = [.. (entity.DefaultContainersSince ?? []).Where(s => s is not null)
                 .Select(s => new LogModuleSince { Module = s.Module, Since = new DateTime(s.SinceTicks, DateTimeKind.Utc) })],
+            AgentTemplateDecided = entity.AgentTemplateDecided,
             Revision = entity.Revision,
         };
 

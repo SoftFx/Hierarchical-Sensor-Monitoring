@@ -420,6 +420,10 @@ namespace HSMServer.Core.ProductLogs
         // entries of the module; only for modules of its type with a default that the product lists no containers for.
         public IReadOnlyList<LogModuleSince> DefaultContainersSince { get; init; } = [];
 
+        // The product's agent has reported its own log folder once: whether the product takes the agent's template was
+        // decided then (ProductLogsService.TakesAgentTemplate) and is not decided again.
+        public bool AgentTemplateDecided { get; init; }
+
         public long Revision { get; init; }
 
 
