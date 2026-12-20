@@ -990,7 +990,7 @@ impl FileSpec {
             let what = format!("source '{id}'");
             match source {
                 SourceSpec::File(file) if flavor == PathFlavor::Windows => {
-                    check_windows_file(&what, file, policy)?;
+                    check_windows_file(id, file, policy)?;
                 }
                 SourceSpec::File(file) if file.root.is_some() => {
                     return Err(format!(
@@ -1022,7 +1022,7 @@ impl FileSpec {
                             check_log_file_pattern(&format!("{what}: include"), pattern)?;
                         }
                         policy
-                            .check_read(Path::new(pattern_folder(pattern)))
+                            .check_read_by(id, Path::new(pattern_folder(pattern)))
                             .map_err(|error| format!("{what}: {error}"))?;
                     }
                     for pattern in &file.exclude {
@@ -1306,7 +1306,8 @@ impl FileSpec {
 
 /// A Windows agent's `file` source (the server's `CheckWindowsSource`): a root, masks relative to
 /// it, every folder they read under the policy's `readRoots`.
-fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Result<(), String> {
+fn check_windows_file(id: &str, file: &FileSourceSpec, policy: &Policy) -> Result<(), String> {
+    let what = &format!("source '{id}'");
     check_host(what, file)?;
     if file.include.is_empty() || file.include.len() > 64 || file.exclude.len() > 64 {
         return Err(format!(
@@ -1342,10 +1343,10 @@ fn check_windows_file(what: &str, file: &FileSourceSpec, policy: &Policy) -> Res
         }
         if include {
             policy
-                .check_read(Path::new(platform::pattern_folder(
-                    &pattern,
-                    PathFlavor::Windows,
-                )))
+                .check_read_by(
+                    id,
+                    Path::new(platform::pattern_folder(&pattern, PathFlavor::Windows)),
+                )
                 .map_err(|error| format!("{what}: {error}"))?;
         }
     }
@@ -1458,7 +1459,7 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                         PathFlavor::Windows => check_windows_pattern(&what, pattern)?,
                     }
                     policy
-                        .check_read(Path::new(platform::pattern_folder(pattern, flavor)))
+                        .check_read_by(id, Path::new(platform::pattern_folder(pattern, flavor)))
                         .map_err(|error| format!("source '{id}': {error}"))?;
                 }
             }
@@ -2182,6 +2183,7 @@ mod tests {
             let platform = Platform {
                 flavor: PathFlavor::Windows,
                 conventional_root: conventional.into(),
+                agent_logs: format!(r"{program_data}\HSM Agent\logs").into(),
                 policy_file: format!(r"{program_data}\HSM\logs-policy.json"),
                 containers: Default::default(),
                 unpacked: Default::default(),

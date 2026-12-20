@@ -308,6 +308,15 @@ extern "C" {
     /// over the HTTP routes. Call before Start. Since the native collector 0.12.0.
     pub fn hsm_collector_use_session_transport(collector: *mut hsm_collector_t) -> hsm_result_t;
 
+    /// The log folder of `module` on `computer_name` (NULL: the options'). Since the native collector
+    /// 0.21.0.
+    pub fn hsm_collector_report_log_folder_for(
+        collector: *mut hsm_collector_t,
+        computer_name: *const c_char,
+        module: *const c_char,
+        folder: *const c_char,
+    ) -> hsm_result_t;
+
     pub fn hsm_collector_set_logger(
         collector: *mut hsm_collector_t,
         callback: hsm_log_callback_t,

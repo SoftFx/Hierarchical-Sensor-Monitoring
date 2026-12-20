@@ -11100,6 +11100,26 @@ namespace
         return false;
     }
 
+    // The folder of a module other than the collector's, with and without a host of its own: the report
+    // names them, the sensors stay where they were.
+    void NativeHttpLogFolderOfAnotherModule()
+    {
+        hsm::test::HttpRecordingServer server;
+        CollectorHandle collector = CreateCollector(LogFolderOptions(server.Port()));
+        hsm_collector_test_install_http_sender(collector.value);
+        SensorHandle sensor = CreateIntSensor(collector.value, "folder/int");
+        Require(hsm_collector_report_log_folder_for(collector.value, "host-b", "agent", "/var/log/agent") == HSM_RESULT_OK, "report before Start");
+        Require(hsm_collector_start(collector.value) == HSM_RESULT_OK, "start failed");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"ComputerName\":\"host-b\",\"Module\":\"agent\",\"Folder\":\"/var/log/agent\"" }) >= 0,
+                "the report names the given host and module");
+        Require(FirstRequestWith(server, "/api/sensors/commands", { "\"Path\":\"host-a/Api/folder/int\"" }) >= 0, "the sensors keep the collector's own");
+
+        Require(hsm_collector_report_log_folder_for(collector.value, nullptr, nullptr, "/var/log/api") == HSM_RESULT_OK, "report of its own");
+        Require(WaitForRequestWith(server, "/api/sensors/commands", { "\"ComputerName\":\"host-a\",\"Module\":\"Api\",\"Folder\":\"/var/log/api\"" }) >= 0,
+                "what is not given is the collector's own");
+        Require(hsm_collector_stop(collector.value) == HSM_RESULT_OK, "stop failed");
+    }
+
     // Start posts the registration batch, then the log folder in a request of its own, in the wire
     // format; a folder reported while running goes at once, again alone.
     void NativeHttpLogFolderReportGoesAloneAfterRegistrations()
@@ -13469,6 +13489,7 @@ namespace
             { "native_http_connect_registration_is_retried_after_5xx", [](const std::string&) { NativeHttpConnectRegistrationIsRetriedAfter5xx(); } },
             { "native_http_restart_registration_is_retried_after_5xx", [](const std::string&) { NativeHttpRestartRegistrationIsRetriedAfter5xx(); } },
             { "native_http_recovery_log_credits_only_retried_registrations", [](const std::string&) { NativeHttpRecoveryLogCreditsOnlyRetriedRegistrations(); } },
+            { "native_http_log_folder_of_another_module", [](const std::string&) { NativeHttpLogFolderOfAnotherModule(); } },
             { "native_http_log_folder_report_goes_alone_after_registrations", [](const std::string&) { NativeHttpLogFolderReportGoesAloneAfterRegistrations(); } },
             { "native_http_log_folder_refusal_is_final_and_logged", [](const std::string&) { NativeHttpLogFolderRefusalIsFinalAndLogged(); } },
             { "native_http_log_folder_is_retried_after_5xx", [](const std::string&) {

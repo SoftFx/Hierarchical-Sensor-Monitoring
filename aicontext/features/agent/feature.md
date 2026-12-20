@@ -97,9 +97,10 @@ is enough to post data as the product and to pull `GET /api/agent/exe`. `%Progra
 subfolder an inheritable `BUILTIN\Users` read ACE, so before #1279 any local user could read the key.
 
 - **Admin-only DACL, Administrators as owner.** `%ProgramData%\HSM Agent` carries a **protected**
-  DACL (`SE_DACL_PROTECTED`, inheritance from `%ProgramData%` blocked) with exactly two ACEs:
-  `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators`, full control, `(OI)(CI)` — `icacls` shows
-  nothing else. No `Users`, `Authenticated Users`, `Everyone` or `CREATOR OWNER`. The same call
+  DACL (`SE_DACL_PROTECTED`, inheritance from `%ProgramData%` blocked) with exactly two ACEs
+  for people: `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators`, full control, `(OI)(CI)`. From 0.10.0 a
+  third one lets Vector (`NT SERVICE\HsmVector`) pass through this one folder, inherited by nothing, so
+  `config.json` stays closed to it (*The agent's own logs*, below). No `Users`, `Authenticated Users`, `Everyone` or `CREATOR OWNER`. The same call
   makes `BUILTIN\Administrators` the **owner**: an owner keeps an implicit `WRITE_DAC` whatever the
   DACL says, and `Users` may create folders in `%ProgramData%`, so a dir pre-created by a non-admin
   could otherwise be re-opened by that user. Built from well-known SIDs (`CreateWellKnownSid`), never
@@ -122,7 +123,7 @@ subfolder an inheritable `BUILTIN\Users` read ACE, so before #1279 any local use
   cannot, rather than write the key into a file it did not create.
 - **`logs\` gets the same treatment.** The log never contains the key, but it does carry host,
   process and service names. `logs\` receives its own protected copy of the same DACL and owner, so it
-  stays closed even if someone later loosens the data dir by hand.
+  stays closed even if someone later loosens the data dir by hand. From 0.10.0 Vector may read it and the files in it.
 - **Junctions and symlinks are refused.** If the data dir or `logs\` is a reparse point (a non-admin
   could pre-create either as a link to a directory of their choosing), `ApplyAgentDirectoryDacl`
   changes nothing and reports "refusing to change the security of … it is a reparse point", and
@@ -1144,6 +1145,28 @@ are now measured between the starts of the worker's steps; the clock read after 
 step fetched it at once. The Linux agent has neither fault (its differences never go below zero), so it did not
 change.
 
+0.10.0 (#2118): the agent's own logs are shipped like a module's (next section). The bundled native collector is
+0.21.0; the shared library is the Linux agent's 0.20.0.
+
+## The agent's own logs (#2118, 0.10.0)
+
+With `productLogs.enabled` the agent reports `%ProgramData%\HSM Agent\logs` as the folder of the module `agent`
+of its own product, at every start (`ReportLogFolderFor`; the computer name is the one the product logs compare).
+The server reads it through "HSM Agent template" (`aicontext/features/server/product-logs/feature.md`).
+
+- **Allowed by default, for the own product only.** The folder is a read root whatever `logs-policy.json` says. A
+  configuration of another product that reads it, or a folder in it, is refused on the host; a folder above it is
+  read by nobody unless the host's administrator allowed that one.
+  It is no deletion root: the agent rolls its log itself.
+- **Vector's rights.** `NT SERVICE\HsmVector` may read `logs\` and pass through the data directory, nothing else.
+  The account's SID is computed from the service name, so the rights are there before the service is.
+- **The roll.** At 5 MB `hsm-agent.log` becomes `hsm-agent.1.log` (before 0.10.0 `hsm-agent.log.1`, a name `*.log`
+  does not match, so the lines Vector had not read at a roll were lost). Vector knows the file by its content and
+  goes on from its position. One rolled file is kept: a Vector stopped over two rolls loses the older lines. An old
+  `hsm-agent.log.1` is removed at the first roll. When the file cannot be moved (another program holds it), the
+  agent goes on appending to it and tries again after another 5 MB.
+- **No loop.** The agent logs changes of the product logs, not amounts; Vector's own log is in another folder.
+
 ## Product logs: CI and the elevated end-to-end smoke (#2040, part W2 step 7)
 
 The agent's lanes (`agent-windows-build.yml` per PR, `agent-release.yml` before a release) run on
@@ -1226,7 +1249,7 @@ unelevated: it installs services, trusts a certificate machine-wide and deletes 
 ## Logging
 
 `AgentRuntime` installs a fan-out `SetLogger`: the **rolling file** sink takes every line
-(`%ProgramData%\HSM Agent\logs\hsm-agent.log`, size-rolled to `.1`); the **Event Log** sink takes
+(`%ProgramData%\HSM Agent\logs\hsm-agent.log`, size-rolled to `hsm-agent.1.log`); the **Event Log** sink takes
 Error-level lines (plus explicit service start/stop INFORMATION entries). Console mode also mirrors to
 stderr. The collector's own dedup window keeps a flapping server from spamming the log.
 

@@ -94,9 +94,11 @@ namespace hsm::agent
 
     std::string AgentRuntime::ResolveComputerName() const
     {
-        if (!config_.ComputerNameIsAuto())
-            return config_.computer_name;
+        return config_.ComputerNameIsAuto() ? MachineName() : config_.computer_name;
+    }
 
+    std::string AgentRuntime::MachineName()
+    {
 #ifdef _WIN32
         // Physical DNS host name matches what the .NET collector reports for the local machine.
         wchar_t buffer[256];
@@ -377,6 +379,12 @@ namespace hsm::agent
                 collector.SetLogger(log_);
 
 #ifdef _WIN32
+            // Where this agent's own log is, for its own product only: the module "agent" of the template
+            // "HSM Agent template" the server ships, whatever the sensors' module is. By the machine's
+            // name: the server reads the folder on that host. Nothing while product logs are off.
+            if (config_.product_logs_enabled)
+                collector.ReportLogFolderFor(MachineName(), "agent", std::filesystem::path(LogDir()).u8string());
+
             product_logs = logs::MakeAgentProductLogs(config_.product_logs_enabled, collector.handle(),
                                                       std::filesystem::path(CurrentExePath()), log_, &opts);
             // Its thread fetches and posts through the collector: stopped before the collector goes,

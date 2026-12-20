@@ -94,6 +94,8 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         &logger,
     ));
 
+    report_own_logs(&collector, config, &logger);
+
     logger.info(format!(
         "starting: collector {} -> {}:{} (sensors under {})",
         hsm_collector::library_version_string(),
@@ -157,6 +159,28 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
     });
 
     Ok(())
+}
+
+/// The module the agents' own logs are known by on the server, whatever the collector's module is:
+/// the module of the template "HSM Agent template" the server ships.
+const LOG_MODULE: &str = "agent";
+
+/// Tell the server where this agent's own log files are, for this agent's product only. Named by the
+/// host they are on (the collector's computer name is empty by default), so that another agent of the
+/// same product does not set this folder aside. Nothing is reported while product logs are off here or
+/// the probe writes no file: the product then stays as it is.
+fn report_own_logs(collector: &Collector, config: &Config, logger: &Logger) {
+    let Some(folder) = logger.directory().filter(|_| config.product_logs.enabled) else {
+        return;
+    };
+    let host = hsm_linux_probe_logs::host_config::this_host_names()
+        .into_iter()
+        .next();
+    if let Err(error) =
+        collector.report_log_folder_for(host.as_deref(), LOG_MODULE, &folder.to_string_lossy())
+    {
+        logger.error(format!("cannot report the agent's log folder: {error}"));
+    }
 }
 
 /// How long a stop waits for the probe-only source threads before draining without them.

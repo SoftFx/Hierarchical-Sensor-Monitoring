@@ -1077,7 +1077,8 @@ defence is its input.
 
   `sinkHosts` are the only hosts a sink may post to (none by default: nothing is shipped until the
   log store is named); `readRoots` the folders a `file` source may read under, and the only log
-  folders Vector's unit sees; `deletionRoots` the folders log files may be deleted under
+  folders Vector's unit sees (since 0.20.0 the agent's own log folder, `/var/log/hsm-linux-probe`, is
+  one without being listed, for this agent's own product only); `deletionRoots` the folders log files may be deleted under
   (outside `/var/log/hsm` only when the source also says `deleteOutsideRoot`); `minRetentionSecs`
   the quiet period of the delivery-bound retention (below): how long a delivered file must stay
   unchanged before it goes, and the shortest retention of any source (a shorter one is raised to
