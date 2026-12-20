@@ -602,14 +602,19 @@ namespace HSMServer.Core.ProductLogs.Host
                     ? new SystemLogState(module, ModuleLogState.OtherProduct, StoredInOtherProduct, [])
                     : new SystemLogState(module, ModuleLogState.Waiting, "No host reports it yet.", []);
 
-            // A fault on one host before a permission another one waits for; a host where it is left out before one that reads it.
+            // A fault on one host before a permission another one waits for; a host that reads it before one where it is left out
+            // (the log is stored, from those hosts).
             var worst = states.MinBy(s => s.State switch
             {
-                ModuleLogState.NotAllowed => 1, ModuleLogState.Waiting => 2, ModuleLogState.Skipped => 3, ModuleLogState.Read => 4, _ => 0,
+                ModuleLogState.NotAllowed => 1, ModuleLogState.Waiting => 2, ModuleLogState.Read => 3, ModuleLogState.Skipped => 4, _ => 0,
             });
 
-            // The reason it is left out is the product's, the same on each host of the platform: no host named.
-            return new SystemLogState(module, worst.State, worst.Text is null ? null : worst.State == ModuleLogState.Skipped ? worst.Text : $"{worst.Host}: {worst.Text}", states);
+            // The reason it is left out is the product's, the same on each host of the platform: no host named. Read on some
+            // hosts and left out on others, the module is read and says why it is not on the others.
+            var leftOut = states.FirstOrDefault(s => s.State == ModuleLogState.Skipped)?.Text;
+            var said = worst.State is ModuleLogState.Skipped or ModuleLogState.Read ? leftOut : worst.Text is null ? null : $"{worst.Host}: {worst.Text}";
+
+            return new SystemLogState(module, worst.State, said, states);
         }
 
         private static IEnumerable<ProductLogHost> AgentsOf(IReadOnlyList<ProductLogHost> hosts) => (hosts ?? []).SelectMany(h => h.Others.Prepend(h));

@@ -435,7 +435,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         ModuleLogState.Skipped => "Not read",
                         _ => StateWord(system.State),
                     },
-                    Detail = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped ? null : system.Text,
+                    Detail = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped or ModuleLogState.Read ? null : system.Text,
                     // Not allowed yet is a permission waited for, not a fault.
                     Tone = system.State switch
                     {
@@ -443,7 +443,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         ModuleLogState.NotAllowed => Waiting,
                         _ => ToneOf(system.State),
                     },
-                    Note = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped ? system.Text : null,
+                    // Read on some hosts, left out on others: the reason under the state.
+                    Note = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped or ModuleLogState.Read ? system.Text : null,
                     Allow = [.. system.Hosts.Where(h => h.State == ModuleLogState.NotAllowed)
                         .Select(h => new LogProductAllowDto(h.Host, ModuleLogStates.AllowFolderWhere(h.Platform), ModuleLogStates.AllowSystemLogCommand(h.Platform)))],
                 });

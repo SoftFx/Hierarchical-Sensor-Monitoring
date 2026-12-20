@@ -121,7 +121,16 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Equal((ModuleLogState.Skipped, skipped.Skipped), (system.State, system.Text));
             Assert.Equal(ProductLogHostState.Applied, Assert.Single(hosts.GetProductHosts(hosts.GetStates(product.Id), [])).State);
 
-            Assert.Null(hosts.Get(product.Id, HostPlatform.Linux).WithSystemLog.Sources.Single(s => s.SourceId == SystemSource).Skipped);
+            var linux = hosts.Get(product.Id, HostPlatform.Linux).WithSystemLog;
+            Assert.Null(linux.Sources.Single(s => s.SourceId == SystemSource).Skipped);
+
+            // A Linux host reads it beside: the module is read, and says why the Windows host does not.
+            var component = linux.Sources.Single(s => s.SourceId == SystemSource).ComponentId;
+            await AddValueAsync(key, product, "web-1/.probe/Product logs/Configuration", $"{linux.Configuration.VersionFor(knownSources: true)} applied");
+            await AddValueAsync(key, product, $"web-1/.probe/Product logs/Sources/{component}", "ok");
+
+            system = SystemLog(logs, hosts, product);
+            Assert.Equal((ModuleLogState.Read, skipped.Skipped), (system.State, system.Text));
 
             // A channel the computer's log does not read takes nothing from it.
             Assert.True(logs.SetProductSources(product.Id, [events with { Channels = ["Windows PowerShell"] }], null, Admin).Success);
