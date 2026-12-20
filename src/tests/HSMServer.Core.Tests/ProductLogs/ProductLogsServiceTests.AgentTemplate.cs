@@ -1,4 +1,5 @@
 using HSMDatabase.AccessManager;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMDatabase.DatabaseWorkCore;
 using HSMDatabase.Settings;
 using HSMServer.Core.Cache;
@@ -64,6 +65,26 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Null(service.ReportModuleFolder(product.Id, "host-a", ProductLogsService.AgentModuleName, AgentFolder, Agent));
             Assert.Null(service.ReportModuleFolder(product.Id, "host-b", ProductLogsService.AgentModuleName, AgentFolder, Agent));
             Assert.Null(service.GetProduct(product.Id).Value.Model.ProductType);
+        }
+
+        // The agent was updated before the server: the server before stored the report and knew no template.
+        [Fact]
+        public async Task AReportAnEarlierServerStored_StillBringsTheTemplate_AtTheNextOne()
+        {
+            var product = await AddProductAsync();
+            _databaseCoreManager.DatabaseCore.PutProductLogs(new ProductLogsEntity
+            {
+                ProductId = product.Id,
+                ModuleFolders = [new LogModuleFolderEntity { Module = ProductLogsService.AgentModuleName, Folder = AgentFolder, Origin = (byte)LogSourceOrigin.Collector, Host = "host-a" }],
+            });
+
+            var service = CreateService();
+            Assert.Single(service.GetProduct(product.Id).Value.Model.ModuleFolders);
+            _records.Clear();
+
+            Assert.Null(service.ReportModuleFolder(product.Id, "host-a", ProductLogsService.AgentModuleName, AgentFolder, Agent));
+            Assert.Equal(ProductLogsService.AgentTemplateName, service.GetProduct(product.Id).Value.Model.ProductType);
+            Assert.DoesNotContain(_records, r => r.PropertyName == "Reported module folder");
         }
 
         [Theory]

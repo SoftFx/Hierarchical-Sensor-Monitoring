@@ -897,20 +897,22 @@ namespace HSMServer.Core.ProductLogs
                         ? $"The log folder is taken; {declaredKinds.Count - takenKinds.Count} of its {declaredKinds.Count} declared kinds are refused and not stored: {refusedKinds}"
                         : null;
 
+                // The first report of the product's agent decides whether the product takes the agent's template: also one
+                // a server before 3.46.26 already stored.
+                var decides = module == AgentModuleName && !current.AgentTemplateDecided;
+                var same = index >= 0 && rows[index] == next;
+
                 // The same report again changes nothing (a collector reports at every start); the answer is the same.
-                if (index >= 0 && rows[index] == next)
+                if (same && !decides)
                     return partial;
 
                 var change = new JournalAppender.Change("Reported module folder", index < 0 ? "" : DescribeReported(rows[index]), DescribeReported(next));
-
-                // The first report of the product's agent decides whether the product takes the agent's template.
-                var decides = module == AgentModuleName && !current.AgentTemplateDecided;
 
                 if (decides)
                     nextModel = nextModel with { AgentTemplateDecided = true };
 
                 // A failure of the database is the server's own: thrown, so that the collector sends the report again.
-                if (Save(product, nextModel, initiator, [change]) is { } failure)
+                if (Save(product, nextModel, initiator, same ? [] : [change]) is { } failure)
                     throw new InvalidOperationException(failure);
 
                 if (decides && TakesAgentTemplate(current))
