@@ -11,7 +11,8 @@ Two listeners:
   whatever scheme its config names), the routes the agent uses:
   - POST /api/sensors/... (the collector's values and commands over the HTTP transport): 200, every
     answer carries the directive `X-Hsm-Directive: log-configuration:<version>`; the `Product logs/`
-    values are recorded to <out>/sensors.jsonl;
+    values are recorded to <out>/sensors.jsonl, the log folders a collector reports to
+    <out>/folders.jsonl;
   - GET /api/agent/log-configuration?platform=windows with the access key in `Key` and
     `X-Agent-Platform: windows`: the host configuration of the current phase; each fetch is recorded
     to <out>/fetches.jsonl (refused ones too, with why);
@@ -25,7 +26,9 @@ host-configuration.windows.json, what the server composes for a Windows agent), 
 real host needs it: the sinks post to this store (gzip: the standard library has no zstd), the folder
 source outside the conventional root is dropped (no such folder here), the conventional root's
 retention is one day (the policy's minimum) so a file dated back is deletable, and the Event Log
-source is in phase 2 only. Everything else (masking, parsing, routing, guard, stamps) is the golden's.
+source is in phase 2 only. A source of the agent's own log is added (%ProgramData%\\HSM Agent\\logs,
+module agent, kind log), shaped as the golden's folder source: the policy does not list that folder,
+the agent allows it by itself. Everything else (masking, parsing, routing, guard, stamps) is the golden's.
 """
 
 import argparse
@@ -33,6 +36,7 @@ import base64
 import copy
 import gzip
 import json
+import os
 import socket
 import ssl
 import sys
@@ -43,6 +47,21 @@ from urllib.parse import parse_qs, urlsplit
 VERSIONS = {1: "e2esmoke1", 2: "e2esmoke2"}
 
 
+def agent_logs_source(folder_source):
+    """The golden's folder source, read from the agent's own log folder as the module agent."""
+    file = copy.deepcopy(folder_source)
+    file["name"] = "source-agent-logs.json"
+    source = file["spec"]["sources"].pop("src-win-folder")
+    source["root"] = os.environ["ProgramData"] + "\\HSM Agent\\logs"
+    source["include"] = ["*.log"]
+    stamp = file["spec"]["transforms"].pop("stamp-win-folder")
+    stamp["inputs"] = ["src-agent-logs"]
+    stamp["source"] = stamp["source"].replace('.module = "api"', '.module = "agent"').replace('.kind = "win"', '.kind = "log"')
+    file["spec"]["sources"]["src-agent-logs"] = source
+    file["spec"]["transforms"]["stamp-agent-logs"] = stamp
+    return file
+
+
 def compose(golden, phase, sink_port):
     configuration = copy.deepcopy(golden)
     configuration["version"] = VERSIONS[phase]
@@ -51,11 +70,12 @@ def compose(golden, phase, sink_port):
         name = file["name"]
         spec = file["spec"]
         if name == "source-win-folder.json":
+            files.append(agent_logs_source(file))
             continue
         if name == "source-events.json" and phase < 2:
             continue
         if name == "pipeline.json":
-            stamps = ["stamp-root"] + (["stamp-events"] if phase >= 2 else [])
+            stamps = ["stamp-root", "stamp-agent-logs"] + (["stamp-events"] if phase >= 2 else [])
             spec["transforms"]["logs_mask"]["inputs"] = stamps
             for sink in spec["sinks"].values():
                 sink["uri"] = sink["uri"].replace("https://logs.example.com/", f"https://localhost:{sink_port}/", 1)
@@ -139,6 +159,8 @@ def agent_handler(stub):
             for item in items if isinstance(items, list) else [items]:
                 if isinstance(item, dict) and "Product logs/" in str(item.get("Path", "")):
                     stub.record("sensors.jsonl", {"route": path, **item})
+                if isinstance(item, dict) and "Folder" in item:
+                    stub.record("folders.jsonl", item)
             self.answer(200, directive=True)
 
         def do_GET(self):

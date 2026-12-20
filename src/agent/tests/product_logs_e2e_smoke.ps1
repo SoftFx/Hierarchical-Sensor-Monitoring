@@ -30,6 +30,8 @@
 #      policy's minRetentionSecs) deleted by the agent with POSIX semantics (its name gone while this
 #      script still holds a read handle that shares delete); a file with an open writer kept, and
 #      deleted once the writer closes; a delivered file within the quiet period kept.
+#      The agent's own log: its folder reported as the module agent of this host, its lines in the
+#      store although the policy does not list the folder, and config.json closed to Vector.
 #   5. The Product logs sensors posted: Configuration "<version> applied", Vector running true,
 #      Sources/src-root ok, and the other paths of the shared table.
 #   6. A second version with the Event Log source (Application, System): fetched, applied with
@@ -428,7 +430,7 @@ try {
     Ok "fetched $($versions[1]) by agent $($fetch.agentVersion)"
     if (-not (Test-Path -LiteralPath (Join-Path $state 'handover\host-configuration.json'))) { throw "no handover\host-configuration.json" }
     Wait-Until "applied.json to say $($versions[1])" 90 { (Get-AppliedVersion) -eq $versions[1] } | Out-Null
-    foreach ($file in '00-base.json', 'pipeline.json', 'source-root.json') {
+    foreach ($file in '00-base.json', 'pipeline.json', 'source-root.json', 'source-agent-logs.json') {
         if (-not (Test-Path -LiteralPath (Join-Path $state "config\$file"))) { throw "config\$file was not written" }
     }
     Wait-Until 'HsmVector running' 60 { (Get-ServiceState $vectorService) -eq 'Running' } | Out-Null
@@ -472,6 +474,25 @@ try {
         if ($line.message -match "`r") { throw "a line kept its carriage return" }
     }
     Ok "$($lines.Count) lines in the store, module smoke-app, kind main, product gateway-eu, tenant 7:0"
+
+    Step "the agent's own log"
+    $agentLogs = Join-Path $agentData 'logs'
+    $thisHost = [Net.Dns]::GetHostName()
+    $report = Wait-Until 'the report of the log folder' 60 { Read-Jsonl 'folders.jsonl' | Select-Object -First 1 }
+    if ($report.Module -ne 'agent' -or $report.Folder -ne $agentLogs -or $report.ComputerName -ne $thisHost) {
+        throw "the agent reported $($report | ConvertTo-Json -Compress), not module agent, folder $agentLogs of $thisHost"
+    }
+    $own = Wait-Until "a line of the agent's own log in the store" 120 {
+        Read-Jsonl 'sink.jsonl' | Where-Object { $_.line.module -eq 'agent' } | Select-Object -First 1
+    }
+    if ($own.line.kind -ne 'log' -or $own.line.file -ne $agentLog) { throw "the agent's line came as $($own | ConvertTo-Json -Compress -Depth 4), not kind log of $agentLog" }
+    # Vector reads the log folder through its own ACE; the configuration with the access key has none.
+    $vectorAccount = "NT SERVICE\$vectorService"
+    $canRead = { param($path) @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference.Value -eq $vectorAccount }).Count -gt 0 }
+    if (-not (& $canRead $agentLog)) { throw "$agentLog has no ACE of $vectorAccount" }
+    if (& $canRead (Join-Path $agentData 'config.json')) { throw "config.json, which holds the access key, has an ACE of $vectorAccount" }
+    if (@(Read-Jsonl 'sink.jsonl' | Where-Object { ($_.line | ConvertTo-Json -Compress -Depth 6).Contains($accessKey) }).Count -gt 0) { throw "a stored line holds the access key" }
+    Ok "reported as module agent, read by Vector, config.json closed to it"
 
     Step 'deletion'
     # The deletion rule runs at most once per deletion period (300 s, deletion_period_secs), the

@@ -47,6 +47,9 @@ namespace hsm::agent
     private:
         hsm::collector::CollectorOptions BuildOptions() const;
         std::string ResolveComputerName() const;
+
+        // The machine's own name, whatever the config says; empty when it cannot be read.
+        static std::string MachineName();
         void Log(hsm::collector::LogLevel level, const std::string& message) const;
         void WaitForStop();
         /// WaitForStop for a config that names a retired server port (#1655): while waiting, checks

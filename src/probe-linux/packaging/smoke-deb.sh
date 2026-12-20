@@ -293,10 +293,11 @@ VVPASSWD="$(getent passwd hsm-vector-validate)" || fail "postinst did not create
 HDROP=/etc/systemd/system/hsm-linux-probe-logs.service.d/policy.conf
 [[ "$(grep -E '^(Bind|ReadWrite)' "$HDROP" 2>&1)" == "BindPaths=-/run/hsm-linux-probe-view/delete/var/log/hsm:/var/log/hsm" ]] ||
     fail "the logs helper's policy drop-in is missing or wrong: $(cat "$HDROP" 2>&1)"
-# Vector's view of the host from the default policy: /var/log/hsm only, from its view, no journal,
+# Vector's view of the host from the default policy: /var/log/hsm and the agent's own logs, from its view, no journal,
 # no Docker socket.
 VDROP=/etc/systemd/system/hsm-vector.service.d/policy.conf
-[[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm" ]] ||
+[[ "$(grep -E '^Bind' "$VDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm
+BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm-linux-probe:/var/log/hsm-linux-probe" ]] ||
     fail "Vector's policy drop-in is missing or wrong: $(cat "$VDROP" 2>&1)"
 grep -qx 'Environment=MALLOC_CONF=narenas:2' /lib/systemd/system/hsm-vector.service ||
     fail "hsm-vector.service does not limit the allocator's arenas"
@@ -316,6 +317,7 @@ hsm-linux-probe-logs --policy "$CONTAINERS/policy.json" --unit-folder "$CONTAINE
     fail "the logs helper wrote no drop-ins for a policy with containers"
 CDROP="$CONTAINERS/units/hsm-vector.service.d/policy.conf"
 [[ "$(grep -E '^[^#[]' "$CDROP" 2>&1)" == "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm:/var/log/hsm
+BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm-linux-probe:/var/log/hsm-linux-probe
 BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/lib/docker/containers:/var/lib/docker/containers" ]] ||
     fail "Vector's drop-in for a policy with containers is wrong: $(cat "$CDROP" 2>&1)"
 # Each unit requires the unit that makes its view, which is part of it.

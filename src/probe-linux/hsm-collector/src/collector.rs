@@ -319,6 +319,34 @@ impl Collector {
         })
     }
 
+    /// Tell the server which folder `module` writes its log files to on `computer_name` (`None`: the
+    /// collector's own computer name). The sensors stay under the collector's module. The last
+    /// folder is the one sent, by every start and at once while running.
+    pub fn report_log_folder_for(
+        &self,
+        computer_name: Option<&str>,
+        module: &str,
+        folder: &str,
+    ) -> Result<()> {
+        let computer_name = computer_name
+            .map(|name| cstring("log folder computer name", name))
+            .transpose()?;
+        let module = cstring("log folder module", module)?;
+        let folder = cstring("log folder", folder)?;
+        let _guard = self.lock();
+        // SAFETY: valid handle and NUL-terminated strings, all copied during the call.
+        self.check("report the log folder", unsafe {
+            sys::hsm_collector_report_log_folder_for(
+                self.handle,
+                computer_name
+                    .as_ref()
+                    .map_or(ptr::null(), |name| name.as_ptr()),
+                module.as_ptr(),
+                folder.as_ptr(),
+            )
+        })
+    }
+
     /// Install the Linux `/proc` metric-source factory so the default host sensors report live
     /// values. Must be called before [`Collector::start`].
     ///

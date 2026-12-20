@@ -33,7 +33,7 @@ if(CMAKE_HOST_WIN32 AND NOT DEFINED VCPKG_TARGET_TRIPLET)
     set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "vcpkg triplet for the self-contained agent build")
 endif()
 
-project(HsmAgent VERSION 0.9.16 LANGUAGES CXX)
+project(HsmAgent VERSION 0.10.0 LANGUAGES CXX)
 
 if(MSVC)
     # Static CRT (/MT) to match the static triplet — the exe must run on a clean machine with no VC++
@@ -69,7 +69,7 @@ hsm_agent_set_warnings(hsm_agent_config)
 # Agent paths + the protected data-dir DACL (#1279). Win32-only; a library of its own so the ACL tests
 # drive the real EnsureDirectories() rather than a copy of it.
 if(WIN32)
-    add_library(hsm_agent_paths STATIC src/paths.cpp src/dir_acl.cpp)
+    add_library(hsm_agent_paths STATIC src/paths.cpp src/dir_acl.cpp src/service/service_sid.cpp)
     target_include_directories(hsm_agent_paths PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(hsm_agent_paths PUBLIC cxx_std_17)
     target_link_libraries(hsm_agent_paths PUBLIC advapi32 shell32 ole32)
@@ -176,6 +176,10 @@ endif()
 if(HSM_AGENT_BUILD_TESTS)
     enable_testing()
     add_executable(hsm_agent_tests tests/agent_tests.cpp)
+    if(WIN32)
+        target_sources(hsm_agent_tests PRIVATE src/logging/file_logger.cpp)
+        target_link_libraries(hsm_agent_tests PRIVATE hsm_collector_cpp)
+    endif()
     target_link_libraries(hsm_agent_tests PRIVATE hsm_agent_config)
     hsm_agent_set_warnings(hsm_agent_tests)
 
@@ -217,6 +221,7 @@ if(HSM_AGENT_BUILD_TESTS)
                 agent_dir_acl_admin_reads_and_rewrites_config
                 agent_config_rewrite_replaces_planted_temp_file
                 agent_dir_acl_refuses_reparse_points
+                agent_log_rolls_to_a_name_vector_reads
                 agent_service_binary_path_names_the_exe
                 agent_server_http_speaks_tls_only
                 agent_update_paths_follow_running_exe

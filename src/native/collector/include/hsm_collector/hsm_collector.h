@@ -17,7 +17,7 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 20
+#define HSM_COLLECTOR_VERSION_MINOR 21
 #define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
@@ -781,6 +781,20 @@ hsm_result_t hsm_collector_get_registration_json(
    only the latest folder waits. Stop does not wait for a retry. Callable from any thread,
    concurrently with Start and Stop; never throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
+
+/* hsm_collector_report_log_folder for a host and module other than the options' (since 0.21.0): a
+   program whose sensors are under one node and whose logs are known to the server under another name
+   (the HSM agents: their own logs are the module "agent" of the host they run on, whatever their
+   `module` and `computer_name` options say). NULL: the option's value; a computer_name of "" names no
+   host. Everything else is hsm_collector_report_log_folder's: the collector keeps one report, so the last call of
+   either wins, and the sensors stay where they are.
+   - HSM_RESULT_INVALID_ARGUMENT: as hsm_collector_report_log_folder, or a module that is whitespace-only.
+   - HSM_RESULT_INVALID_STATE: a NULL module in a collector without one, or a disposed collector. */
+hsm_result_t hsm_collector_report_log_folder_for(
+    hsm_collector_t* collector,
+    const char* computer_name,
+    const char* module,
+    const char* folder);
 
 /* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a
    product type's tree on the server, with its parsing inline. All strings are UTF-8, read during the

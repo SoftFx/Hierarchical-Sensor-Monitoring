@@ -102,7 +102,9 @@ as the installed exe (a copy is refused) (#2026; both need the installed service
 
 Install drops the service `HSMAgent` as **Automatic (Delayed)** with crash auto-restart, and
 registers the `HSMAgent` Event Log source. Logs go to the Windows **Application** Event Log
-(errors) and to `%ProgramData%\HSM Agent\logs\hsm-agent.log` (everything).
+(errors) and to `%ProgramData%\HSM Agent\logs\hsm-agent.log` (everything; at 5 MB it
+is rolled to `hsm-agent.1.log`, one rolled file is kept). With `productLogs.enabled` this folder is
+shipped to the product's logs as the module `agent`.
 
 ## Configuration
 

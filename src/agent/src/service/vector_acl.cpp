@@ -17,7 +17,6 @@
 #include <windows.h>
 
 #include <sddl.h>
-#include <winternl.h>
 
 namespace hsm::agent::vector
 {
@@ -142,31 +141,6 @@ namespace hsm::agent::vector
     std::string ReadRootAce(const std::string& vector) { return Ace("A", "OICI", Hex(rights::kReadExecute), vector); }
 
     std::string ReadRootParentAce(const std::string& vector) { return Ace("A", "", Hex(rights::kPassThrough), vector); }
-
-    std::string ServiceSidString(const std::wstring& service_name)
-    {
-        // RtlCreateServiceSid (ntifs.h) is what the SCM derives the virtual account's SID with.
-        using Fn = LONG(NTAPI*)(PUNICODE_STRING, PSID, PULONG);
-        static const Fn create = reinterpret_cast<Fn>(
-            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlCreateServiceSid")));
-        if (create == nullptr || service_name.empty() || service_name.size() > 256)
-            return {};
-        std::wstring name = service_name;
-        UNICODE_STRING text{};
-        text.Buffer = name.data();
-        text.Length = static_cast<USHORT>(name.size() * sizeof(wchar_t));
-        text.MaximumLength = text.Length;
-        BYTE sid[SECURITY_MAX_SID_SIZE]{};
-        ULONG size = sizeof(sid);
-        if (create(&text, sid, &size) < 0)
-            return {};
-        LPWSTR string_sid = nullptr;
-        if (!ConvertSidToStringSidW(sid, &string_sid))
-            return {};
-        const std::string out = std::filesystem::path(string_sid).u8string();
-        LocalFree(string_sid);
-        return out;
-    }
 
     std::string WindowsPolicyExample(const std::wstring& program_data)
     {

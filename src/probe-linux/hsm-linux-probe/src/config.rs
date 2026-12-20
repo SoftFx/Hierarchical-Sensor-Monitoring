@@ -458,8 +458,9 @@ pub enum Transport {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoggingConfig {
-    /// Directory for the rolling probe log. `None` logs to stderr only (journal capture).
-    #[serde(default)]
+    /// Directory for the rolling probe log, [`DEFAULT_LOG_DIRECTORY`] when the key is left out.
+    /// `null` logs to stderr only (journal capture).
+    #[serde(default = "default_log_directory")]
     pub directory: Option<PathBuf>,
     /// `debug`, `info`, `warn` or `error`.
     #[serde(default = "default_log_level")]
@@ -469,10 +470,18 @@ pub struct LoggingConfig {
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
-            directory: None,
+            directory: default_log_directory(),
             level: default_log_level(),
         }
     }
+}
+
+/// The unit's `LogsDirectory=`: the one folder of the agent Vector may read by default
+/// (`hsm_linux_probe_logs::policy::AGENT_LOGS`).
+pub const DEFAULT_LOG_DIRECTORY: &str = hsm_linux_probe_logs::policy::AGENT_LOGS;
+
+fn default_log_directory() -> Option<PathBuf> {
+    Some(PathBuf::from(DEFAULT_LOG_DIRECTORY))
 }
 
 /// The probe's module node (#1496).
@@ -739,6 +748,14 @@ mod tests {
         assert_eq!(config.hsm.package_collect_period_sec, 15);
         assert_eq!(config.hsm.request_timeout_sec, 30);
         assert_eq!(config.logging.level, "info");
+        // The log file is on unless it is switched off with null.
+        assert_eq!(
+            config.logging.directory,
+            Some(PathBuf::from("/var/log/hsm-linux-probe"))
+        );
+        let journal_only = MINIMAL.trim_end().trim_end_matches('}').to_string()
+            + r#", "logging": { "directory": null } }"#;
+        let config = Config::parse(&journal_only).expect("parse");
         assert_eq!(config.logging.directory, None);
         assert_eq!(config.shutdown_timeout_sec, 10);
     }

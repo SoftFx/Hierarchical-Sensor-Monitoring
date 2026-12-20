@@ -123,6 +123,9 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+/// The folder the Linux agent writes its own log to (its unit's `LogsDirectory=`).
+pub const AGENT_LOGS: &str = "/var/log/hsm-linux-probe";
+
 fn default_read_roots() -> Vec<PathBuf> {
     vec![PathBuf::from(CONVENTIONAL_ROOT)]
 }
@@ -167,6 +170,20 @@ fn valid_unit_pattern(pattern: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b":_.@-*?[]".contains(&b))
 }
 
+/// The file's read roots and the agent's own log folder, which every host allows whatever its file
+/// says: files written before the agent shipped its log name only their own folders. A root that
+/// already covers it stays alone.
+fn with_agent_logs(mut roots: Vec<PathBuf>, platform: &Platform) -> Vec<PathBuf> {
+    let own = &platform.agent_logs;
+    if !roots
+        .iter()
+        .any(|root| platform::is_under(own, root, platform.flavor))
+    {
+        roots.push(own.clone());
+    }
+    roots
+}
+
 /// `path` is absolute and has no `.`, `..` or empty component (Linux's rules,
 /// [`platform::is_plain_absolute`]). Checked on the text: `Path::components` drops an interior
 /// `.` silently.
@@ -181,11 +198,15 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
 }
 
 impl Policy {
-    /// The defaults of a host: nothing shipped, the conventional root read and deleted in.
+    /// The defaults of a host: nothing shipped, the conventional root read and deleted in, the
+    /// agent's own logs read.
     pub fn defaults_for(platform: Platform) -> Policy {
         Policy {
             sink_hosts: Vec::new(),
-            read_roots: vec![platform.conventional_root.clone()],
+            read_roots: vec![
+                platform.conventional_root.clone(),
+                platform.agent_logs.clone(),
+            ],
             deletion_roots: vec![platform.conventional_root.clone()],
             min_retention_secs: default_min_retention_secs(),
             delete_undelivered: default_delete_undelivered(),
@@ -210,7 +231,7 @@ impl Policy {
                 let file: LinuxFile = serde_json::from_str(text).map_err(does_not_parse)?;
                 Policy {
                     sink_hosts: file.sink_hosts,
-                    read_roots: file.read_roots,
+                    read_roots: with_agent_logs(file.read_roots, &platform),
                     deletion_roots: file.deletion_roots,
                     min_retention_secs: file.min_retention_secs,
                     delete_undelivered: file.delete_undelivered,
@@ -223,9 +244,13 @@ impl Policy {
             PathFlavor::Windows => {
                 let file: WindowsFile = serde_json::from_str(text).map_err(does_not_parse)?;
                 let defaults = Policy::defaults_for(platform);
+                let platform = &defaults.platform;
                 Policy {
                     sink_hosts: file.sink_hosts,
-                    read_roots: file.read_roots.unwrap_or(defaults.read_roots),
+                    read_roots: match file.read_roots {
+                        Some(roots) => with_agent_logs(roots, platform),
+                        None => defaults.read_roots,
+                    },
                     deletion_roots: file.deletion_roots.unwrap_or(defaults.deletion_roots),
                     min_retention_secs: file.min_retention_secs,
                     delete_undelivered: file.delete_undelivered,
@@ -432,6 +457,24 @@ impl Policy {
                 self.file()
             ))
         }
+    }
+
+    /// [`Policy::check_read`] of the folder of `pattern`, for the source `component`. The agent's own
+    /// log is its own product's: a source of another product this agent serves (a tagged name) may
+    /// not read it, although the host allows the folder, nor reach it with wildcards from a folder
+    /// above it that the host allows.
+    pub fn check_read_by(&self, component: &str, pattern: &str) -> Result<(), String> {
+        self.check_read(Path::new(platform::pattern_folder(pattern, self.flavor())))?;
+        let own = &self.platform.agent_logs;
+        if crate::additional::tag_of_name(component).is_some()
+            && platform::may_reach(pattern, own, self.flavor())
+        {
+            return Err(format!(
+                "'{pattern}' reads the agent's own log folder '{}': read for the agent's own product only",
+                own.display()
+            ));
+        }
+        Ok(())
     }
 
     /// May a delivered file at `path` be deleted, for a source that does or does not allow
@@ -701,8 +744,11 @@ pub fn allow_read_root(text: &str, platform: Platform, folder: &str) -> Result<A
         PathFlavor::Posix => trimmed.to_string(),
         PathFlavor::Windows => trimmed.replace('/', "\\"),
     });
+    let agent_logs = platform::is_under(&folder, &platform.agent_logs, flavor);
     if let Some(own) = agent_folders(&platform).into_iter().find(|own| {
-        platform::is_under(&folder, own, flavor) || platform::is_under(own, &folder, flavor)
+        !agent_logs
+            && (platform::is_under(&folder, own, flavor)
+                || platform::is_under(own, &folder, flavor))
     }) {
         return Err(format!(
             "'{}' is or holds the agent's own folder '{}' (its configuration and logins): it is not a log folder; nothing was changed",
@@ -723,13 +769,15 @@ pub fn allow_read_root(text: &str, platform: Platform, folder: &str) -> Result<A
 
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(text).map_err(|error| format!("{file} does not parse: {error}"))?;
-    // A file without readRoots reads the conventional root: it stays a root.
-    let mut roots = policy.read_roots.clone();
-    roots.push(folder.clone());
-    let roots: Vec<String> = roots
-        .iter()
-        .map(|root| root.to_string_lossy().into_owned())
-        .collect();
+    // A file without readRoots reads the conventional root: it stays a root. The agent's own log
+    // folder is allowed without being listed, so it is not written.
+    let mut roots: Vec<serde_json::Value> = match fields.get("readRoots") {
+        Some(serde_json::Value::Array(listed)) => listed.clone(),
+        _ => vec![serde_json::json!(platform
+            .conventional_root
+            .to_string_lossy())],
+    };
+    roots.push(serde_json::json!(folder.to_string_lossy()));
     fields.insert("readRoots".into(), serde_json::json!(roots));
     let keys = match flavor {
         PathFlavor::Posix => LINUX_KEYS,
@@ -882,6 +930,11 @@ mod tests {
         assert!(policy.check_read(Path::new("/etc")).is_err());
         assert!(policy.check_read(Path::new("/var/logs")).is_err());
         let conventional = Path::new(CONVENTIONAL_ROOT);
+        assert!(!policy.may_delete(
+            Path::new("/var/log/hsm-linux-probe/a.log"),
+            true,
+            conventional
+        ));
         assert!(policy.may_delete(Path::new("/var/log/hsm/app/a.log"), false, conventional));
         assert!(!policy.may_delete(Path::new("/var/log/other/a.log"), true, conventional));
         assert!(!policy.may_delete(Path::new("/var/log/hsm/../a.log"), true, conventional));
@@ -928,7 +981,10 @@ mod tests {
         ));
         assert!(!defaults.contains("/var/log/journal"));
         assert!(!defaults.contains("docker"));
-        assert_eq!(defaults.matches("Paths=").count(), 1);
+        assert!(defaults.contains(
+            "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/var/log/hsm-linux-probe:/var/log/hsm-linux-probe\n"
+        ));
+        assert_eq!(defaults.matches("Paths=").count(), 2);
         let policy = Policy::parse(
             r#"{"readRoots": ["/var/log/hsm", "/srv/app/logs", "/var/log/hsm/app", "/srv/app/logs"],
                 "journaldUnits": ["nginx.service"], "containers": ["app-"]}"#,
@@ -938,10 +994,11 @@ mod tests {
         assert!(text.contains(
             "BindReadOnlyPaths=-/run/hsm-linux-probe-view/read/srv/app/logs:/srv/app/logs\n"
         ));
-        // A root inside another and a repeated one are bound once, by the outer one.
+        // A root inside another and a repeated one are bound once, by the outer one. The agent's own
+        // log folder is beside the file's roots.
         assert_eq!(
             text.matches("BindReadOnlyPaths=-/run/").count(),
-            3,
+            4,
             "{text}"
         );
         assert!(!text.contains("/var/log/hsm/app"));
@@ -979,7 +1036,7 @@ mod tests {
                 own_bind || root == DOCKER_CONTAINERS,
                 "{text}"
             );
-            assert_eq!(text.matches("Paths=").count(), 1 + usize::from(own_bind));
+            assert_eq!(text.matches("Paths=").count(), 2 + usize::from(own_bind));
             assert!(!text.contains("docker.sock"));
         }
         assert_eq!(Policy::default().docker_containers(), None);
@@ -1072,7 +1129,10 @@ mod tests {
         assert_eq!(defaults, Policy::defaults_for(windows()));
         assert_eq!(
             defaults.read_roots,
-            vec![PathBuf::from(r"C:\ProgramData\HSM\logs")]
+            vec![
+                PathBuf::from(r"C:\ProgramData\HSM\logs"),
+                PathBuf::from(r"C:\ProgramData\HSM Agent\logs")
+            ]
         );
         assert!(defaults.event_log_channels.is_empty());
         let conventional = defaults.platform.conventional_root.clone();
@@ -1162,7 +1222,11 @@ mod tests {
         assert_eq!(
             after,
             Policy {
-                read_roots: vec!["/var/log/hsm".into(), "/srv/billing/logs".into()],
+                read_roots: vec![
+                    "/var/log/hsm".into(),
+                    "/srv/billing/logs".into(),
+                    AGENT_LOGS.into()
+                ],
                 ..before
             }
         );
@@ -1175,6 +1239,72 @@ mod tests {
                 root: "/srv/billing/logs".into()
             }
         );
+    }
+
+    /// Every host reads the agent's own log folder, whatever its file says, on both platforms and
+    /// for the own product only; nothing else of the agent's is opened with it.
+    #[test]
+    fn the_agents_own_logs_are_read_for_its_own_product_only() {
+        for (text, platform, logs, beside) in [
+            (
+                "{}",
+                Platform::linux(),
+                AGENT_LOGS,
+                "/var/lib/hsm-linux-probe",
+            ),
+            (
+                r#"{"readRoots": ["/srv/logs"]}"#,
+                Platform::linux(),
+                AGENT_LOGS,
+                "/etc/hsm-linux-probe",
+            ),
+            (
+                r#"{"readRoots": []}"#,
+                windows(),
+                r"c:\programdata\hsm agent\logs",
+                r"C:\ProgramData\HSM Agent",
+            ),
+        ] {
+            let policy = Policy::parse_for(text, platform.clone()).unwrap();
+            let pattern = format!(
+                "{logs}{}*.log",
+                if logs.contains('\\') { '\\' } else { '/' }
+            );
+            assert!(policy.check_read_by("src-agent", &pattern).is_ok());
+            let error = policy
+                .check_read_by("p0000000a-src-agent", &pattern)
+                .unwrap_err();
+            assert!(error.contains("own product only"), "{error}");
+            assert!(policy.check_read(Path::new(beside)).is_err());
+            assert!(matches!(
+                allow_read_root(text, platform, logs).unwrap(),
+                Allowed::Covered { .. }
+            ));
+        }
+        // A listed folder above it covers it: one root, and other products still do not read it.
+        let policy = Policy::parse(r#"{"readRoots": ["/var/log"]}"#).unwrap();
+        assert_eq!(policy.read_roots, vec![PathBuf::from("/var/log")]);
+        for (pattern, reaches) in [
+            ("/var/log/hsm-linux-probe/*.log", true),
+            ("/var/log/*/*.log", true),
+            ("/var/log/hsm-*probe/*.log", true),
+            ("/var/log/**/*.log", true),
+            ("/var/log/*.log", false),
+            ("/var/log/app*/*.log", false),
+            ("/var/log/hsm/*/*.log", false),
+        ] {
+            let other = policy.check_read_by("p0000000a-src-app", pattern);
+            assert_eq!(other.is_err(), reaches, "{pattern}: {other:?}");
+            assert!(policy.check_read_by("src-app", pattern).is_ok());
+        }
+        let policy = Policy::parse_for(r#"{"readRoots": ["C:\\ProgramData"]}"#, windows()).unwrap();
+        for (pattern, reaches) in [
+            (r"C:\ProgramData\hsm agen*\logs\*.log", true),
+            (r"C:\ProgramData\App\logs\*.log", false),
+        ] {
+            let other = policy.check_read_by("p0000000a-src-app", pattern);
+            assert_eq!(other.is_err(), reaches, "{pattern}: {other:?}");
+        }
     }
 
     /// A folder a listed root covers changes nothing; a file without readRoots (or no file, `{}`)

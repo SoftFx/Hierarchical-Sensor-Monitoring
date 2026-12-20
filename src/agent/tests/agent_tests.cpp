@@ -11,9 +11,11 @@
 #ifdef _WIN32
 #include "agent/apply_update.hpp"
 #include "agent/dir_acl.hpp"
+#include "agent/file_logger.hpp"
 #include "agent/paths.hpp"
 #include "agent/server_http.hpp"
 #include "agent/update_checks.hpp"
+#include "agent/vector_acl.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -857,27 +859,44 @@ namespace
 
     // No ACE may name Users / Everyone / Authenticated Users, and only SYSTEM + Administrators may be
     // granted anything at all (that also rules out the test runner's own user SID inherited from %TEMP%).
-    void CheckOnlySystemAndAdmins(const DaclInfo& info, const std::string& what)
+    const std::string& VectorSid()
+    {
+        static const std::string sid = hsm::agent::vector::ServiceSidString(L"HsmVector");
+        return sid;
+    }
+
+    // `vector`: the folder or file is one the agent's Vector has an ACE on.
+    void CheckOnlySystemAndAdmins(const DaclInfo& info, const std::string& what, bool vector = false)
     {
         Check(info.read, what + ": DACL readable");
         for (const char* wide : { kUsersSid, kEveryoneSid, kAuthenticatedUsersSid })
             Check(!HasAceFor(info, wide), what + ": no ACE for wide principal " + wide);
         for (const auto& ace : info.aces)
-            Check(ace.sid == kSystemSid || ace.sid == kAdminsSid, what + ": unexpected ACE for " + ace.sid);
+            Check(ace.sid == kSystemSid || ace.sid == kAdminsSid || (vector && ace.sid == VectorSid()), what + ": unexpected ACE for " + ace.sid);
         Check(HasAceFor(info, kSystemSid), what + ": SYSTEM has an ACE");
         Check(HasAceFor(info, kAdminsSid), what + ": Administrators has an ACE");
     }
 
     // A hardened directory: protected, exactly SYSTEM + Administrators, explicit full control that
-    // sub-folders and files inherit — icacls shows `(OI)(CI)(F)` and no `(I)`.
-    void CheckHardenedDirectory(const std::filesystem::path& path, const std::string& what)
+    // sub-folders and files inherit — icacls shows `(OI)(CI)(F)` and no `(I)`. Beside them the agent's Vector:
+    // it reads `logs` and what is in it, and passes through the data dir alone.
+    void CheckHardenedDirectory(const std::filesystem::path& path, const std::string& what, bool logs = false)
     {
         const DaclInfo info = ReadDacl(path);
-        CheckOnlySystemAndAdmins(info, what);
+        CheckOnlySystemAndAdmins(info, what, true);
         Check(info.is_protected, what + ": DACL is protected (inheritance from the parent disabled)");
-        CheckEq(info.aces.size(), std::size_t{ 2 }, what + ": exactly two ACEs");
+        CheckEq(info.aces.size(), std::size_t{ 3 }, what + ": exactly three ACEs");
         for (const auto& ace : info.aces)
         {
+            if (ace.sid == VectorSid())
+            {
+                namespace rights = hsm::agent::vector::rights;
+                Check(ace.type == ACCESS_ALLOWED_ACE_TYPE, what + ": allow ACE for Vector");
+                Check(ace.mask == (logs ? rights::kReadExecute : rights::kPassThrough), what + ": Vector's rights");
+                Check((ace.flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) == (logs ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0),
+                      what + ": Vector's inheritance");
+                continue;
+            }
             Check(ace.type == ACCESS_ALLOWED_ACE_TYPE, what + ": allow ACE for " + ace.sid);
             Check(ace.mask == FILE_ALL_ACCESS, what + ": full control for " + ace.sid);
             Check((ace.flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE),
@@ -1096,9 +1115,13 @@ namespace
 
             Check(hsm::agent::ProgramDataAgentDir() == dir.data().wstring(), run + "agent paths follow the redirected %ProgramData%");
             CheckHardenedDirectory(dir.data(), run + "data dir");
-            CheckHardenedDirectory(dir.logs(), run + "logs dir");
+            CheckHardenedDirectory(dir.logs(), run + "logs dir", true);
             CheckOnlySystemAndAdmins(ReadDacl(dir.config()), run + "existing config.json");
-            CheckOnlySystemAndAdmins(ReadDacl(dir.logs() / "hsm-agent.log"), run + "existing log file");
+            CheckOnlySystemAndAdmins(ReadDacl(dir.logs() / "hsm-agent.log"), run + "existing log file", true);
+            // Unelevated, the data dir's step has already locked this process out of logs, so the second step cannot
+            // reach the files in it; the agent itself runs as SYSTEM or elevated.
+            if (IsElevatedAdmin())
+                Check(HasAceFor(ReadDacl(dir.logs() / "hsm-agent.log"), VectorSid().c_str()), run + "Vector reads the existing log file");
         }
     }
 
@@ -1188,6 +1211,45 @@ namespace
         if (held != INVALID_HANDLE_VALUE)
             CloseHandle(held);
 
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // A roll keeps the old lines under a name a module's folder is read for (.log), replaces the previous rolled
+    // file and the name of agents before 0.10.0, and never empties a file it could not move away.
+    void LogRollsToANameVectorReads()
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("hsm_agent_log_roll_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        const auto path = dir / "hsm-agent.log";
+        const auto rolled = dir / "hsm-agent.1.log";
+        WriteFileBytes(dir / "hsm-agent.log.1", "rolled by an older agent\n");
+        {
+            hsm::agent::FileLogger log(path.wstring(), hsm::collector::LogLevel::Info, 80);
+            log.Write(hsm::collector::LogLevel::Info, "first line of the log, forty characters");
+            // As Vector holds it: shared for deletion, so the file can be moved away.
+            HANDLE held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(held != INVALID_HANDLE_VALUE, "setup: hold the log open as Vector does");
+            log.Write(hsm::collector::LogLevel::Error, "second line of the log, forty character");
+            Check(ReadFileBytes(rolled).find("first line") != std::string::npos, "the old lines are in hsm-agent.1.log");
+            Check(ReadFileBytes(path).find("second line") != std::string::npos, "the new line is in hsm-agent.log");
+            Check(ReadFileBytes(path).find("first line") == std::string::npos, "the log starts anew");
+            Check(!std::filesystem::exists(dir / "hsm-agent.log.1", ec), "the rolled file of an older agent is gone");
+            CloseHandle(held);
+
+            log.Write(hsm::collector::LogLevel::Info, "third line of the log, forty characters");
+            Check(ReadFileBytes(rolled).find("second line") != std::string::npos, "the next roll replaces the rolled file");
+
+            held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(held != INVALID_HANDLE_VALUE, "setup: hold the log open without sharing its deletion");
+            log.Write(hsm::collector::LogLevel::Info, "fourth line of the log, forty character");
+            const std::string kept = ReadFileBytes(path);
+            Check(kept.find("third line") != std::string::npos && kept.find("fourth line") != std::string::npos,
+                  "a file that cannot be moved away is written on, not emptied");
+            CloseHandle(held);
+        }
         std::filesystem::remove_all(dir, ec);
     }
 
@@ -2375,6 +2437,7 @@ namespace
             { "agent_dir_acl_is_protected_system_and_admins_only", DirAclIsProtectedSystemAndAdminsOnly },
             { "agent_dir_acl_admin_reads_and_rewrites_config", DirAclAdminReadsAndRewritesConfig },
             { "agent_config_rewrite_replaces_planted_temp_file", ConfigRewriteReplacesPlantedTempFile },
+            { "agent_log_rolls_to_a_name_vector_reads", LogRollsToANameVectorReads },
             { "agent_dir_acl_refuses_reparse_points", DirAclRefusesReparsePoints },
             { "agent_service_binary_path_names_the_exe", ServiceBinaryPathNamesTheExe },
             { "agent_server_http_speaks_tls_only", ServerHttpSpeaksTlsOnly },

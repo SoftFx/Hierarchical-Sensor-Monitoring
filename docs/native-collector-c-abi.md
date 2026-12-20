@@ -156,6 +156,11 @@ by `find_package(hsm_collector)` tracks this ABI semver.
 
 Version history:
 
+- **0.21.0** (#2118) — additive: `hsm_collector_report_log_folder_for(collector, computer_name, module, folder)`
+  reports a log folder under another computer name and module than the collector's options name; NULL takes the
+  option's value. C++: `Collector::ReportLogFolderFor`. The HSM agents use it: their collector's own names
+  (`HSM Agent`, `.probe`) are no module names of the server. Same rules, retries and wire as
+  `hsm_collector_report_log_folder`, and one report per collector: the last call of either wins. The managed collector has no such call.
 - **0.20.0** (#2040) — additive: one GET on the collector's server for the host, `hsm_collector_server_get` (with
   the callbacks `hsm_server_get_response_callback_t` and `hsm_server_get_cancel_callback_t`). The HSM agents fetch
   what a server directive names with it, over the collector's own address, TLS settings, request timeout and

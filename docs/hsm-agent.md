@@ -238,7 +238,7 @@ key belongs to (note the literal `.computer` segment). Verify via the server UI 
 ## Troubleshooting
 
 - **Logs.** Errors go to the Windows **Application Event Log** (source `HSMAgent`); everything goes to
-  `%ProgramData%\HSM Agent\logs\hsm-agent.log` (rolled to `.log.1`).
+  `%ProgramData%\HSM Agent\logs\hsm-agent.log` (rolled to `hsm-agent.1.log`; `.log.1` before 0.10.0).
 - **Service state.** `sc query HSMAgent` should show `RUNNING` with `START_TYPE` Auto. On a crash the
   service auto-restarts (failure-actions) after a minute.
 - **"Cannot connect to server".** Check `server.address`/`port` reachability from the machine, and the

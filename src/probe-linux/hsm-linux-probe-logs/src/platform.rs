@@ -63,6 +63,9 @@ impl PathFlavor {
 pub struct Platform {
     pub flavor: PathFlavor,
     pub conventional_root: PathBuf,
+    /// The folder the agent writes its own log to: read by default beside the conventional root,
+    /// for the agent's own product only, and never deleted in.
+    pub agent_logs: PathBuf,
     pub policy_file: String,
     /// Docker's containers folder and the copies of its compressed files, as Vector sees them
     /// (`crate::docker_files`); a Windows agent reads no containers.
@@ -76,6 +79,7 @@ impl Platform {
         Platform {
             flavor: PathFlavor::Posix,
             conventional_root: PathBuf::from(crate::policy::CONVENTIONAL_ROOT),
+            agent_logs: PathBuf::from(crate::policy::AGENT_LOGS),
             policy_file: crate::policy::DEFAULT_PATH.to_string(),
             containers: PathBuf::from(crate::policy::DOCKER_CONTAINERS),
             unpacked: PathBuf::from("/var/lib/hsm-vector/shared/unpacked"),
@@ -102,6 +106,7 @@ impl Platform {
         Ok(Platform {
             flavor: PathFlavor::Windows,
             conventional_root: PathBuf::from(conventional_root),
+            agent_logs: PathBuf::from(join(program_data, r"HSM Agent\logs", PathFlavor::Windows)),
             policy_file: join(&base, "logs-policy.json", PathFlavor::Windows),
             containers: PathBuf::new(),
             unpacked: PathBuf::new(),
@@ -473,6 +478,41 @@ pub fn pattern_folder(pattern: &str, flavor: PathFlavor) -> &str {
             None => "",
         },
     }
+}
+
+/// May the glob `pattern` match a file in `folder` or below it? Part by part: a part with a wildcard
+/// is compared by the text before its first and after its last one only, so the answer errs to yes.
+pub fn may_reach(pattern: &str, folder: &Path, flavor: PathFlavor) -> bool {
+    let parts = |path: &[u8]| -> Option<Vec<Vec<u8>>> {
+        let parts = match flavor {
+            PathFlavor::Posix => posix_components(path),
+            PathFlavor::Windows => windows_components(path)?,
+        };
+        Some(parts.iter().map(|part| part.to_ascii_lowercase()).collect())
+    };
+    let (Some(pattern), Some(folder)) = (parts(pattern.as_bytes()), parts(bytes(folder))) else {
+        return false;
+    };
+    for (at, name) in folder.iter().enumerate() {
+        let Some(part) = pattern.get(at) else {
+            return false;
+        };
+        if part == b"**" {
+            return true;
+        }
+        let wild = |byte: &u8| b"*?[]{}".contains(byte);
+        let fits = match (part.iter().position(wild), part.iter().rposition(wild)) {
+            (Some(first), Some(last)) => {
+                name.starts_with(&part[..first]) && name.ends_with(&part[last + 1..])
+            }
+            _ => part == name,
+        };
+        if !fits {
+            return false;
+        }
+    }
+    // The folder itself is no file: the pattern must go on into it.
+    pattern.len() > folder.len()
 }
 
 // --- Windows Event Log: the server's CheckChannel and CheckEventQuery. -------------------------

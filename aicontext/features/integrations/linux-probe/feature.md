@@ -578,6 +578,20 @@ apply, the read-position sweep, the deletion rule's sources, the status and sens
 An agent before 0.18.9 refuses the field as unknown (`deny_unknown_fields`): it reports that
 folder's file `not applied` and applies the rest; there is no version gate.
 
+*The agent's own logs (#2118, 0.20.0).* With `productLogs.enabled` the agent reports the folder of its own log as
+the module `agent` of its own product, at every start (`report_log_folder_for`, before the collector starts; the
+computer name is the one the product logs compare). The server reads it through "HSM Agent template"
+(`aicontext/features/server/product-logs/feature.md`).
+- **The log file is on by default.** `logging.directory` left out is `/var/log/hsm-linux-probe` (the shipped
+  configuration has always named it); `null` switches the file off, and nothing is reported then. The journal gets
+  the same lines as before. A file that cannot be opened is a warning in the journal, as before.
+- **Allowed by default, for the own product only.** `/var/log/hsm-linux-probe` is a read root whatever
+  `logs-policy.json` says (it is not written there; `--allow-folder` answers "covered"), and Vector's view has it.
+  `Policy::check_read_by` refuses a source of another product (its ids carry a product tag) that reads it, also
+  with wildcards from a folder above it that the host's administrator allowed (`platform::may_reach`). It is no deletion root: `systemd-tmpfiles` deletes files after 30 days, shipped or not. A
+  `logging.directory` elsewhere is reported as it is and needs `--allow-folder` like any folder.
+- **No loop.** The agent logs changes of the product logs, not amounts; Vector's log goes to the journal.
+
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst
 from `packaging/logs-policy.example.json`).* `{sinkHosts: [], readRoots: ["/var/log/hsm"],
 deletionRoots: ["/var/log/hsm"], minRetentionSecs: 3600, deleteUndelivered: true, journaldUnits: [],
@@ -607,7 +621,7 @@ folder that does not exist or that `view::open_root` would leave out of Vector's
 way, a parent another user may write) is refused first; then the file is replaced atomically (keeping
 the mode and owner of the file it replaces; a new one is root's, 0644), the drop-ins written, and `systemctl daemon-reload` and `systemctl try-restart
 hsm-linux-probe-logs hsm-vector` run. Vector needs no file permission for it (`CAP_DAC_READ_SEARCH`);
-a covered folder changes nothing unless the drop-ins are out of date. `packaging/smoke-deb.sh` runs it
+a covered folder changes nothing unless the drop-ins are out of date; the agent's own folder (below) is covered always. `packaging/smoke-deb.sh` runs it
 on the installed package (a recording `systemctl`). **Owner decision (2026-12-05):** sink hosts come from this file only; the server does
 not sign configurations. A signature would protect only against a forged server, which TLS
 already rules out, and a compromised server holding the key could sign anything; the local file
