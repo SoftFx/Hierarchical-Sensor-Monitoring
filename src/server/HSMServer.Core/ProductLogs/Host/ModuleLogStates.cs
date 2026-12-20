@@ -30,6 +30,9 @@ namespace HSMServer.Core.ProductLogs.Host
 
         // A collector's row only, never a kind: its folder may not be reported (ConventionalFolder); it is sent to no host.
         Refused = 6,
+
+        // The system log's only: the hosts run the agent of another product, which stores the computer's log there.
+        OtherProduct = 7,
     }
 
 
@@ -65,6 +68,16 @@ namespace HSMServer.Core.ProductLogs.Host
     /// when it has none.
     public sealed record ModuleContainersState(string Module, IReadOnlyList<LogModuleContainer> Containers, ModuleLogState State, string Detail,
         IReadOnlyList<ModuleKindState> Kinds, bool FromType = false, LogDefaultContainer Default = null);
+
+
+    /// <summary>The computer's own log on one host: its state and why. <see cref="Text"/> names no host.</summary>
+    public sealed record SystemLogHostState(string Host, HostPlatform Platform, ModuleLogState State, string Text);
+
+
+    /// <summary>
+    /// The state of the module that reads the computer's own log: the worst of its hosts. <see cref="Text"/> is null when it is read.
+    /// </summary>
+    public sealed record SystemLogState(string Module, ModuleLogState State, string Text, IReadOnlyList<SystemLogHostState> Hosts);
 
 
     /// <summary>
@@ -254,9 +267,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     // Past the cap only in the configuration with the module containers (#2118): the agents on it do not read
                     // the source, those on the older configuration do (and report it above).
-                    if (entry is { Included: true } && overCapWithContainers?.Contains(sourceId) == true &&
-                        composition.ModuleContainers?.Configuration is { } withContainers)
-                        foreach (var host in hosts.Hosts.Where(h => withContainers.IsVersion(h.Version) &&
+                    if (entry is { Included: true } && overCapWithContainers?.Contains(sourceId) == true)
+                        foreach (var host in hosts.Hosts.Where(h => composition.ModuleContainers is not null && composition.IsNewerVersion(h.Version) &&
                                      (kind.Host is null || IsHost(kind.Host, h.Name ?? h.Host, platform))))
                             Note(ModuleLogState.NotSent, $"{host.Label}: {kind.Name}: not sent to this host's agent: with the module containers it takes, " +
                                                          $"the product has more than {ProductLogsValidator.MaxKinds} module sources.");
@@ -432,7 +444,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
                     foreach (var host in (hosts?.Hosts ?? []).Where(h => h.Platform is null or HostPlatform.Linux))
                     {
-                        var onNewer = composition.Configuration?.IsVersion(host.Version) == true;
+                        var onNewer = composition.Configuration?.IsVersion(host.Version) == true || older?.IsNewerVersion(host.Version) == true;
                         var onOlder = composition != older && older?.Configuration?.IsVersion(host.Version) == true;
                         var said = host.Sources.Where(s => s.ComponentId == entry.ComponentId).ToList();
 
@@ -506,6 +518,83 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             return result;
+        }
+
+        /// <summary>The command the host's administrator runs on the host to allow its own log to be read. Text only, as <see cref="AllowFolderCommand"/>.</summary>
+        public static string AllowSystemLogCommand(HostPlatform platform) => platform == HostPlatform.Windows
+            ? "& \"$env:ProgramFiles\\HSM Agent\\hsm-agent.exe\" --allow-system-log"
+            : "sudo hsm-linux-probe-logs --allow-system-log";
+
+        /// <summary>Why the computer's own log is not read into a product whose hosts run the agent of another one.</summary>
+        public const string StoredInOtherProduct = "The computer's log is stored once, in the product of its agent.";
+
+        // The agents' refusals of the computer's own log (policy.rs, check_whole_journal and check_event_log_channel).
+        private static readonly string[] SystemLogRefusals = [" is not in journaldUnits of ", " is not in eventLogChannels of "];
+
+        /// <summary>Whether a host says of the source of the computer's own log that it is not allowed there: a choice of its administrator, not a fault.</summary>
+        public static bool IsSystemLogNotAllowed(HostReportedSource source) =>
+            source.SourceId?.StartsWith("system:", StringComparison.Ordinal) == true && SystemLogRefusals.Any(r => source.Detail?.Contains(r, StringComparison.Ordinal) == true);
+
+        /// <summary>
+        /// The state of the module that reads the computer's own log, null when the product's type has none: what each host of
+        /// the product's own agents says of its source. A host whose agent cannot read it (the configuration it runs is an
+        /// older agent's, <see cref="HostConfiguration.TakesSystemLog"/>) needs a newer one; a host that only the agent of
+        /// another product ships stores its log there.
+        /// </summary>
+        public static SystemLogState OfSystemLog(LogProductType type, HostLogStates hosts, IReadOnlyList<ProductLogHost> productHosts = null)
+        {
+            if (ProductLogsService.SystemLogModuleOf(type) is not var (module, kind))
+                return null;
+
+            var sourceId = LogSource.SystemLogSourceId(module, kind);
+            var compositions = hosts?.Compositions.Where(c => c.Value.WithSystemLog is not null).ToDictionary(c => c.Key, c => c.Value) ?? [];
+
+            if (compositions.Count == 0 || compositions.Values.All(c => c.WithSystemLog.Outcome != HostCompositionOutcome.Composed))
+                return new SystemLogState(module, ModuleLogState.NotSent, compositions.Values.FirstOrDefault()?.WithSystemLog.Reason ??
+                    hosts?.Compositions.Values.FirstOrDefault()?.Reason ?? "No host configuration is composed.", []);
+
+            var states = new List<SystemLogHostState>();
+
+            foreach (var host in hosts.Hosts)
+            {
+                var platform = host.Platform ?? HostPlatform.Linux;
+                var composition = compositions.GetValueOrDefault(platform);
+
+                void Say(ModuleLogState state, string text) => states.Add(new SystemLogHostState(host.Label, platform, state, text));
+
+                if (composition?.WithSystemLog.Configuration is not { } newest)
+                    Say(ModuleLogState.NotSent, composition?.WithSystemLog.Reason ?? "No host configuration is composed.");
+                else if (!newest.IsVersion(host.Version))
+                {
+                    // On the configuration of an older agent, unless a newer one took it a moment ago, before the module was added.
+                    var isOld = composition.IsVersion(host.Version) &&
+                        !hosts.Deliveries.Any(d => newest.IsVersion(d.Version) || d.Version == host.Version && HostConfiguration.TakesSystemLog(platform, d.AgentVersion));
+
+                    Say(isOld ? ModuleLogState.Problem : ModuleLogState.Waiting,
+                        isOld ? $"Needs {platform} agent {HostConfiguration.SystemLogSince(platform)} or later: the agent on this computer is older." : "The host has not taken the configuration yet.");
+                }
+                else
+                {
+                    var component = composition.WithSystemLog.Sources.First(s => s.SourceId == sourceId).ComponentId;
+
+                    if (host.Sources.FirstOrDefault(s => s.ComponentId == component) is not { } source)
+                        Say(ModuleLogState.Waiting, "The host has not reported the system log yet.");
+                    else if (IsSystemLogNotAllowed(source))
+                        Say(ModuleLogState.NotAllowed, "Not allowed on this computer.");
+                    else if (OfSource(host.Label, source, false, []) is var (state, text))
+                        Say(state, state == ModuleLogState.Read ? null : text);
+                }
+            }
+
+            if (states.Count == 0)
+                return AgentsOf(productHosts).Any(h => h.Shared)
+                    ? new SystemLogState(module, ModuleLogState.OtherProduct, StoredInOtherProduct, [])
+                    : new SystemLogState(module, ModuleLogState.Waiting, "No host reports it yet.", []);
+
+            // A fault on one host before a permission another one waits for.
+            var worst = states.MinBy(s => s.State switch { ModuleLogState.NotAllowed => 1, ModuleLogState.Waiting => 2, ModuleLogState.Read => 3, _ => 0 });
+
+            return new SystemLogState(module, worst.State, worst.Text is null ? null : $"{worst.Host}: {worst.Text}", states);
         }
 
         private static IEnumerable<ProductLogHost> AgentsOf(IReadOnlyList<ProductLogHost> hosts) => (hosts ?? []).SelectMany(h => h.Others.Prepend(h));

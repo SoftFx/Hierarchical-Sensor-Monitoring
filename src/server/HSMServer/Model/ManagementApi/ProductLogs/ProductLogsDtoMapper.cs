@@ -65,6 +65,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             [LogKindReadsFrom.Files] = "files",
             [LogKindReadsFrom.Container] = "container",
+            [LogKindReadsFrom.SystemLog] = "systemLog",
         };
 
         internal const string OwnNameOrigin = "ownName";
@@ -160,6 +161,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             ModuleLogState.NotSent => "notSent",
             ModuleLogState.Waiting => "waiting",
             ModuleLogState.Refused => "refused",
+            ModuleLogState.OtherProduct => "otherProduct",
             _ => "read",
         };
 

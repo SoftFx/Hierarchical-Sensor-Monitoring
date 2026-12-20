@@ -51,6 +51,11 @@ fn outputs(id: &str, component: &Value, defined: &mut BTreeSet<String>) {
     }
 }
 
+/// How the note of an input taken out ends, after the component that read it.
+pub fn no_longer_reads(input: &str) -> String {
+    format!(" no longer reads '{input}' (not in effect)")
+}
+
 /// Remove, across `files` (name -> Vector JSON), every input no component of the set offers, and
 /// every transform or sink then left without inputs. A text that does not parse is left alone.
 pub fn prune(files: &BTreeMap<String, String>) -> Pruned {
@@ -106,7 +111,7 @@ pub fn prune(files: &BTreeMap<String, String>) -> Pruned {
                     changed = true;
                     let list = notes.entry(name.clone()).or_default();
                     for input in missing {
-                        list.push(format!("'{id}' no longer reads '{input}' (not in effect)"));
+                        list.push(format!("'{id}'{}", no_longer_reads(&input)));
                     }
                     if inputs.is_empty() {
                         gone.push(id.clone());

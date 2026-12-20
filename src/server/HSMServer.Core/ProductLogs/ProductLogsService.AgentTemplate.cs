@@ -18,6 +18,9 @@ namespace HSMServer.Core.ProductLogs
         /// <summary>The module both agents report their own log folder under (agent_runtime.cpp, probe.rs).</summary>
         public const string AgentModuleName = "agent";
 
+        /// <summary>The module of the computer's own log in the agents' template.</summary>
+        public const string SystemModuleName = "system";
+
         private const string AgentLogStart = @"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\|| \[)";
 
         // The Windows agent writes the computer's local time without a zone: Vector reads it in that computer's zone.
@@ -42,12 +45,17 @@ namespace HSMServer.Core.ProductLogs
         private bool _agentTemplateCreated;
 
 
-        /// <summary>The template as a server first creates it: the module "agent" read from the folder it reports.</summary>
+        /// <summary>
+        /// The template as a server first creates it: the module "agent" read from the folder it reports, and the module
+        /// "system", the computer's own log.
+        /// </summary>
         public static LogProductType AgentTemplate()
         {
             var module = new LogTemplateModule(AgentModuleName, false, null, [new LogTemplateSource(null, "log", "*.log", AgentLogStart, AgentLogVrl)]);
 
-            return WithModule(new LogProductType { Name = AgentTemplateName, Description = "The HSM agent's own log" }, null, module).Value;
+            var template = WithModule(new LogProductType { Name = AgentTemplateName, Description = "The HSM agent's own log and the computer's" }, null, module).Value;
+
+            return WithModule(template, null, new LogTemplateModule(SystemModuleName, false, null, [], true)).Value;
         }
 
         // Once for a server, when it first starts with this feature: a template an administrator changed or deleted later

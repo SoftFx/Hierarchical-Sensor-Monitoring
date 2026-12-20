@@ -63,7 +63,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     {
         public string Module { get; init; }
 
-        // docker or folder.
+        // docker, folder or system (the computer's own log).
         public string Source { get; init; }
 
         // The container's name, or the folder.
@@ -78,7 +78,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Detail { get; init; }
 
         public string Tone { get; init; }
+
+        // A short line under the state, for a reason that is not left to the hover.
+        public string Note { get; init; }
+
+        // The computers whose administrator has to allow it there, and how (the system log only).
+        public IReadOnlyList<LogProductAllowDto> Allow { get; init; } = [];
     }
+
+
+    /// <summary>A command to run on a computer: which one, where in it, and the command alone.</summary>
+    public sealed record LogProductAllowDto(string Host, string Where, string Command);
 
 
     public sealed record LogProductFileDto(string Name, string Path);
@@ -109,6 +119,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string Name { get; init; }
 
         public bool Docker { get; init; }
+
+        // The computer's own log: neither a place nor sources.
+        public bool SystemLog { get; init; }
 
         public string Place { get; init; }
 
@@ -281,7 +294,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
             var given = request?.Module;
             var module = given is null ? null : new LogTemplateModule(given.Name, given.Docker, given.Place?.Trim(),
-                [.. (given.Sources ?? []).Select(s => new LogTemplateSource(s?.OldName, s?.Name, s?.Mask?.Trim(), s?.StartPattern, s?.Vrl))]);
+                [.. (given.Sources ?? []).Select(s => new LogTemplateSource(s?.OldName, s?.Name, s?.Mask?.Trim(), s?.StartPattern, s?.Vrl))], given.SystemLog);
 
             // A write to a template not made yet makes it, for its product, only when the module is accepted.
             if (NotMadeOwners(template).Count > 1 && NotMadeOwner(template, request?.ProductId) is null)
@@ -359,6 +372,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 Name = m.Name,
                 Docker = m.Docker,
+                SystemLog = m.SystemLog,
                 Place = m.Place,
                 Sources = [.. m.Sources.Select(s => new LogTemplateSourceDto { Name = s.Name, Mask = s.Mask, StartPattern = s.StartPattern, Vrl = s.Vrl })],
             })],
@@ -408,6 +422,31 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     Tone = ToneOf(s.State),
                 });
 
+            if (ModuleLogStates.OfSystemLog(type, states, productHosts) is { } system)
+                rows.Add(new LogProductModuleDto
+                {
+                    Module = system.Module,
+                    Source = "system",
+                    Place = "The computer's own log",
+                    State = system.State switch
+                    {
+                        ModuleLogState.NotAllowed => "Not allowed on this computer",
+                        ModuleLogState.OtherProduct => "Stored in another product",
+                        _ => StateWord(system.State),
+                    },
+                    Detail = system.State == ModuleLogState.OtherProduct ? null : system.Text,
+                    // Not allowed yet is a permission waited for, not a fault.
+                    Tone = system.State switch
+                    {
+                        ModuleLogState.OtherProduct => None,
+                        ModuleLogState.NotAllowed => Waiting,
+                        _ => ToneOf(system.State),
+                    },
+                    Note = system.State == ModuleLogState.OtherProduct ? system.Text : null,
+                    Allow = [.. system.Hosts.Where(h => h.State == ModuleLogState.NotAllowed)
+                        .Select(h => new LogProductAllowDto(h.Host, ModuleLogStates.AllowFolderWhere(h.Platform), ModuleLogStates.AllowSystemLogCommand(h.Platform)))],
+                });
+
             // The template's modules with nothing read yet are listed too, in the template's order: a Folder module until it
             // reports its folder (owner decision 2026-12-18), a Docker module without a container.
             foreach (var m in ProductLogsService.TemplateModules(type).Where(m => rows.All(r => r.Module != m.Name)))
@@ -442,6 +481,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             if (rows.Count == 0)
                 return ("Its template has no modules yet", None);
+
+            // A module whose lines belong in another product is not one this product misses.
+            rows = [.. rows.Where(r => r.Tone != None)];
+
+            if (rows.Count == 0)
+                return ("Nothing of it is stored here", None);
 
             var modules = rows.GroupBy(r => r.Module).Select(g => g.Any(r => r.Tone == Problem) ? Problem : g.Any(r => r.Tone == Waiting) ? Waiting : Read).ToList();
             var read = modules.Count(t => t == Read);

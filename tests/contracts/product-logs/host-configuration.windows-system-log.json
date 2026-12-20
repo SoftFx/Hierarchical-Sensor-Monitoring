@@ -1,0 +1,208 @@
+{
+  "version": "4c459d29c962c4b8",
+  "files": [
+    {
+      "name": "pipeline.json",
+      "version": "8a2ba4361dfa4bd0",
+      "spec": {
+        "transforms": {
+          "logs_mask": {
+            "type": "remap",
+            "inputs": [
+              "p-module-agent-log-70ef1b82-out",
+              "stamp-root",
+              "stamp-system-system-system-d099084f"
+            ],
+            "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\nif exists(.message) {\n  msg = if is_string(.message) { string!(.message) } else { encode_json(.message) }\n  msg = replace(msg, r'Bearer [A-Za-z0-9._-]+', \"Bearer ***\")\n  .message = msg\n}\n",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "logs_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\n.message = \"[masking failed]\"\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "logs_restamp": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask",
+              "logs_mask_failed"
+            ],
+            "source": "if %hsm_stamp.host != null { .host = %hsm_stamp.host } else { del(.host) }\nif %hsm_stamp.kind != null { .kind = %hsm_stamp.kind } else { del(.kind) }\nif %hsm_stamp.module != null { .module = %hsm_stamp.module } else { del(.module) }\nif %hsm_stamp.product != null { .product = %hsm_stamp.product } else { del(.product) }\nif %hsm_stamp.product_type != null { .product_type = %hsm_stamp.product_type } else { del(.product_type) }\n",
+            "dropOnAbort": false
+          },
+          "logs_route": {
+            "type": "remap",
+            "inputs": [
+              "logs_restamp"
+            ],
+            "source": "if %hsm_class == null { %hsm_class = \"short\" }\n",
+            "dropOnAbort": false
+          },
+          "logs_guard": {
+            "type": "remap",
+            "inputs": [
+              "logs_route"
+            ],
+            "source": "hsm_class = string(%hsm_class) ?? \"\"\nif length(keys(flatten(object!(.)))) > 900 {\n  hsm_k = {}\n  if exists(.timestamp) { hsm_k.timestamp = .timestamp }\n  if exists(.file) { hsm_k.file = .file }\n  if exists(.product) { hsm_k.product = .product }\n  if exists(.product_type) { hsm_k.product_type = .product_type }\n  if exists(.host) { hsm_k.host = .host }\n  if exists(.module) { hsm_k.module = .module }\n  if exists(.kind) { hsm_k.kind = .kind }\n  if exists(.hsm_masking_failed) { hsm_k.hsm_masking_failed = .hsm_masking_failed }\n  if exists(.hsm_rule_failed) { hsm_k.hsm_rule_failed = .hsm_rule_failed }\n  if exists(.time_adjusted) { hsm_k.time_adjusted = .time_adjusted }\n  if exists(.original_time) { hsm_k.original_time = .original_time }\n  if exists(.message) { hsm_k.message = .message }\n  hsm_k.parse_skipped = \"too_many_fields\"\n  . = hsm_k\n}\nhsm_back = 0\nif hsm_class == \"short\" { hsm_back = 2592000\n}\nhsm_now = now()\nhsm_t, hsm_te = timestamp(.timestamp)\nhsm_ok = false\nif hsm_te == null {\n  hsm_age = to_unix_timestamp(hsm_now) - to_unix_timestamp(hsm_t)\n  hsm_ok = hsm_age <= hsm_back && hsm_age >= -86400\n}\nif !hsm_ok {\n  if exists(.timestamp) { .original_time = .timestamp }\n  .timestamp = hsm_now\n  .time_adjusted = true\n}\nhsm_b = length(encode_json(.))\nif hsm_b > 245760 {\n  hsm_msg = string(.message) ?? encode_json(.message)\n  hsm_k = {}\n  if exists(.timestamp) { hsm_k.timestamp = .timestamp }\n  if exists(.file) { hsm_k.file = .file }\n  if exists(.product) { hsm_k.product = .product }\n  if exists(.product_type) { hsm_k.product_type = .product_type }\n  if exists(.host) { hsm_k.host = .host }\n  if exists(.module) { hsm_k.module = .module }\n  if exists(.kind) { hsm_k.kind = .kind }\n  if exists(.hsm_masking_failed) { hsm_k.hsm_masking_failed = .hsm_masking_failed }\n  if exists(.hsm_rule_failed) { hsm_k.hsm_rule_failed = .hsm_rule_failed }\n  if exists(.time_adjusted) { hsm_k.time_adjusted = .time_adjusted }\n  if exists(.original_time) { hsm_k.original_time = .original_time }\n  hsm_k.message = truncate(hsm_msg, 32768)\n  hsm_k.truncated = true\n  hsm_k.original_bytes = hsm_b\n  . = hsm_k\n  if length(encode_json(.)) > 245760 {\n    hsm_k = {}\n    if exists(.timestamp) { hsm_v = .timestamp; if is_string(hsm_v) { hsm_k.timestamp = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.timestamp = hsm_v } }\n    if exists(.file) { hsm_v = .file; if is_string(hsm_v) { hsm_k.file = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.file = hsm_v } }\n    if exists(.product) { hsm_v = .product; if is_string(hsm_v) { hsm_k.product = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.product = hsm_v } }\n    if exists(.product_type) { hsm_v = .product_type; if is_string(hsm_v) { hsm_k.product_type = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.product_type = hsm_v } }\n    if exists(.host) { hsm_v = .host; if is_string(hsm_v) { hsm_k.host = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.host = hsm_v } }\n    if exists(.module) { hsm_v = .module; if is_string(hsm_v) { hsm_k.module = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.module = hsm_v } }\n    if exists(.kind) { hsm_v = .kind; if is_string(hsm_v) { hsm_k.kind = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.kind = hsm_v } }\n    if exists(.hsm_masking_failed) { hsm_v = .hsm_masking_failed; if is_string(hsm_v) { hsm_k.hsm_masking_failed = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.hsm_masking_failed = hsm_v } }\n    if exists(.hsm_rule_failed) { hsm_v = .hsm_rule_failed; if is_string(hsm_v) { hsm_k.hsm_rule_failed = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.hsm_rule_failed = hsm_v } }\n    if exists(.time_adjusted) { hsm_v = .time_adjusted; if is_string(hsm_v) { hsm_k.time_adjusted = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.time_adjusted = hsm_v } }\n    if exists(.original_time) { hsm_v = .original_time; if is_string(hsm_v) { hsm_k.original_time = truncate(string(hsm_v) ?? \"\", 1024) } else if length(encode_json(hsm_v)) <= 1024 { hsm_k.original_time = hsm_v } }\n    hsm_k.message = .message\n    hsm_k.truncated = true\n    hsm_k.original_bytes = hsm_b\n    . = hsm_k\n    if length(encode_json(.)) > 245760 {\n      hsm_k = {}\n      if exists(.timestamp) { hsm_k.timestamp = .timestamp }\n      if exists(.file) { hsm_k.file = .file }\n      if exists(.product) { hsm_k.product = .product }\n      if exists(.product_type) { hsm_k.product_type = .product_type }\n      if exists(.host) { hsm_k.host = .host }\n      if exists(.module) { hsm_k.module = .module }\n      if exists(.kind) { hsm_k.kind = .kind }\n      if exists(.hsm_masking_failed) { hsm_k.hsm_masking_failed = .hsm_masking_failed }\n      if exists(.hsm_rule_failed) { hsm_k.hsm_rule_failed = .hsm_rule_failed }\n      if exists(.time_adjusted) { hsm_k.time_adjusted = .time_adjusted }\n      if exists(.original_time) { hsm_k.original_time = .original_time }\n      hsm_k.message = truncate(hsm_msg, 20480)\n      hsm_k.truncated = true\n      hsm_k.original_bytes = hsm_b\n      . = hsm_k\n    }\n  }\n}\n"
+          },
+          "logs_class": {
+            "type": "route",
+            "inputs": [
+              "logs_guard"
+            ],
+            "route": {
+              "short": "%hsm_class == \"short\""
+            },
+            "rerouteUnmatched": false
+          }
+        },
+        "sinks": {
+          "store-short": {
+            "type": "http",
+            "inputs": [
+              "logs_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind&_msg_field=message&_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.short_user]",
+              "password": "SECRET[store.short_password]"
+            },
+            "headers": {
+              "AccountID": "7",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-module-agent-log-70ef1b82.json",
+      "version": "d256bcef16ff7331",
+      "spec": {
+        "sources": {
+          "src-module-agent-log-70ef1b82": {
+            "type": "file",
+            "root": "C:\\ProgramData\\HSM Agent\\logs",
+            "include": [
+              "*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "startPattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(\\|| \\[)"
+          }
+        },
+        "transforms": {
+          "stamp-module-agent-log-70ef1b82": {
+            "type": "remap",
+            "inputs": [
+              "src-module-agent-log-70ef1b82"
+            ],
+            "source": ".product = \"gateway-eu\"\n.product_type = \"HSM Agent template\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\nif is_string(.message) { .message = replace(string!(.message), r'\\r$', \"\") }\n.module = \"agent\"\n.kind = \"log\"\n"
+          },
+          "p-module-agent-log-70ef1b82-mask": {
+            "type": "remap",
+            "inputs": [
+              "stamp-module-agent-log-70ef1b82"
+            ],
+            "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\nif exists(.message) {\n  msg = if is_string(.message) { string!(.message) } else { encode_json(.message) }\n  msg = replace(msg, r'Bearer [A-Za-z0-9._-]+', \"Bearer ***\")\n  .message = msg\n}\n",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "p-module-agent-log-70ef1b82-mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "p-module-agent-log-70ef1b82-mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\"host\": .host, \"kind\": .kind, \"module\": .module, \"product\": .product, \"product_type\": .product_type}\n.message = \"[masking failed]\"\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "p-module-agent-log-70ef1b82-parse": {
+            "type": "remap",
+            "inputs": [
+              "p-module-agent-log-70ef1b82-mask"
+            ],
+            "source": "# Linux agent:   2026-12-20 10:00:00|INFO| text    (UTC)\n# Windows agent: 2026-12-20 10:00:00 [INFO] text   (the computer's time)\ntext = string(.message) ?? \"\"\nline = parse_regex(text, r'(?s)^(?P<time>.{19})(?:\\|| \\[)(?P<level>[A-Z]+)(?:\\||\\]) ?(?P<text>.*)$') ?? {}\nif line.level != null {\n  time = string(line.time) ?? \"\"\n  .timestamp = if match(text, r'^.{19}\\|') {\n    parse_timestamp(time + \" +0000\", \"%Y-%m-%d %H:%M:%S %z\") ?? .timestamp\n  } else {\n    parse_timestamp(time, \"%Y-%m-%d %H:%M:%S\") ?? .timestamp\n  }\n  .level = downcase(string(line.level) ?? \"\")\n  .message = line.text\n}"
+          },
+          "p-module-agent-log-70ef1b82-out": {
+            "type": "remap",
+            "inputs": [
+              "p-module-agent-log-70ef1b82-parse",
+              "p-module-agent-log-70ef1b82-mask_failed"
+            ],
+            "source": ".product = \"gateway-eu\"\n.product_type = \"HSM Agent template\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\n.module = \"agent\"\nhsm_kind = string(.kind) ?? \"\"\nif hsm_kind == \"\" || strlen(hsm_kind) > 64 { .kind = \"log\" } else { .kind = hsm_kind }\n%hsm_stamp = null\n%hsm_class = null\n",
+            "dropOnAbort": false
+          }
+        }
+      }
+    },
+    {
+      "name": "source-root.json",
+      "version": "5ba512d872d80e14",
+      "spec": {
+        "sources": {
+          "src-root": {
+            "type": "file",
+            "root": "convention",
+            "include": [
+              "*\\*\\*"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false
+          }
+        },
+        "transforms": {
+          "stamp-root": {
+            "type": "remap",
+            "inputs": [
+              "src-root"
+            ],
+            "source": ".product = \"gateway-eu\"\n.product_type = \"HSM Agent template\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\nif is_string(.message) { .message = replace(string!(.message), r'\\r$', \"\") }\nhsm_p = split(string(.file) ?? \"\", r'[\\\\/]')\n.module = string(hsm_p[-3]) ?? \"\"\n.kind = string(hsm_p[-2]) ?? \"\"\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-system-system-system-d099084f.json",
+      "version": "b99f6e5e324afc5e",
+      "spec": {
+        "sources": {
+          "src-system-system-system-d099084f": {
+            "type": "windows_event_log",
+            "channels": [
+              "System",
+              "Application"
+            ]
+          }
+        },
+        "transforms": {
+          "stamp-system-system-system-d099084f": {
+            "type": "remap",
+            "inputs": [
+              "src-system-system-system-d099084f"
+            ],
+            "source": ".product = \"gateway-eu\"\n.product_type = \"HSM Agent template\"\n.host = get_hostname() ?? (string(.host) ?? \"\")\n.module = \"system\"\n.kind = \"system\"\nif (string(.provider_name) ?? \"\") == \"HSMAgent\" { abort }\nhsm_n = to_int(.level_value) ?? 4\nhsm_level = if hsm_n == 1 { \"critical\" } else if hsm_n == 2 { \"error\" } else if hsm_n == 3 { \"warning\" } else if hsm_n == 5 { \"debug\" } else { \"info\" }\n. = compact({ \"timestamp\": .timestamp, \"message\": .message, \"source_type\": .source_type, \"product\": .product, \"product_type\": .product_type, \"host\": .host, \"module\": .module, \"kind\": .kind, \"level\": hsm_level, \"channel\": .channel, \"provider\": .provider_name, \"event_id\": .event_id }, string: false)\n"
+          }
+        }
+      }
+    }
+  ],
+  "secrets": {
+    "short_password": "short-password-0123456789",
+    "short_user": "tenant-7"
+  },
+  "knownSources": [
+    "src-containers"
+  ]
+}

@@ -92,6 +92,19 @@ namespace HSMServer.Core.ProductLogs.Host
         /// <summary>The first Linux agent that gets the sources of module containers (<see cref="TakesModuleContainers"/>).</summary>
         public static readonly System.Version ModuleContainersSinceLinux = new(0, 18, 18);
 
+        /// <summary>
+        /// Whether the agent can read the computer's own log: the first that knows the whole journal as a source and the
+        /// command that allows it on the host (<c>--allow-system-log</c>). Another agent gets the configuration without it.
+        /// </summary>
+        public static bool TakesSystemLog(HostPlatform platform, string agentVersion) =>
+            ReleaseOf(agentVersion) is { } version && version >= SystemLogSince(platform);
+
+        /// <summary>The first agent of the platform that can read the computer's own log (<see cref="TakesSystemLog"/>).</summary>
+        public static System.Version SystemLogSince(HostPlatform platform) => platform == HostPlatform.Windows ? SystemLogSinceWindows : SystemLogSinceLinux;
+
+        private static readonly System.Version SystemLogSinceLinux = new(0, 21, 0);
+        private static readonly System.Version SystemLogSinceWindows = new(0, 11, 0);
+
         private static readonly System.Version KnownSourcesSinceLinux = new(0, 18, 3);
         private static readonly System.Version KnownSourcesSinceWindows = new(0, 9, 3);
 
@@ -138,7 +151,7 @@ namespace HSMServer.Core.ProductLogs.Host
     /// containers and its type's container category (#2118, server 3.46.19).
     /// </summary>
     public sealed record HostSourceEntry(string SourceId, LogSourceKind Kind, bool FromProductType, string ComponentId, string FileName, string Skipped,
-        bool ModuleFolder = false, bool ModuleContainer = false)
+        bool ModuleFolder = false, bool ModuleContainer = false, bool SystemLog = false)
     {
         public bool Included => Skipped is null;
     }
@@ -179,17 +192,37 @@ namespace HSMServer.Core.ProductLogs.Host
         /// </summary>
         public HostComposition ModuleContainers { get; init; }
 
+        /// <summary>
+        /// The composition for agents that can read the computer's own log (<see cref="HostConfiguration.TakesSystemLog"/>),
+        /// with it and everything the other two have; null when the product's type has no such module, and for an additional
+        /// product: the log is stored once, in the product of the agent.
+        /// </summary>
+        public HostComposition WithSystemLog { get; init; }
+
+        // The compositions for the newer agents, the newest first.
+        private IEnumerable<HostComposition> Newer => new[] { WithSystemLog, ModuleContainers }.Where(c => c is not null);
+
         /// <summary>The composition an agent of the platform and version gets.</summary>
         public HostComposition For(HostPlatform platform, string agentVersion) =>
-            ModuleContainers is { } taken && HostConfiguration.TakesModuleContainers(platform, agentVersion) ? taken : this;
+            WithSystemLog is { } all && HostConfiguration.TakesSystemLog(platform, agentVersion) ? all
+                : ModuleContainers is { } taken && HostConfiguration.TakesModuleContainers(platform, agentVersion) ? taken : this;
 
-        /// <summary>The composition whose configuration has <paramref name="version"/> (with or without knownSources), else this one.</summary>
-        public HostComposition Of(string version) => ModuleContainers?.Configuration?.IsVersion(version) == true ? ModuleContainers : this;
+        /// <summary>
+        /// The composition whose configuration has <paramref name="version"/> (with or without knownSources), else this one (or,
+        /// while this one sends nothing, the one of the newer agents that does).
+        /// </summary>
+        public HostComposition Of(string version) =>
+            Newer.FirstOrDefault(c => c.Configuration?.IsVersion(version) == true) ??
+            (Outcome == HostCompositionOutcome.NothingToSend ? Newer.FirstOrDefault(c => c.Outcome == HostCompositionOutcome.Composed) : null) ?? this;
 
-        /// <summary>Whether <paramref name="version"/> is of this configuration or of the one for agents that take module containers.</summary>
-        public bool IsVersion(string version) => Configuration?.IsVersion(version) == true || ModuleContainers?.Configuration?.IsVersion(version) == true;
+        /// <summary>Whether <paramref name="version"/> is of this configuration or of one for the newer agents.</summary>
+        public bool IsVersion(string version) => Configuration?.IsVersion(version) == true || IsNewerVersion(version);
 
-        /// <summary>The sources of both compositions: those of this one, then the module container sources of the other.</summary>
-        public IEnumerable<HostSourceEntry> AllSources => ModuleContainers is { } taken ? Sources.Concat(taken.Sources.Where(s => s.ModuleContainer)) : Sources;
+        /// <summary>Whether <paramref name="version"/> is of a configuration for the newer agents, which read the module containers.</summary>
+        public bool IsNewerVersion(string version) => Newer.Any(c => c.Configuration?.IsVersion(version) == true);
+
+        /// <summary>The sources of every composition: those of this one, then what only the newer agents get.</summary>
+        public IEnumerable<HostSourceEntry> AllSources => ModuleContainers is null && WithSystemLog is null ? Sources
+            : Sources.Concat(Newer.SelectMany(c => c.Sources).Where(s => s.ModuleContainer || s.SystemLog).DistinctBy(s => s.SourceId));
     }
 }

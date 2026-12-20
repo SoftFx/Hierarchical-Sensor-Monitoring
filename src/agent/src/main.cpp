@@ -20,6 +20,7 @@
 //                           applies a config change pushed by a server directive (#1198)
 //   --config <path>         override the config.json location (default %ProgramData%\HSM Agent)
 //   --allow-logs-folder <folder>
+//   --allow-system-log
 //                           allow the agent's Vector to read <folder> (#2118 part 7, requires elevation):
 //                           adds it to readRoots of %ProgramData%\HSM\logs-policy.json and grants
 //                           NT SERVICE\HsmVector read of it, in one action
@@ -103,6 +104,9 @@ namespace
                      "  --allow-logs-folder <folder>  allow the agent's Vector to read <folder> (product logs;\n"
                      "                 requires elevation): adds it to readRoots of the host's policy file and\n"
                      "                 grants NT SERVICE\\HsmVector read of it\n"
+                     "  --allow-system-log  allow the agent's Vector to read the computer's own log, the Event Log\n"
+                     "                 channels System and Application (requires elevation): adds them to\n"
+                     "                 eventLogChannels of the host's policy file\n"
                      "  --add-product-key  add the access key of another product this agent may serve\n"
                      "                 (requires elevation) to %ProgramData%\\HSM Agent\\product-keys.txt;\n"
                      "                 the key is read from stdin, never from the command line\n"
@@ -147,21 +151,26 @@ namespace
         return ok;
     }
 
-    // --allow-logs-folder (#2118 part 7): the host's administrator allows a folder of product logs.
-    int RunAllowLogsFolder(const std::wstring& folder)
+    // --allow-logs-folder (#2118 part 7) and --allow-system-log (no folder): the host's administrator allows a
+    // folder of product logs, or the computer's own log.
+    int RunAllowLogs(const std::wstring* folder)
     {
         using namespace hsm::agent;
         if (!IsElevated())
         {
-            std::cerr << "hsm-agent: --allow-logs-folder changes %ProgramData%\\HSM\\logs-policy.json and the folder's "
-                         "permissions: run it from an elevated prompt (Run as administrator); nothing was changed\n";
+            std::cerr << "hsm-agent: "
+                      << (folder != nullptr
+                              ? "--allow-logs-folder changes %ProgramData%\\HSM\\logs-policy.json and the folder's permissions"
+                              : "--allow-system-log changes %ProgramData%\\HSM\\logs-policy.json")
+                      << ": run it from an elevated prompt (Run as administrator); nothing was changed\n";
             return 1;
         }
         vector::AllowLogsFolderOptions options;
         options.program_data = ProgramDataDir();
         std::vector<std::string> out;
         std::string error;
-        const bool ok = vector::AllowLogsFolder(folder, options, out, error);
+        const bool ok = folder != nullptr ? vector::AllowLogsFolder(*folder, options, out, error)
+                                          : vector::AllowSystemLog(options, out, error);
         for (const auto& line : out)
             std::cout << "hsm-agent: " << line << '\n';
         if (!ok)
@@ -309,7 +318,8 @@ namespace
     bool IsModeFlag(const std::wstring& arg)
     {
         return arg == L"--install" || arg == L"--uninstall" || arg == L"--console" || arg == L"--service" || arg == L"--update" ||
-               arg == L"--check-update" || arg == L"--restart-service" || arg == L"--add-product-key";
+               arg == L"--check-update" || arg == L"--restart-service" || arg == L"--add-product-key" ||
+               arg == L"--allow-system-log";
     }
 } // namespace
 
@@ -431,7 +441,9 @@ int wmain(int argc, wchar_t** argv)
         return AgentAndVectorExitCode(rc, vector_ok);
     }
     if (mode == L"--allow-logs-folder")
-        return RunAllowLogsFolder(allow_folder);
+        return RunAllowLogs(&allow_folder);
+    if (mode == L"--allow-system-log")
+        return RunAllowLogs(nullptr);
     if (mode == L"--add-product-key")
         return RunAddProductKey(config_path);
     if (mode == L"--update")

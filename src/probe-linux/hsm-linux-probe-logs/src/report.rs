@@ -479,6 +479,7 @@ pub fn problem_of(report: &ApplyReport) -> Option<String> {
     }
     for (name, outcome) in &report.files {
         match outcome {
+            waiting if waiting.waits_for_system_log() => {}
             FileOutcome::Refused {
                 version, reason, ..
             } => problems.push(format!("{name} {version} refused: {reason}")),

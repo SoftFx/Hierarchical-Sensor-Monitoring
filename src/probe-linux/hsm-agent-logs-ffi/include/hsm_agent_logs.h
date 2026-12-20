@@ -126,6 +126,14 @@ char* hsm_logs_allow_read_root(const char* policy_text, const char* program_data
                                char** error);
 
 /*
+ * The edit of the policy file that allows Vector to read the computer's own log (`hsm-agent
+ * --allow-system-log`): the channels System and Application in eventLogChannels, whichever is
+ * missing. policy_text and program_data as above. Returns the new text, "" when the file allows
+ * both already; NULL with *error set when the file does not parse. Writes nothing. Needs no handle.
+ */
+char* hsm_logs_allow_system_log(const char* policy_text, const char* program_data, char** error);
+
+/*
  * The keys of other products on this host (#2118 part 6a): the same code as the Linux agent's
  * (hsm_linux_probe_logs::product_keys). file_bytes/file_length: the file as read (NULL with 0: an
  * empty file); own_key: the agent's own access key (NULL: none), which the file must not hold.

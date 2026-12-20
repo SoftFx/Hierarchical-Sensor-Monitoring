@@ -62,7 +62,7 @@ use crate::claims::{self, ProductTag};
 use crate::host_config::{ConfigFile, HostConfiguration, Secrets, BASE_FILE};
 use crate::metrics::{MetricsSource, VectorMetrics};
 use crate::platform::PathFlavor;
-use crate::policy::Policy;
+use crate::policy::{is_system_log_not_allowed, Policy};
 use crate::prune::{self, Pruned};
 use crate::schema;
 use crate::service::VectorService;
@@ -282,6 +282,13 @@ pub enum FileOutcome {
     RemovalRefused { version: String, reason: String },
 }
 
+impl FileOutcome {
+    /// Refused only because the computer's own log is not allowed on this host.
+    pub fn waits_for_system_log(&self) -> bool {
+        matches!(self, FileOutcome::Refused { reason, .. } if is_system_log_not_allowed(reason))
+    }
+}
+
 /// What happened to Vector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -421,12 +428,14 @@ impl ApplyReport {
         }
     }
 
-    /// Everything sent is in effect.
+    /// Everything sent is in effect, but for the computer's own log while nobody has allowed it on
+    /// this host: that is the administrator's choice, not a failed apply, and the next pass after
+    /// the policy changes applies it. Its source still says why it is not read.
     pub fn complete(&self) -> bool {
-        self.files
-            .values()
-            .all(|outcome| matches!(outcome, FileOutcome::Applied { .. } | FileOutcome::Removed))
-            && !matches!(self.secrets, Some(Err(_)))
+        self.files.values().all(|outcome| {
+            matches!(outcome, FileOutcome::Applied { .. } | FileOutcome::Removed)
+                || outcome.waits_for_system_log()
+        }) && !matches!(self.secrets, Some(Err(_)))
             && self.pruned.is_empty()
             && !matches!(
                 self.vector,
@@ -1264,6 +1273,22 @@ impl<V: Validator, S: VectorService, M: MetricsSource, L: StateFs + Clone> Appli
         report
             .pruned
             .retain(|name, _| matches!(report.files.get(name), Some(FileOutcome::Applied { .. })));
+        // Nor what reads the computer's own log where that is not allowed: no fault of the pipeline.
+        for file in &desired.files {
+            if report
+                .files
+                .get(&file.name)
+                .is_some_and(FileOutcome::waits_for_system_log)
+            {
+                for id in file.spec["transforms"].as_object().into_iter().flatten() {
+                    let unread = prune::no_longer_reads(id.0);
+                    for notes in report.pruned.values_mut() {
+                        notes.retain(|note| !note.ends_with(&unread));
+                    }
+                }
+            }
+        }
+        report.pruned.retain(|_, notes| !notes.is_empty());
         for name in disallowed.keys() {
             report
                 .files

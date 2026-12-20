@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use hsm_linux_probe_logs::host_config::HostConfiguration;
 use hsm_linux_probe_logs::platform::Platform;
-use hsm_linux_probe_logs::policy::{allow_read_root, Allowed};
+use hsm_linux_probe_logs::policy::{allow_read_root, allow_system_log, Allowed};
 use hsm_linux_probe_logs::product_keys;
 use hsm_linux_probe_logs::sensors::{
     self, source_path, Delivery, HandedOver, Readings, SensorStatus, Wanted, WINDOWS,
@@ -324,7 +324,7 @@ pub fn readings_json(readings: &Readings) -> Value {
     }
     for (id, state, detail) in &readings.sources {
         let mut value = json!({"path": source_path(id), "type": "string", "value": state,
-                               "status": status_text(sensors::source_status(state))});
+                               "status": status_text(sensors::source_status(state, detail.as_deref()))});
         if let Some(detail) = detail {
             value["comment"] = json!(detail);
         }
@@ -410,6 +410,23 @@ pub unsafe extern "C" fn hsm_logs_allow_read_root(
             }),
         };
         Ok(into_c(answer.to_string()))
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `policy_text` and `program_data` are NUL-terminated strings; `error` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn hsm_logs_allow_system_log(
+    policy_text: *const c_char,
+    program_data: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    guarded(error, || {
+        let platform = Platform::windows(text(program_data, "program_data")?)?;
+        let edited = allow_system_log(text(policy_text, "policy_text")?, platform)?;
+        // The file as it is when it allows the log already: an empty text, never a policy.
+        Ok(into_c(edited.unwrap_or_default()))
     })
     .unwrap_or(std::ptr::null_mut())
 }

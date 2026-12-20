@@ -38,4 +38,9 @@ namespace hsm::agent::vector
     /// Allow `folder` (UTF-16, as typed). Returns false with the reason; `out` gets what was done, one line each.
     bool AllowLogsFolder(const std::wstring& folder, const AllowLogsFolderOptions& options, std::vector<std::string>& out,
                          std::string& error);
+
+    /// `hsm-agent --allow-system-log`: the administrator allows Vector to read the computer's own log, the Event
+    /// Log channels System and Application. They are added to `eventLogChannels` of the same policy file
+    /// (`hsm_logs_allow_system_log`), nothing else changes: both channels are readable by every service.
+    bool AllowSystemLog(const AllowLogsFolderOptions& options, std::vector<std::string>& out, std::string& error);
 } // namespace hsm::agent::vector

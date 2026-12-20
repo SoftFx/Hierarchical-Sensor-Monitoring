@@ -57,6 +57,14 @@ pub const CONVENTIONAL_ROOT: &str = "/var/log/hsm";
 /// Where Docker keeps a folder per container, its `json-file` logs in it.
 pub const DOCKER_CONTAINERS: &str = "/var/lib/docker/containers";
 
+/// The entry of `journaldUnits` that allows the whole journal.
+pub const WHOLE_JOURNAL: &str = "*";
+/// What the refusal of the computer's own log says after its source: nobody has allowed it on this
+/// host yet (`--allow-system-log`), which is a choice and no fault.
+const SYSTEM_LOG: &str = "the system log: ";
+/// The Event Log channels of a Windows computer's own log.
+pub const SYSTEM_LOG_CHANNELS: [&str; 2] = ["System", "Application"];
+
 /// The policy, as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -380,6 +388,33 @@ impl Policy {
                 self.file()
             ))
         }
+    }
+
+    /// The whole journal, kernel lines included, may be read only when `journaldUnits` holds the
+    /// pattern `*` itself: a narrower pattern, however many units it matches, does not allow it. It
+    /// holds the lines of every program of the computer, so it is read for the agent's own product
+    /// only, never for another one this agent serves (a tagged name).
+    pub fn check_whole_journal(&self, component: &str) -> Result<(), String> {
+        if crate::additional::tag_of_name(component).is_some() {
+            return Err("the whole journal is read for the agent's own product only".to_string());
+        }
+        if self.journald_units.iter().any(|unit| unit == WHOLE_JOURNAL) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{SYSTEM_LOG}'{WHOLE_JOURNAL}' is not in journaldUnits of {}",
+                self.file()
+            ))
+        }
+    }
+
+    /// The computer's own log of a Windows host, [`SYSTEM_LOG_CHANNELS`], may be read only when
+    /// `eventLogChannels` names both.
+    pub fn check_system_log_channels(&self) -> Result<(), String> {
+        SYSTEM_LOG_CHANNELS.iter().try_for_each(|channel| {
+            self.check_event_log_channel(channel)
+                .map_err(|error| format!("{SYSTEM_LOG}{error}"))
+        })
     }
 
     /// A `docker_logs` include filter. Vector includes a container whose name or id starts with
@@ -779,6 +814,33 @@ pub fn allow_read_root(text: &str, platform: Platform, folder: &str) -> Result<A
     };
     roots.push(serde_json::json!(folder.to_string_lossy()));
     fields.insert("readRoots".into(), serde_json::json!(roots));
+    let out = policy_text(&fields, flavor);
+    Policy::parse_for(&out, platform).map_err(|error| {
+        format!(
+            "'{}' cannot be a root of {file}: {error}; nothing was changed",
+            folder.display()
+        )
+    })?;
+    Ok(Allowed::Added { folder, text: out })
+}
+
+/// Whether `reason`, why a file is refused, is only that the computer's own log is not allowed on
+/// this host ([`Policy::check_whole_journal`], [`Policy::check_system_log_channels`]): the whole
+/// reason, as the check of the file's source gives it.
+pub fn is_system_log_not_allowed(reason: &str) -> bool {
+    reason
+        .strip_prefix("source '")
+        .and_then(|rest| rest.split_once("': "))
+        .is_some_and(|(id, why)| {
+            !id.contains('\'')
+                && why.starts_with(SYSTEM_LOG)
+                && (why.contains(" is not in journaldUnits of ")
+                    || why.contains(" is not in eventLogChannels of "))
+        })
+}
+
+/// The policy file's text, one key a line in the package's order.
+fn policy_text(fields: &serde_json::Map<String, serde_json::Value>, flavor: PathFlavor) -> String {
     let keys = match flavor {
         PathFlavor::Posix => LINUX_KEYS,
         PathFlavor::Windows => WINDOWS_KEYS,
@@ -791,14 +853,47 @@ pub fn allow_read_root(text: &str, platform: Platform, folder: &str) -> Result<A
                 .map(|value| format!("  \"{key}\": {value}"))
         })
         .collect();
-    let out = format!("{{\n{}\n}}\n", lines.join(",\n"));
-    Policy::parse_for(&out, platform).map_err(|error| {
-        format!(
-            "'{}' cannot be a root of {file}: {error}; nothing was changed",
-            folder.display()
-        )
-    })?;
-    Ok(Allowed::Added { folder, text: out })
+    format!("{{\n{}\n}}\n", lines.join(",\n"))
+}
+
+/// Allow Vector to read the computer's own log on this host: the edit of the policy file that both
+/// agents make for `--allow-system-log`. `*` is added to `journaldUnits` of a Linux file, the
+/// missing ones of [`SYSTEM_LOG_CHANNELS`] to `eventLogChannels` of a Windows one; every other key
+/// keeps its value. The new text, or `None` when the file allows it already. A file that does not
+/// parse is not edited.
+pub fn allow_system_log(text: &str, platform: Platform) -> Result<Option<String>, String> {
+    let policy = Policy::parse_for(text, platform.clone())
+        .map_err(|error| format!("{error}; fix the file first, nothing was changed"))?;
+    let (key, missing): (&str, Vec<&str>) = match platform.flavor {
+        PathFlavor::Posix => (
+            "journaldUnits",
+            [WHOLE_JOURNAL]
+                .into_iter()
+                .filter(|all| !policy.journald_units.iter().any(|unit| unit == all))
+                .collect(),
+        ),
+        PathFlavor::Windows => (
+            "eventLogChannels",
+            SYSTEM_LOG_CHANNELS
+                .into_iter()
+                .filter(|channel| policy.check_event_log_channel(channel).is_err())
+                .collect(),
+        ),
+    };
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)
+        .map_err(|error| format!("{} does not parse: {error}", platform.policy_file))?;
+    let mut listed = match fields.get(key) {
+        Some(serde_json::Value::Array(listed)) => listed.clone(),
+        _ => Vec::new(),
+    };
+    listed.extend(missing.into_iter().map(|name| serde_json::json!(name)));
+    fields.insert(key.into(), serde_json::json!(listed));
+    let out = policy_text(&fields, platform.flavor);
+    Policy::parse_for(&out, platform).map_err(|error| format!("{error}; nothing was changed"))?;
+    Ok(Some(out))
 }
 
 /// Where root prepares the folders the units bind (`crate::view`): binds of the policy's roots
@@ -1431,5 +1526,47 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
         assert!(Policy::read_from(&link).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--allow-system-log`: only the field of the platform changes, once.
+    #[test]
+    fn the_system_log_is_allowed_by_one_field_and_the_rest_stays() {
+        let linux = r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["app.service"]}"#;
+        let text = allow_system_log(linux, Platform::linux()).unwrap().unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"sinkHosts\": [\"logs.example.com\"],\n  \"journaldUnits\": [\"app.service\",\"*\"]\n}\n"
+        );
+        let policy = Policy::parse(&text).unwrap();
+        policy.check_whole_journal("src-system").unwrap();
+        assert_eq!(allow_system_log(&text, Platform::linux()).unwrap(), None);
+
+        let windows = Platform::windows(r"C:\ProgramData").unwrap();
+        let text = allow_system_log(r#"{"eventLogChannels": ["application"]}"#, windows.clone())
+            .unwrap()
+            .unwrap();
+        let policy = Policy::parse_for(&text, windows.clone()).unwrap();
+        assert_eq!(policy.event_log_channels, ["application", "System"]);
+        policy.check_system_log_channels().unwrap();
+        assert!(policy.check_event_log_channel("Security").is_err());
+        assert_eq!(allow_system_log(&text, windows).unwrap(), None);
+
+        allow_system_log("{", Platform::linux()).unwrap_err();
+    }
+
+    /// The whole journal needs `*` itself, and is never read for another product.
+    #[test]
+    fn the_whole_journal_needs_the_star_and_the_agents_own_product() {
+        let narrow = Policy::parse(r#"{"journaldUnits": ["*.service", "?*"]}"#).unwrap();
+        let error = narrow.check_whole_journal("src-system").unwrap_err();
+        assert!(is_system_log_not_allowed(&format!(
+            "source 'src-system': {error}"
+        )));
+        let all = Policy::parse(r#"{"journaldUnits": ["*"]}"#).unwrap();
+        all.check_whole_journal("src-system").unwrap();
+        let error = all.check_whole_journal("p0123abcd-src-system").unwrap_err();
+        assert!(!is_system_log_not_allowed(&format!(
+            "source 'p0123abcd-src-system': {error}"
+        )));
     }
 }

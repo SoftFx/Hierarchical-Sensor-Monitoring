@@ -318,9 +318,16 @@ pub enum SensorStatus {
     Error,
 }
 
-/// A source's sensor status: Ok only for `ok`.
-pub fn source_status(state: &str) -> SensorStatus {
-    if state == "ok" {
+/// A source's sensor status: Ok only for `ok`, and for the computer's own log while nobody has
+/// allowed it on this host (`not applied`, with that as the detail): a choice, not a fault.
+pub fn source_status(state: &str, detail: Option<&str>) -> SensorStatus {
+    let waits = |detail: &str| {
+        // `<file> <version>: <reason>` (ApplyReport::not_in_effect).
+        detail
+            .split_once(": ")
+            .is_some_and(|(_, reason)| crate::policy::is_system_log_not_allowed(reason))
+    };
+    if state == "ok" || (state == "not applied" && detail.is_some_and(waits)) {
         SensorStatus::Ok
     } else {
         SensorStatus::Error
@@ -732,8 +739,26 @@ mod tests {
             "the server's Unit values"
         );
         assert!(oldest_undelivered_description().contains("Alert above 3600 s"));
-        assert_eq!(source_status("ok"), SensorStatus::Ok);
-        assert_eq!(source_status("line too long"), SensorStatus::Error);
+        assert_eq!(source_status("ok", None), SensorStatus::Ok);
+        // The computer's own log not allowed on this host: no fault. Any other refusal is one.
+        for (why, expected) in [
+            ("the system log: '*' is not in journaldUnits of /etc/p.json", SensorStatus::Ok),
+            (
+                "the system log: Event Log channel 'System' is not in eventLogChannels of C:\\p.json",
+                SensorStatus::Ok,
+            ),
+            ("journal unit 'app.service' is not in journaldUnits of /etc/p.json", SensorStatus::Error),
+            (
+                "Event Log channel 'Security' is not in eventLogChannels of C:\\p.json",
+                SensorStatus::Error,
+            ),
+            ("'/srv/x' is not under readRoots of /etc/p.json", SensorStatus::Error),
+        ] {
+            let detail = format!("source-x.json 1: source 'src-x': {why}");
+            assert_eq!(source_status("not applied", Some(&detail)), expected, "{why}");
+            assert_eq!(source_status("error", Some(&detail)), SensorStatus::Error);
+        }
+        assert_eq!(source_status("line too long", None), SensorStatus::Error);
         assert_eq!(Wanted::Nothing.version(), NOTHING);
     }
 
@@ -837,7 +862,7 @@ mod tests {
         assert!(source_description(&LINUX).contains("; `read twice` (it reads containers another"));
         assert!(!source_states(&WINDOWS).contains(&state));
         assert!(!source_description(&WINDOWS).contains(state));
-        assert_eq!(source_status(state), SensorStatus::Error);
+        assert_eq!(source_status(state, None), SensorStatus::Error);
         assert_eq!(table(&LINUX)["source"]["states"][5], state);
     }
 

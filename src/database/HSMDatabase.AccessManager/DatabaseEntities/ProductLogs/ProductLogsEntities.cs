@@ -154,6 +154,11 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<LogTypeKindEntity> ContainerKinds { get; set; }
 
+        // The name of the category that reads the computer's own log (server 3.46.27); it has nothing but a name. Not written
+        // while the module has none; a server before it ignores it and drops it on its next write of the row.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string SystemLogKind { get; set; }
+
         // The module's default container (#2118, server 3.46.20). Not written while the module has none, so such a row is
         // stored as before; a server before it ignores it and drops it on its next write of the row.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

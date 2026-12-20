@@ -18,7 +18,7 @@
 #   1. A W1 install: HsmVector registered as LocalSystem (W1's registration), its state directory
 #      with W1's SYSTEM + Administrators DACL. The bundle's install-hsmagent-service.cmd runs as an
 #      operator runs it (productLogs.enabled in the bundle's config.json, the policy allowing the
-#      stub's store and the Application and System channels).
+#      stub's store and one unrelated channel, not the computer's own log).
 #   2. HsmVector converted in place: NT SERVICE\HsmVector, SeChangeNotifyPrivilege only, an
 #      unrestricted SID type (sc qc / qprivs / qsidtype); every folder's owner and DACL exactly as the
 #      agent's vector_acl.hpp builds them (from -SddlTool), %ProgramData%\HSM protected SY + BA.
@@ -33,7 +33,13 @@
 #      The agent's own log: its folder reported as the module agent of this host, its lines in the
 #      store although the policy does not list the folder, and config.json closed to Vector.
 #   5. The Product logs sensors posted: Configuration "<version> applied", Vector running true,
-#      Sources/src-root ok, and the other paths of the shared table.
+#      Sources/src-root ok, and the other paths of the shared table. The computer's own log, which the
+#      policy does not allow, says so in its own source's sensor and stops nothing: everything above
+#      was read with it refused.
+#   5a. The computer's own log, allowed with `hsm-agent.exe --allow-system-log` (the rest of the policy
+#      kept, a second run changes nothing): Vector reads both channels as NT SERVICE\HsmVector, with the
+#      event's level, channel and provider; no event from before the command; the agent's own provider is
+#      left out; an event written while Vector is stopped comes once, and the earlier ones do not repeat.
 #   6. A second version with the Event Log source (Application, System): fetched, applied with
 #      Vector running, and an Application event written now is delivered (Vector reads the Event Log
 #      as NT SERVICE\HsmVector). Whether Vector reloaded or was restarted is reported.
@@ -45,6 +51,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $Bundle,
     [Parameter(Mandatory = $true)] [string] $SddlTool,
     [string] $Golden = (Join-Path $PSScriptRoot '..\..\..\tests\contracts\product-logs\host-configuration.windows.json'),
+    [string] $SystemLogGolden = (Join-Path $PSScriptRoot '..\..\..\tests\contracts\product-logs\host-configuration.windows-system-log.json'),
     [string] $Python = 'python',
     [int] $AgentPort = 47480,
     [int] $SinkPort = 47443,
@@ -64,6 +71,7 @@ if (-not $elevated) { throw "this smoke needs an elevated shell" }
 $Bundle = (Resolve-Path $Bundle).Path
 $SddlTool = (Resolve-Path $SddlTool).Path
 $Golden = (Resolve-Path $Golden).Path
+$SystemLogGolden = (Resolve-Path $SystemLogGolden).Path
 $stubScript = Join-Path $PSScriptRoot 'product_logs_e2e_stub.py'
 
 $programData = [Environment]::GetFolderPath('CommonApplicationData')
@@ -325,7 +333,8 @@ try {
     Ok "CA $certThumbprint in LocalMachine\Root"
 
     Step 'the stub server and store'
-    $stub = Start-Process -FilePath $Python -ArgumentList @("`"$stubScript`"", '--golden', "`"$Golden`"", '--agent-port', $AgentPort,
+    $stub = Start-Process -FilePath $Python -ArgumentList @("`"$stubScript`"", '--golden', "`"$Golden`"",
+        '--system-log-golden', "`"$SystemLogGolden`"", '--agent-port', $AgentPort,
         '--sink-port', $SinkPort, '--cert', "`"$certPem`"", '--key', "`"$keyPem`"", '--access-key', $accessKey, '--out', "`"$out`"") `
         -RedirectStandardOutput (Join-Path $work 'stub.out') -RedirectStandardError (Join-Path $work 'stub.err') -NoNewWindow -PassThru
     Wait-Until 'the stub to listen' 30 {
@@ -358,13 +367,13 @@ try {
     if ($qc -notmatch 'SERVICE_START_NAME\s*:\s*LocalSystem') { throw "setup: the W1 HsmVector is not LocalSystem: $qc" }
     Ok 'HsmVector registered as LocalSystem, manual start'
 
-    Step 'the policy: the stub store and the Application and System channels'
+    Step "the policy: the stub store and one channel, not the computer's own log"
     $policyText = @{
         sinkHosts        = @('localhost')
         readRoots        = @($logs)
         deletionRoots    = @($logs)
         minRetentionSecs = 86400
-        eventLogChannels = @('Application', 'System')
+        eventLogChannels = @('Windows PowerShell')
     } | ConvertTo-Json
     [IO.File]::WriteAllText($policy, $policyText)
     icacls $policy /setowner '*S-1-5-32-544' | Out-Null
@@ -533,6 +542,95 @@ try {
     $paths = @($values | ForEach-Object { $_.Path -replace '^.*?(Product logs/)', '$1' } | Sort-Object -Unique)
     Ok "posted: $($paths -join ', ')"
 
+    # --- 5a. the computer's own log ------------------------------------------------------------------
+    Step "the computer's own log, not allowed"
+    $systemFile = (Get-Content -Raw -LiteralPath $SystemLogGolden | ConvertFrom-Json).files | Where-Object { $_.spec.sources.PSObject.Properties.Value.type -eq 'windows_event_log' }
+    $systemSource = $systemFile.spec.sources.PSObject.Properties.Name
+    $systemConfig = Join-Path $state "config\$($systemFile.name)"
+    if (Test-Path -LiteralPath $systemConfig) { throw "$systemConfig was written although the policy does not allow it" }
+    $refused = Wait-Until "the sensor Sources/$systemSource" 60 { Read-Jsonl 'sensors.jsonl' | Where-Object { $_.Path -match "Product logs/Sources/$systemSource$" } | Select-Object -Last 1 }
+    if ($refused.Value -ne 'not applied' -or $refused.Comment -notmatch "the system log: .* is not in eventLogChannels of ") { throw "the refused source says $($refused | ConvertTo-Json -Compress)" }
+    $bad = @(Read-Jsonl 'sensors.jsonl' | Where-Object { $_.Path -match 'Product logs/Configuration$' -and $_.Value -match 'not fully applied' })
+    if ($bad.Count -gt 0) { throw "Configuration called the refusal a failed apply: $($bad[0] | ConvertTo-Json -Compress)" }
+    Ok "$systemSource is '$($refused.Value)' [$($refused.Comment)]; Configuration says applied, the files were read"
+
+    Step 'hsm-agent.exe --allow-system-log'
+    $agentExe = Join-Path $installDir 'hsm-agent.exe'
+    $writeEvent = {
+        param($log, $type, $source, $id, $text)
+        $said = eventcreate /T $type /ID $id /L $log /SO $source /D $text 2>&1
+        if ($LASTEXITCODE -ne 0) { Write-Host "eventcreate failed ($LASTEXITCODE): $said" }
+    }
+    & $writeEvent 'APPLICATION' 'ERROR' 'HsmE2ESmoke' 901 "e2e-before-$run"
+    $before = Get-Content -Raw -LiteralPath $policy | ConvertFrom-Json
+    & $agentExe --allow-system-log | Write-Host
+    if ($LASTEXITCODE -ne 0) { throw "--allow-system-log exited $LASTEXITCODE" }
+    $after = Get-Content -Raw -LiteralPath $policy | ConvertFrom-Json
+    if (($after.eventLogChannels -join ',') -ne 'Windows PowerShell,System,Application') { throw "eventLogChannels is now $($after.eventLogChannels -join ',')" }
+    foreach ($field in 'sinkHosts', 'readRoots', 'deletionRoots', 'minRetentionSecs') {
+        if (($after.$field | ConvertTo-Json -Compress) -ne ($before.$field | ConvertTo-Json -Compress)) { throw "--allow-system-log changed $field of the policy" }
+    }
+    Assert-Descriptor $policy 'policy'
+    $hash = (Get-FileHash -LiteralPath $policy).Hash
+    & $agentExe --allow-system-log | Write-Host
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $policy).Hash -ne $hash) { throw "a second --allow-system-log exited $LASTEXITCODE or changed the policy" }
+    Wait-Until "$systemConfig" 120 { Test-Path -LiteralPath $systemConfig } | Out-Null
+    Ok 'both channels added, the rest of the policy kept, the source applied without a new version'
+
+    Step 'real events of both channels'
+    $systemLines = { @(Read-Jsonl 'sink.jsonl' | ForEach-Object { $_.line } | Where-Object { $_.module -eq 'system' }) }
+    $sent = 0
+    Wait-Until 'the subscription to both channels' 150 {
+        if ($sent % 10 -eq 0) {
+            & $writeEvent 'APPLICATION' 'INFORMATION' 'HsmE2ESmoke' 902 "e2e-probe-$run"
+            & $writeEvent 'SYSTEM' 'INFORMATION' 'HsmE2ESmokeSys' 902 "e2e-probe-$run"
+        }
+        $script:sent++
+        $channels = @(& $systemLines | Where-Object { $_.message -match "e2e-probe-$run" } | ForEach-Object { $_.channel } | Sort-Object -Unique)
+        $channels.Count -eq 2
+    } | Out-Null
+    $expected = @(
+        @('APPLICATION', 'ERROR', 'HsmE2ESmoke', 'error'), @('APPLICATION', 'WARNING', 'HsmE2ESmoke', 'warning'), @('APPLICATION', 'INFORMATION', 'HsmE2ESmoke', 'info'),
+        @('SYSTEM', 'ERROR', 'HsmE2ESmokeSys', 'error'), @('SYSTEM', 'WARNING', 'HsmE2ESmokeSys', 'warning'), @('SYSTEM', 'INFORMATION', 'HsmE2ESmokeSys', 'info'))
+    # The agent's own provider first, so a line of it would be in the store before the ones waited for.
+    [Diagnostics.EventLog]::WriteEntry('HSMAgent', "e2e-own-$run", [Diagnostics.EventLogEntryType]::Error, 0)
+    if (-not (Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'HSMAgent' } -MaxEvents 1 -ErrorAction SilentlyContinue)) { throw "setup: no event of the provider HSMAgent in the Application log" }
+    foreach ($e in $expected) { & $writeEvent $e[0] $e[1] $e[2] 903 "e2e-level-$($e[1])-$run" }
+    foreach ($e in $expected) {
+        $line = Wait-Until "the $($e[0]) event $($e[1])" 60 {
+            & $systemLines | Where-Object { $_.message -match "e2e-level-$($e[1])-$run" -and $_.channel -eq $e[0] } | Select-Object -First 1
+        }
+        if ($line.level -ne $e[3] -or $line.provider -ne $e[2] -or "$($line.event_id)" -ne '903') {
+            throw "the event $($e -join ' ') came as $($line | ConvertTo-Json -Compress)"
+        }
+        Write-Host "  $($line | ConvertTo-Json -Compress)"
+    }
+    Ok 'every level of both channels read by Vector as NT SERVICE\HsmVector'
+
+    Step 'HsmVector stopped and started'
+    Stop-Service -Name $vectorService
+    & $writeEvent 'APPLICATION' 'WARNING' 'HsmE2ESmoke' 904 "e2e-stopped-$run"
+    Start-Service -Name $vectorService
+    Wait-Until 'the event written while Vector was stopped' 90 { & $systemLines | Where-Object { $_.message -match "e2e-stopped-$run" } } | Out-Null
+    & $writeEvent 'APPLICATION' 'INFORMATION' 'HsmE2ESmoke' 905 "e2e-last-$run"
+    Wait-Until 'an event written after the start' 90 { & $systemLines | Where-Object { $_.message -match "e2e-last-$run" } } | Out-Null
+    $all = & $systemLines
+    foreach ($text in @("e2e-stopped-$run", "e2e-last-$run") ) {
+        $count = @($all | Where-Object { $_.message -match $text }).Count
+        if ($count -ne 1) { throw "$text is stored $count times" }
+    }
+    foreach ($e in $expected) {
+        $count = @($all | Where-Object { $_.message -match "e2e-level-$($e[1])-$run" -and $_.channel -eq $e[0] }).Count
+        if ($count -ne 1) { throw "the $($e[0]) event $($e[1]) is stored $count times" }
+    }
+    if (@($all | Where-Object { $_.message -match "e2e-before-$run" }).Count -gt 0) { throw "an event from before the command was read" }
+    if (@($all | Where-Object { $_.provider -eq 'HSMAgent' -or $_.message -match "e2e-own-$run" }).Count -gt 0) { throw "an event of the agent's own provider was stored" }
+    Ok 'nothing lost or repeated over a restart; nothing from before the command; none of the agent''s own events'
+    Write-Host "events of the machine's own providers read meanwhile:"
+    $all | Where-Object { $_.provider -notmatch '^HsmE2E' } | Group-Object provider, channel, level | ForEach-Object { Write-Host "  $($_.Count) x $($_.Name)" }
+    $all | Where-Object { $_.provider -notmatch '^HsmE2E' } | Select-Object -First 5 | ForEach-Object { Write-Host "  $($_ | ConvertTo-Json -Compress)" }
+    $vectorPid = (Get-CimInstance Win32_Service -Filter "Name='$vectorService'").ProcessId
+
     # --- 6. a second version with the Event Log ------------------------------------------------------
     Step "a second version ($($versions[2])) with the Event Log source"
     Invoke-RestMethod -Method Post -Uri "https://127.0.0.1:$AgentPort/control/phase/2" | Out-Null
@@ -553,7 +651,8 @@ try {
             if ($LASTEXITCODE -ne 0) { Write-Host "eventcreate failed ($LASTEXITCODE), written again in 10 s: $said" }
         }
         $script:sent++
-        Read-Jsonl 'sink.jsonl' | Where-Object { ($_.line | ConvertTo-Json -Compress -Depth 6) -match [regex]::Escape($event) } | Select-Object -First 1
+        # The computer's own log (step 5a) stores it too, as the module system.
+        Read-Jsonl 'sink.jsonl' | Where-Object { $_.line.module -ne 'system' -and ($_.line | ConvertTo-Json -Compress -Depth 6) -match [regex]::Escape($event) } | Select-Object -First 1
     } | ForEach-Object {
         if ($_.line.module -ne 'windows' -or $_.line.kind -ne 'events') { throw "the event came with module '$($_.line.module)' and kind '$($_.line.kind)', not windows and events" }
         Ok "Application event delivered (read by Vector as NT SERVICE\HsmVector): $($_.line | ConvertTo-Json -Compress -Depth 3)"

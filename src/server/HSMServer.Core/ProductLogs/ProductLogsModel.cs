@@ -166,6 +166,9 @@ namespace HSMServer.Core.ProductLogs
         // ids an administrator can write, as ModuleSourceId's. Vector's docker_logs source keeps no read position, so a
         // renamed module or category changes the id, component and state sensor, and nothing is read twice.
         public static string ModuleContainerSourceId(string module, string kind) => $"container:{module}/{kind}";
+
+        // The id of the source that reads the computer's own log for a module: the same on every platform, so one state sensor.
+        public static string SystemLogSourceId(string module, string kind) => $"system:{module}/{kind}";
     }
 
 
@@ -320,7 +323,10 @@ namespace HSMServer.Core.ProductLogs
     }
 
 
-    /// <summary>What a category of a type's tree reads (#2118): files under the module's folder, or the module's containers.</summary>
+    /// <summary>
+    /// What a category of a type's tree reads (#2118): files under the module's folder, the module's containers, or the
+    /// computer's own log.
+    /// </summary>
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public enum LogKindReadsFrom : byte
     {
@@ -329,6 +335,10 @@ namespace HSMServer.Core.ProductLogs
 
         // The output of the module's containers, whose names each product of the type lists (LogModuleContainer).
         Container = 1,
+
+        // The computer's own log: the whole system journal on a Linux host, the Event Log channels System and Application on
+        // a Windows one. Nothing else to say of it, so such a category has no mask and no parsing; a type has at most one.
+        SystemLog = 2,
     }
 
 
@@ -353,7 +363,13 @@ namespace HSMServer.Core.ProductLogs
         public LogKindReadsFrom ReadsFrom { get; init; }
 
         [JsonIgnore]
+        public bool ReadsFiles => ReadsFrom == LogKindReadsFrom.Files;
+
+        [JsonIgnore]
         public bool ReadsContainer => ReadsFrom == LogKindReadsFrom.Container;
+
+        [JsonIgnore]
+        public bool ReadsSystemLog => ReadsFrom == LogKindReadsFrom.SystemLog;
     }
 
 

@@ -46,7 +46,7 @@ use serde_json::{json, Map, Value};
 use crate::docker_files;
 use crate::host_config::SourcePolicy;
 use crate::platform::{self, PathFlavor, Platform};
-use crate::policy::{is_plain_absolute, Policy};
+use crate::policy::{is_plain_absolute, Policy, SYSTEM_LOG_CHANNELS};
 use crate::topology::{configured_source, container_files_of};
 
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
@@ -168,9 +168,14 @@ pub struct FileSourceSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JournaldSourceSpec {
+    #[serde(default)]
     pub include_units: Vec<String>,
     #[serde(default)]
     pub exclude_units: Vec<String>,
+    /// The whole journal of the computer, kernel lines included, instead of units: only for the
+    /// agent's own product, and only where the policy says so ([`Policy::check_whole_journal`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_journal: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +279,9 @@ pub struct NamedContainer {
     #[serde(default)]
     pub prefix: bool,
 }
+
+/// The arguments that make `journalctl --follow` go on over a reboot: not limited to one boot.
+const WHOLE_JOURNAL_ARGS: [&str; 2] = ["--boot=all", "--merge"];
 
 /// The most names a module source lists, or a source leaves out for its modules (#2118): the
 /// server's `ProductLogsValidator.MaxModuleContainers` is 100 a product.
@@ -1035,10 +1043,18 @@ impl FileSpec {
                         check_start_pattern(&format!("{what}: startPattern"), pattern)?;
                     }
                 }
+                SourceSpec::Journald(journald) if journald.whole_journal => {
+                    if !journald.include_units.is_empty() || !journald.exclude_units.is_empty() {
+                        return Err(format!("{what}: wholeJournal names no units"));
+                    }
+                    policy
+                        .check_whole_journal(id)
+                        .map_err(|error| format!("{what}: {error}"))?;
+                }
                 SourceSpec::Journald(journald) => {
                     if journald.include_units.is_empty() {
                         return Err(format!(
-                            "{what}: includeUnits is empty (the whole journal is not shipped)"
+                            "{what}: includeUnits is empty (the whole journal is wholeJournal)"
                         ));
                     }
                     for unit in journald.include_units.iter().chain(&journald.exclude_units) {
@@ -1184,6 +1200,15 @@ impl FileSpec {
                     }
                     table
                 }
+                // New lines only at first, then on from the cursor. `--follow` alone reads the
+                // current boot only, so what was written before a reboot would be lost; Vector's
+                // own `current_boot_only: false` is refused with systemd 250 to 257, and these two
+                // do the same with every version (tried with 245, 249, 252, 257 and 263).
+                SourceSpec::Journald(journald) if journald.whole_journal => json!({
+                    "type": "journald",
+                    "since_now": true,
+                    "extra_args": WHOLE_JOURNAL_ARGS,
+                }),
                 SourceSpec::Journald(journald) => json!({
                     "type": "journald",
                     "include_units": journald.include_units,
@@ -1379,6 +1404,17 @@ fn check_event_log(
     if let Some(query) = &events.event_query {
         platform::check_event_query(query).map_err(|error| format!("{what}: {error}"))?;
     }
+    // The computer's own log: the two channels whole.
+    if events.event_query.is_none()
+        && seen.len() == SYSTEM_LOG_CHANNELS.len()
+        && SYSTEM_LOG_CHANNELS
+            .iter()
+            .all(|channel| seen.contains(&channel.to_ascii_lowercase()))
+    {
+        return policy
+            .check_system_log_channels()
+            .map_err(|error| format!("{what}: {error}"));
+    }
     for channel in &events.channels {
         policy
             .check_event_log_channel(channel)
@@ -1491,7 +1527,11 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                if names.is_empty() {
+                if names.is_empty() && kind == "journald" {
+                    policy
+                        .check_whole_journal(id)
+                        .map_err(|error| format!("source '{id}': {error}"))?;
+                } else if names.is_empty() {
                     return Err(format!("source '{id}': no {key}"));
                 }
                 for name in names {

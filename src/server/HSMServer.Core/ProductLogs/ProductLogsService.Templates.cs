@@ -15,9 +15,10 @@ namespace HSMServer.Core.ProductLogs
 
     /// <summary>
     /// A module of a template as the page edits it (#2118, mockup v4): Docker with the exact name of its container, or Folder
-    /// with its folder (<see cref="Place"/>: inside the one the module reports, empty for that folder itself), and its sources.
+    /// with its folder (<see cref="Place"/>: inside the one the module reports, empty for that folder itself), and its sources;
+    /// or <see cref="SystemLog"/>, the computer's own log, which has neither a place nor sources.
     /// </summary>
-    public sealed record LogTemplateModule(string Name, bool Docker, string Place, IReadOnlyList<LogTemplateSource> Sources);
+    public sealed record LogTemplateModule(string Name, bool Docker, string Place, IReadOnlyList<LogTemplateSource> Sources, bool SystemLog = false);
 
 
     /// <summary>
@@ -31,6 +32,9 @@ namespace HSMServer.Core.ProductLogs
     {
         /// <summary>The kind of a Docker module's lines: the container category's name when the page adds one.</summary>
         public const string DockerKindName = "app";
+
+        /// <summary>The kind of the lines of the computer's own log.</summary>
+        public const string SystemLogKindName = "system";
 
 
         /// <summary>
@@ -126,6 +130,9 @@ namespace HSMServer.Core.ProductLogs
             {
                 LogParsing ParsingOf(LogTypeKind kind) => kind.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == kind.Parsing);
                 LogTemplateSource SourceOf(LogTypeKind kind) => new(kind.Name, kind.Name, kind.Mask, ParsingOf(kind)?.StartPattern, ParsingOf(kind)?.Vrl);
+
+                if (m.Kinds.Any(k => k.ReadsSystemLog))
+                    return new LogTemplateModule(m.Name, false, null, [], true);
 
                 return m.Kinds.FirstOrDefault(k => k.ReadsContainer) is { } container
                     ? new LogTemplateModule(m.Name, true, m.DefaultContainer?.Name, [SourceOf(container)])
@@ -274,7 +281,11 @@ namespace HSMServer.Core.ProductLogs
             var sources = module.Sources ?? [];
             LogTypeModule written;
 
-            if (module.Docker)
+            if (module.SystemLog)
+            {
+                written = new LogTypeModule { Name = module.Name, Kinds = [new LogTypeKind { Name = SystemLogKindName, ReadsFrom = LogKindReadsFrom.SystemLog }] };
+            }
+            else if (module.Docker)
             {
                 var kind = old?.Kinds.FirstOrDefault(k => k.ReadsContainer)?.Name ?? DockerKindName;
                 var source = sources.FirstOrDefault() ?? new LogTemplateSource(kind, kind, null, null, null);

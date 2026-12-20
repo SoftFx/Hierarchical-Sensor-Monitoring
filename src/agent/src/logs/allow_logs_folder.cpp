@@ -92,4 +92,34 @@ namespace hsm::agent::vector
                       "; the agent reads it again within 30 s, nothing to restart");
         return true;
     }
+
+    bool AllowSystemLog(const AllowLogsFolderOptions& options, std::vector<std::string>& out, std::string& error)
+    {
+        const fs::path policy_file = options.program_data / L"HSM" / L"logs-policy.json";
+        std::string text;
+        if (!ReadPolicy(policy_file, text, error))
+            return false;
+
+        char* failure = nullptr;
+        const std::string edited =
+            Take(hsm_logs_allow_system_log(text.c_str(), Utf8(options.program_data).c_str(), &failure));
+        if (failure != nullptr)
+        {
+            error = Take(failure);
+            return false;
+        }
+        if (edited.empty())
+        {
+            out.push_back("the system log is already allowed in " + Utf8(policy_file) + "; nothing to do");
+            return true;
+        }
+        if (!ReplacePolicyFile(policy_file, edited, options.how, error))
+        {
+            error += "; nothing was changed";
+            return false;
+        }
+        out.push_back("the Event Log channels System and Application are in eventLogChannels of " + Utf8(policy_file) +
+                      "; the agent reads it again within 30 s, nothing to restart");
+        return true;
+    }
 } // namespace hsm::agent::vector

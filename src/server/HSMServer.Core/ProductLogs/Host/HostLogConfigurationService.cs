@@ -61,7 +61,7 @@ namespace HSMServer.Core.ProductLogs.Host
     /// delivery is kept per key, platform and <see cref="Variant"/>. In memory: gone after a restart.
     /// </summary>
     public sealed record HostConfigurationDelivery(Guid KeyId, string KeyName, Guid ProductId, HostPlatform Platform, string Version, DateTime At, string From,
-        HostConfigurationVariant Variant = HostConfigurationVariant.Own);
+        HostConfigurationVariant Variant = HostConfigurationVariant.Own, string AgentVersion = null);
 
 
     /// <summary>
@@ -362,7 +362,7 @@ namespace HSMServer.Core.ProductLogs.Host
                     var knownSources = HostConfiguration.TakesKnownSources(platform, agentVersion);
 
                     _deliveries[(key.Id, platform, variant)] = new HostConfigurationDelivery(key.Id, key.DisplayName, key.ProductId, platform,
-                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from, variant);
+                        composition.Configuration.VersionFor(knownSources), _time.GetUtcNow().UtcDateTime, from, variant, agentVersion);
                     return new(HostConfigurationAnswerStatus.Ok, composition.Configuration, null, knownSources);
 
                 case HostCompositionOutcome.Refused:
@@ -476,19 +476,20 @@ namespace HSMServer.Core.ProductLogs.Host
             var now = _time.GetUtcNow().UtcDateTime;
 
             ProductLogHost Row(string host, AgentLogReport report, IReadOnlyDictionary<HostPlatform, HostComposition> compositions, bool shared, DateTime at,
-                IReadOnlyList<HostReportedSource> sources = null)
+                IReadOnlyList<HostReportedSource> sources = null, bool systemLogNotAllowed = false)
             {
                 var platform = PlatformOf(report.Version, compositions, states.Deliveries);
 
                 // The composition the agent runs: with module containers for one that takes them (#2118, server 3.46.19).
                 return ProductLogHosts.Of(host, report, [.. (platform is { } known ? [compositions[known]] : compositions.Values).Select(c => c.Of(report.Version))],
                     // Only Linux agents post states of another product's sources.
-                    platform ?? (sources is null ? null : HostPlatform.Linux), shared, modules, at, now, sources);
+                    platform ?? (sources is null ? null : HostPlatform.Linux), shared, modules, at, now, sources, systemLogNotAllowed);
             }
 
             var tag = HostNaming.TagOf(product.Id);
 
-            var rows = states.Hosts.Select(h => Row(h.Name, OwnReport(h.Version, h.Applied, h.Problem), states.Compositions, false, h.At)).ToList();
+            var rows = states.Hosts.Select(h => Row(h.Name, OwnReport(h.Version, h.Applied, h.Problem), states.Compositions, false, h.At,
+                systemLogNotAllowed: h.Sources.Any(ModuleLogStates.IsSystemLogNotAllowed))).ToList();
 
             var others = _cache.GetProducts().Where(p => p.Id != product.Id).ToList();
             var names = others.ConvertAll(p => p.DisplayName);
@@ -535,7 +536,7 @@ namespace HSMServer.Core.ProductLogs.Host
 
             var left = folder.Sensors.Values.FirstOrDefault(s => s.DisplayName == "Configuration")?.LastValue?.Comment?.Contains(LeftOutSources, StringComparison.Ordinal);
 
-            if (posted.Count == 0 && left != true && !additional.Values.Any(c => c.ModuleContainers?.Configuration?.IsVersion(report.Version) == true))
+            if (posted.Count == 0 && left != true && !additional.Values.Any(c => c.IsNewerVersion(report.Version)))
                 return null;
 
             var sources = additional.Values.SelectMany(c => c.AllSources).Where(s => s.ComponentId is not null).ToLookup(s => s.ComponentId, s => s.SourceId, StringComparer.Ordinal);
@@ -653,9 +654,30 @@ namespace HSMServer.Core.ProductLogs.Host
         // The configuration of the agents that do not take module containers is composed from the sources of 3.46.18, byte for
         // byte as before them; on Linux, a product with module container sources also gets the one with them, served to the
         // agents that take them (#2118, server 3.46.19, HostConfiguration.TakesModuleContainers).
+        // With a module that reads the computer's own log, the agents that can read it get a third one, with that source too
+        // (HostConfiguration.TakesSystemLog); never as an additional product: the log is stored once, in the agent's own.
         private HostComposition ComposeForEveryAgent(HostLogInput input, HostPlatform platform, HostNaming naming)
         {
-            var older = input.SourcesForOlderAgents is { } sources ? input with { Sources = sources, SourcesForOlderAgents = null } : input;
+            var system = input.Sources.Where(s => s.SystemLog).ToList();
+            var composition = ComposeWithoutSystemLog(system.Count == 0 ? input : input with { Sources = [.. input.Sources.Except(system)] }, platform, naming);
+
+            if (system.Count == 0 || naming.Tag is not null)
+                return composition;
+
+            var sources = (platform == HostPlatform.Linux ? null : input.SourcesForOlderAgents) ?? input.Sources;
+            var known = new[] { composition, composition.ModuleContainers }.Where(c => c is not null)
+                .SelectMany(c => c.Sources.Select(s => s.ComponentId).Concat(c.Configuration?.KnownSources ?? [])).Where(id => id is not null).Distinct().ToList();
+
+            return composition with
+            {
+                WithSystemLog = HostConfigurationComposer.Compose(input with { Sources = [.. sources.Where(s => !s.SystemLog), .. system], SourcesForOlderAgents = null, KnownToOlderAgents = known },
+                    _store, _secrets, _versionKey, platform, naming),
+            };
+        }
+
+        private HostComposition ComposeWithoutSystemLog(HostLogInput input, HostPlatform platform, HostNaming naming)
+        {
+            var older = input.SourcesForOlderAgents is { } sources ? input with { Sources = [.. sources.Where(s => !s.SystemLog)], SourcesForOlderAgents = null } : input;
             var composition = HostConfigurationComposer.Compose(older, _store, _secrets, _versionKey, platform, naming);
 
             if (input.SourcesForOlderAgents is null || platform != HostPlatform.Linux)

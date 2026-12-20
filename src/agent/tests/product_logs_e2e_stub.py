@@ -2,8 +2,8 @@
 
 Run by src/agent/tests/product_logs_e2e_smoke.ps1, standard library only (Python 3.9+):
 
-    python product_logs_e2e_stub.py --golden <host-configuration.windows.json> --agent-port <n>
-        --sink-port <n> --cert <pem> --key <pem> --access-key <key> --out <dir>
+    python product_logs_e2e_stub.py --golden <host-configuration.windows.json>
+        --system-log-golden <host-configuration.windows-system-log.json> --agent-port <n> --sink-port <n> --cert <pem> --key <pem> --access-key <key> --out <dir>
 
 Two listeners:
 
@@ -28,7 +28,9 @@ source outside the conventional root is dropped (no such folder here), the conve
 retention is one day (the policy's minimum) so a file dated back is deletable, and the Event Log
 source is in phase 2 only. A source of the agent's own log is added (%ProgramData%\\HSM Agent\\logs,
 module agent, kind log), shaped as the golden's folder source: the policy does not list that folder,
-the agent allows it by itself. Everything else (masking, parsing, routing, guard, stamps) is the golden's.
+the agent allows it by itself. The computer's own log is in both phases, the source file the server
+composes for the agents' template (--system-log-golden, host-configuration.windows-system-log.json).
+Everything else (masking, parsing, routing, guard, stamps) is the golden's.
 """
 
 import argparse
@@ -62,7 +64,13 @@ def agent_logs_source(folder_source):
     return file
 
 
-def compose(golden, phase, sink_port):
+def system_log_file(golden):
+    """The source file of the computer's own log in the agents' template: the one Event Log source."""
+    return next(file for file in golden["files"]
+                if any(s["type"] == "windows_event_log" for s in file["spec"].get("sources", {}).values()))
+
+
+def compose(golden, system_log, phase, sink_port):
     configuration = copy.deepcopy(golden)
     configuration["version"] = VERSIONS[phase]
     files = []
@@ -75,7 +83,7 @@ def compose(golden, phase, sink_port):
         if name == "source-events.json" and phase < 2:
             continue
         if name == "pipeline.json":
-            stamps = ["stamp-root", "stamp-agent-logs"] + (["stamp-events"] if phase >= 2 else [])
+            stamps = ["stamp-root", "stamp-agent-logs", *system_log["spec"]["transforms"]] + (["stamp-events"] if phase >= 2 else [])
             spec["transforms"]["logs_mask"]["inputs"] = stamps
             for sink in spec["sinks"].values():
                 sink["uri"] = sink["uri"].replace("https://logs.example.com/", f"https://localhost:{sink_port}/", 1)
@@ -83,6 +91,7 @@ def compose(golden, phase, sink_port):
         if name == "source-root.json":
             spec["sources"]["src-root"]["retentionSecs"] = 86400
         files.append(file)
+    files.append(copy.deepcopy(system_log))
     configuration["files"] = files
     return configuration
 
@@ -91,6 +100,8 @@ class Stub:
     def __init__(self, args):
         with open(args.golden, encoding="utf-8") as f:
             self.golden = json.load(f)
+        with open(args.system_log_golden, encoding="utf-8") as f:
+            self.system_log = system_log_file(json.load(f))
         self.args = args
         self.phase = 1
         self.lock = threading.Lock()
@@ -107,7 +118,7 @@ class Stub:
     def configuration(self):
         with self.lock:
             phase = self.phase
-        return compose(self.golden, phase, self.args.sink_port)
+        return compose(self.golden, self.system_log, phase, self.args.sink_port)
 
     def record(self, name, entry):
         line = json.dumps(entry, ensure_ascii=False)
@@ -275,6 +286,7 @@ class StoreServer(TlsServer):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--golden", required=True)
+    parser.add_argument("--system-log-golden", required=True)
     parser.add_argument("--agent-port", type=int, required=True)
     parser.add_argument("--sink-port", type=int, required=True)
     parser.add_argument("--cert", required=True)
@@ -286,7 +298,7 @@ def main():
     args = parser.parse_args()
     stub = Stub(args)
     if args.print_configuration:
-        json.dump(compose(stub.golden, args.print_configuration, args.sink_port), sys.stdout, indent=2)
+        json.dump(compose(stub.golden, stub.system_log, args.print_configuration, args.sink_port), sys.stdout, indent=2)
         return
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
