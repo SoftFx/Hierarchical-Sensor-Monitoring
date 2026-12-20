@@ -1180,7 +1180,9 @@ GitHub's Windows runner, which is elevated. After ctest they run:
 3. `tests/product_logs_smoke.ps1`, both parts (Vector's account and every folder descriptor through
    `hsm_agent_vector_smoke_tool`, service `HsmVectorSmoke`, scratch `%ProgramData%`);
 4. `tests/product_logs_e2e_smoke.ps1`, the product logs end to end. The build lane runs it on the bundle
-   it uploads (`staging`), the release lane on a bundle laid out the same way from its build.
+   it uploads (`staging`), the release lane on a bundle laid out the same way from its build. From 0.10.0 it also checks the agent's own
+   log: the report of its folder, its lines in the store although the policy does not list the folder, and no right
+   of Vector on `config.json`.
 
 **The end-to-end smoke.** It refuses to run outside GitHub Actions (unless `-ThisMachineIsDisposable`) or
 unelevated: it installs services, trusts a certificate machine-wide and deletes files.
