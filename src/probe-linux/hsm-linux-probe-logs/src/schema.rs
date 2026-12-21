@@ -1010,7 +1010,7 @@ impl FileSpec {
                     ));
                 }
                 SourceSpec::WindowsEventLog(events) if flavor == PathFlavor::Windows => {
-                    check_event_log(&what, events, policy)?;
+                    check_event_log(&what, id, events, policy)?;
                 }
                 SourceSpec::WindowsEventLog(_) => {
                     return Err(format!("{what}: windows_event_log is a Windows agent's"));
@@ -1389,6 +1389,7 @@ fn check_windows_file(id: &str, file: &FileSourceSpec, policy: &Policy) -> Resul
 /// once, each one the policy's `eventLogChannels` names, and a plain XPath query.
 fn check_event_log(
     what: &str,
+    id: &str,
     events: &WindowsEventLogSourceSpec,
     policy: &Policy,
 ) -> Result<(), String> {
@@ -1413,6 +1414,12 @@ fn check_event_log(
             return Err(format!(
                 "{what}: systemLog is the channels {} whole",
                 SYSTEM_LOG_CHANNELS.join(" and ")
+            ));
+        }
+        // As the whole journal: the computer's own log is read for the agent's own product only.
+        if crate::additional::tag_of_name(id).is_some() {
+            return Err(format!(
+                "{what}: the computer's own log is read for the agent's own product only"
             ));
         }
         return policy
@@ -2887,7 +2894,7 @@ mod tests {
                 event_query: None,
                 system_log,
             };
-            check_event_log("source 'src-x'", &events, &policy).unwrap_err()
+            check_event_log("source 'src-x'", "src-x", &events, &policy).unwrap_err()
         };
         let both = ["System", "Application"];
         assert!(crate::policy::is_system_log_not_allowed(&refusal(
@@ -2897,5 +2904,22 @@ mod tests {
             false, &both
         )));
         assert!(refusal(true, &["System", "Security"]).contains("systemLog is the channels"));
+
+        // Never for another product this agent serves, even where the policy allows it.
+        let allowed = Policy::parse_for(
+            r#"{"eventLogChannels": ["System", "Application"]}"#,
+            Platform::windows(r"C:\ProgramData").unwrap(),
+        )
+        .unwrap();
+        let events = WindowsEventLogSourceSpec {
+            channels: both.iter().map(|c| c.to_string()).collect(),
+            event_query: None,
+            system_log: true,
+        };
+        check_event_log("source 'src-x'", "src-x", &events, &allowed).unwrap();
+        let tagged =
+            check_event_log("source 'x'", "p2038a1d4-src-x", &events, &allowed).unwrap_err();
+        assert!(tagged.contains("own product only"), "{tagged}");
+        assert!(!crate::policy::is_system_log_not_allowed(&tagged));
     }
 }
