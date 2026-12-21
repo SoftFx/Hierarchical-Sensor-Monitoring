@@ -88,5 +88,4 @@ history on the server stays.
 ## See also
 
 - [Choose a Source](Choose-a-Source)
-- [Product Logs](Product-Logs): collect the log files of applications on the host (not released yet)
 - [Troubleshooting](Troubleshooting)
