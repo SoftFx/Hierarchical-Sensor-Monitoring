@@ -438,6 +438,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 {
                     // The one served to the agents that take module containers (#2118, server 3.46.19), whole and apart.
                     ModuleContainers = p.Value.ModuleContainers is { } taken ? PlatformDto(p.Key, taken) : null,
+                    // The one served to the agents that read the computer's own log (server 3.46.27).
+                    WithSystemLog = p.Value.WithSystemLog is { } system ? PlatformDto(p.Key, system) : null,
                 })],
                 Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto
                 {

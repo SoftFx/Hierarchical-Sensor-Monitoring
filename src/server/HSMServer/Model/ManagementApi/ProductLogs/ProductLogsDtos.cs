@@ -846,6 +846,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         // from 0.18.18), with its own state, version, files and sources; null when the product has none or the platform is
         // not Linux. The fields above are what every other agent gets.
         public ProductLogHostPlatformDto ModuleContainers { get; init; }
+
+        // The configuration served to the agents that read the computer's own log (server 3.46.27: Linux agents from
+        // 0.21.0, Windows agents from 0.11.0), with its own state, version, files and sources; a source it leaves out says
+        // why; null where none is composed (an additional product). The fields above are what an older agent gets.
+        public ProductLogHostPlatformDto WithSystemLog { get; init; }
     }
 
     public sealed record ProductLogHostFileDto

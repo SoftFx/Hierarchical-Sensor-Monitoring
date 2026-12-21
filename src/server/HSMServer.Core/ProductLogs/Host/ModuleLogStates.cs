@@ -566,8 +566,8 @@ namespace HSMServer.Core.ProductLogs.Host
 
                 void Say(ModuleLogState state, string text) => states.Add(new SystemLogHostState(host.Label, platform, state, text));
 
-                if (composition?.WithSystemLog.Configuration is not { } newest)
-                    Say(ModuleLogState.NotSent, composition?.WithSystemLog.Reason ?? "No host configuration is composed.");
+                if (composition?.WithSystemLog?.Configuration is not { } newest)
+                    Say(ModuleLogState.NotSent, composition?.WithSystemLog?.Reason ?? "No host configuration is composed.");
                 else if (!newest.IsVersion(host.Version))
                 {
                     // On the configuration of an older agent, unless a newer one took it a moment ago, before the module was added.
@@ -579,11 +579,14 @@ namespace HSMServer.Core.ProductLogs.Host
                     Say(isOld ? ModuleLogState.Problem : ModuleLogState.Waiting,
                         isOld ? $"Needs {platform} agent {HostConfiguration.SystemLogSince(platform)} or later: the agent on this computer is older." : "The host has not taken the configuration yet.");
                 }
-                else if (composition.WithSystemLog.Sources.First(s => s.SourceId == sourceId) is { Skipped: { } skipped })
+                // Not in it: composed before the module was added, a moment before this read of the type.
+                else if (composition.WithSystemLog.Sources.FirstOrDefault(s => s.SourceId == sourceId) is not { } entry)
+                    Say(ModuleLogState.Waiting, "The host has not taken the configuration yet.");
+                else if (entry.Skipped is { } skipped)
                     Say(ModuleLogState.Skipped, skipped);
                 else
                 {
-                    var component = composition.WithSystemLog.Sources.First(s => s.SourceId == sourceId).ComponentId;
+                    var component = entry.ComponentId;
 
                     if (host.Sources.FirstOrDefault(s => s.ComponentId == component) is not { } source)
                         Say(ModuleLogState.Waiting, "The host has not reported the system log yet.");
@@ -595,7 +598,7 @@ namespace HSMServer.Core.ProductLogs.Host
             }
 
             // No host yet: the reason it would be left out on every one of them.
-            if (states.Count == 0 && compositions.Values.Select(c => c.WithSystemLog.Sources.FirstOrDefault(s => s.SourceId == sourceId)?.Skipped).ToList() is var skips &&
+            if (states.Count == 0 && compositions.Values.Select(c => c.WithSystemLog?.Sources.FirstOrDefault(s => s.SourceId == sourceId)?.Skipped).ToList() is var skips &&
                 skips.All(s => s is not null) && !AgentsOf(productHosts).Any(h => h.Shared))
                 return new SystemLogState(module, ModuleLogState.Skipped, skips[0], []);
 

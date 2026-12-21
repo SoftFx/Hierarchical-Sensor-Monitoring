@@ -118,6 +118,11 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Contains(windows.Configuration.KnownSources, id => id == skipped.ComponentId);
             Assert.Contains(windows.Configuration.Files, f => f.Name == "source-events.json");
 
+            // The hosts API shows it apart, with the reason it leaves the source out.
+            var shown = HSMServer.Model.ManagementApi.ProductLogs.ProductLogsDtoMapper.ToDto(hosts.GetStates(product.Id))
+                .Platforms.Single(p => p.Platform == "windows").WithSystemLog;
+            Assert.Equal((windows.Version, skipped.Skipped), (shown.Version, shown.Sources.Single(s => s.SourceId == SystemSource).Skipped));
+
             // A Windows host runs it: the reason is the product's, without the host's name.
             await AddValueAsync(key, product, "win-1/HSM Agent/Product logs/Configuration", $"{windows.Configuration.VersionFor(knownSources: true)} applied");
 
