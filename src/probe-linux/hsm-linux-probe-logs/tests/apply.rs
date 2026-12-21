@@ -895,6 +895,104 @@ fn inputs_of(host: &Host, name: &str, section: &str, id: &str) -> Value {
     serde_json::from_str::<Value>(&text).unwrap()[section][id]["inputs"].clone()
 }
 
+/// The computer's own log where nobody has allowed it: the other source is shipped and the
+/// configuration counts as applied; once the policy allows it, it is read from its new lines on.
+#[test]
+fn a_system_log_not_allowed_yet_is_no_failed_apply() {
+    let mut host = Host::new();
+    let system = |id: &str| {
+        let mut spec = source(id, ".a = 1");
+        spec["sources"][format!("src-{id}")] = json!({"type": "journald", "wholeJournal": true});
+        spec
+    };
+    let wanted = configuration(
+        "v1",
+        vec![
+            file("a.json", "r1", source("a", ".a = 1")),
+            file("system.json", "r1", system("sys")),
+            file("pipeline.json", "r1", pipeline(&["stamp-a", "stamp-sys"])),
+        ],
+    );
+    let report = host.apply(&wanted);
+    assert_eq!(report.vector, VectorOutcome::Started, "{report:#?}");
+    assert!(report.complete(), "{report:#?}");
+    assert!(!report.retry_wanted());
+    assert!(report.pruned.is_empty(), "{report:#?}");
+    assert_eq!(hsm_linux_probe_logs::report::problem_of(&report), None);
+    assert!(host.config("a.json").is_some());
+    assert_eq!(host.config("system.json"), None);
+    let why = report.not_in_effect("system.json").unwrap();
+    assert!(why.contains("'*' is not in journaldUnits of "), "{why}");
+
+    // Another refusal beside it is a failed apply as before, and names only itself.
+    let mut files = wanted.files.clone();
+    files.push(file(
+        "b.json",
+        "r1",
+        source_at("b", "/etc/b/*.log", ".b = 1"),
+    ));
+    let report = host.apply(&configuration("v2", files));
+    assert!(!report.complete());
+    let problem = hsm_linux_probe_logs::report::problem_of(&report).unwrap();
+    assert!(
+        problem.contains("readRoots") && !problem.contains("journaldUnits"),
+        "{problem}"
+    );
+
+    host.policy =
+        Policy::parse(r#"{"sinkHosts": ["logs.example.com"], "journaldUnits": ["*"]}"#).unwrap();
+    let report = host.apply(&wanted);
+    assert!(
+        report.complete() && report.not_in_effect("system.json").is_none(),
+        "{report:#?}"
+    );
+    let text: Value = serde_json::from_str(&host.config("system.json").unwrap()).unwrap();
+    assert_eq!(
+        text["sources"]["src-sys"],
+        json!({"type": "journald", "since_now": true, "extra_args": ["--boot=all", "--merge"]})
+    );
+}
+
+/// The computer's own log the only source (a template of it alone, the convention switched off):
+/// not allowed yet, the pipeline has nothing left to run, and that waits with it, no failed apply.
+#[test]
+fn a_pipeline_that_reads_only_the_waiting_system_log_waits_too() {
+    let mut host = Host::new();
+    let mut system = source("sys", ".a = 1");
+    system["sources"]["src-sys"] = json!({"type": "journald", "wholeJournal": true});
+    let wanted = configuration(
+        "v1",
+        vec![
+            file("system.json", "r1", system),
+            file("pipeline.json", "r1", pipeline(&["stamp-sys"])),
+        ],
+    );
+    let report = host.apply(&wanted);
+    assert!(report.complete(), "{report:#?}");
+    assert_eq!(hsm_linux_probe_logs::report::problem_of(&report), None);
+    assert!(
+        report.files["pipeline.json"].waits_for_system_log(),
+        "{report:#?}"
+    );
+
+    // A pipeline emptied for another reason too stays a failed apply.
+    let wanted = configuration(
+        "v2",
+        vec![
+            file("system.json", "r1", {
+                let mut spec = source("sys", ".a = 1");
+                spec["sources"]["src-sys"] = json!({"type": "journald", "wholeJournal": true});
+                spec
+            }),
+            file("b.json", "r1", source_at("b", "/etc/b/*.log", ".b = 1")),
+            file("pipeline.json", "r1", pipeline(&["stamp-sys", "stamp-b"])),
+        ],
+    );
+    let report = host.apply(&wanted);
+    assert!(!report.complete(), "{report:#?}");
+    assert!(!report.files["pipeline.json"].waits_for_system_log());
+}
+
 /// One source outside the policy: it is refused, the pipeline stops reading it and ships the
 /// other one, and the report says what was taken out.
 #[test]

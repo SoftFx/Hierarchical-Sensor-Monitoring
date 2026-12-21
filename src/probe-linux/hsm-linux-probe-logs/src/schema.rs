@@ -46,7 +46,7 @@ use serde_json::{json, Map, Value};
 use crate::docker_files;
 use crate::host_config::SourcePolicy;
 use crate::platform::{self, PathFlavor, Platform};
-use crate::policy::{is_plain_absolute, Policy};
+use crate::policy::{is_plain_absolute, Policy, SYSTEM_LOG_CHANNELS};
 use crate::topology::{configured_source, container_files_of};
 
 /// VRL functions a rule may not call: they reach the network (`http_request`, `dns_lookup`,
@@ -168,9 +168,14 @@ pub struct FileSourceSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JournaldSourceSpec {
+    #[serde(default)]
     pub include_units: Vec<String>,
     #[serde(default)]
     pub exclude_units: Vec<String>,
+    /// The whole journal of the computer, kernel lines included, instead of units: only for the
+    /// agent's own product, and only where the policy says so ([`Policy::check_whole_journal`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_journal: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +280,9 @@ pub struct NamedContainer {
     pub prefix: bool,
 }
 
+/// The arguments that make `journalctl --follow` go on over a reboot: not limited to one boot.
+const WHOLE_JOURNAL_ARGS: [&str; 2] = ["--boot=all", "--merge"];
+
 /// The most names a module source lists, or a source leaves out for its modules (#2118): the
 /// server's `ProductLogsValidator.MaxModuleContainers` is 100 a product.
 pub const MAX_LISTED_CONTAINERS: usize = 256;
@@ -286,6 +294,10 @@ pub struct WindowsEventLogSourceSpec {
     pub channels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_query: Option<String>,
+    /// The computer's own log: the two channels whole, only where the policy says so
+    /// ([`Policy::check_system_log_channels`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_log: bool,
 }
 
 /// What a Linux agent takes, exactly as it always did: the serde types each platform parses with,
@@ -998,7 +1010,7 @@ impl FileSpec {
                     ));
                 }
                 SourceSpec::WindowsEventLog(events) if flavor == PathFlavor::Windows => {
-                    check_event_log(&what, events, policy)?;
+                    check_event_log(&what, id, events, policy)?;
                 }
                 SourceSpec::WindowsEventLog(_) => {
                     return Err(format!("{what}: windows_event_log is a Windows agent's"));
@@ -1035,10 +1047,18 @@ impl FileSpec {
                         check_start_pattern(&format!("{what}: startPattern"), pattern)?;
                     }
                 }
+                SourceSpec::Journald(journald) if journald.whole_journal => {
+                    if !journald.include_units.is_empty() || !journald.exclude_units.is_empty() {
+                        return Err(format!("{what}: wholeJournal names no units"));
+                    }
+                    policy
+                        .check_whole_journal(id)
+                        .map_err(|error| format!("{what}: {error}"))?;
+                }
                 SourceSpec::Journald(journald) => {
                     if journald.include_units.is_empty() {
                         return Err(format!(
-                            "{what}: includeUnits is empty (the whole journal is not shipped)"
+                            "{what}: includeUnits is empty (the whole journal is wholeJournal)"
                         ));
                     }
                     for unit in journald.include_units.iter().chain(&journald.exclude_units) {
@@ -1184,6 +1204,15 @@ impl FileSpec {
                     }
                     table
                 }
+                // New lines only at first, then on from the cursor. `--follow` alone reads the
+                // current boot only, so what was written before a reboot would be lost; Vector's
+                // own `current_boot_only: false` is refused with systemd 250 to 257, and these two
+                // do the same with every version (tried with 245, 249, 252, 257 and 263).
+                SourceSpec::Journald(journald) if journald.whole_journal => json!({
+                    "type": "journald",
+                    "since_now": true,
+                    "extra_args": WHOLE_JOURNAL_ARGS,
+                }),
                 SourceSpec::Journald(journald) => json!({
                     "type": "journald",
                     "include_units": journald.include_units,
@@ -1360,6 +1389,7 @@ fn check_windows_file(id: &str, file: &FileSourceSpec, policy: &Policy) -> Resul
 /// once, each one the policy's `eventLogChannels` names, and a plain XPath query.
 fn check_event_log(
     what: &str,
+    id: &str,
     events: &WindowsEventLogSourceSpec,
     policy: &Policy,
 ) -> Result<(), String> {
@@ -1378,6 +1408,23 @@ fn check_event_log(
     }
     if let Some(query) = &events.event_query {
         platform::check_event_query(query).map_err(|error| format!("{what}: {error}"))?;
+    }
+    if events.system_log {
+        if events.event_query.is_some() || events.channels != SYSTEM_LOG_CHANNELS {
+            return Err(format!(
+                "{what}: systemLog is the channels {} whole",
+                SYSTEM_LOG_CHANNELS.join(" and ")
+            ));
+        }
+        // As the whole journal: the computer's own log is read for the agent's own product only.
+        if crate::additional::tag_of_name(id).is_some() {
+            return Err(format!(
+                "{what}: the computer's own log is read for the agent's own product only"
+            ));
+        }
+        return policy
+            .check_system_log_channels()
+            .map_err(|error| format!("{what}: {error}"));
     }
     for channel in &events.channels {
         policy
@@ -1491,7 +1538,11 @@ pub fn check_rendered(text: &str, policy: &Policy) -> Result<(), String> {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                if names.is_empty() {
+                if names.is_empty() && kind == "journald" {
+                    policy
+                        .check_whole_journal(id)
+                        .map_err(|error| format!("source '{id}': {error}"))?;
+                } else if names.is_empty() {
                     return Err(format!("source '{id}': no {key}"));
                 }
                 for name in names {
@@ -2829,5 +2880,46 @@ mod tests {
         check_rendered(&text, &policy()).unwrap();
         spec["sources"]["ctr"]["startPattern"] = json!(r"^(\d{4}-");
         assert!(render(&spec, &policy()).is_err());
+    }
+
+    /// The server's mark tells the computer's own log from an administrator's source of the same
+    /// channels: only the first one's refusal is a permission waited for.
+    #[test]
+    fn only_the_marked_event_log_source_waits_for_the_system_log() {
+        let policy =
+            Policy::parse_for("{}", Platform::windows(r"C:\ProgramData").unwrap()).unwrap();
+        let refusal = |system_log: bool, channels: &[&str]| {
+            let events = WindowsEventLogSourceSpec {
+                channels: channels.iter().map(|c| c.to_string()).collect(),
+                event_query: None,
+                system_log,
+            };
+            check_event_log("source 'src-x'", "src-x", &events, &policy).unwrap_err()
+        };
+        let both = ["System", "Application"];
+        assert!(crate::policy::is_system_log_not_allowed(&refusal(
+            true, &both
+        )));
+        assert!(!crate::policy::is_system_log_not_allowed(&refusal(
+            false, &both
+        )));
+        assert!(refusal(true, &["System", "Security"]).contains("systemLog is the channels"));
+
+        // Never for another product this agent serves, even where the policy allows it.
+        let allowed = Policy::parse_for(
+            r#"{"eventLogChannels": ["System", "Application"]}"#,
+            Platform::windows(r"C:\ProgramData").unwrap(),
+        )
+        .unwrap();
+        let events = WindowsEventLogSourceSpec {
+            channels: both.iter().map(|c| c.to_string()).collect(),
+            event_query: None,
+            system_log: true,
+        };
+        check_event_log("source 'src-x'", "src-x", &events, &allowed).unwrap();
+        let tagged =
+            check_event_log("source 'x'", "p2038a1d4-src-x", &events, &allowed).unwrap_err();
+        assert!(tagged.contains("own product only"), "{tagged}");
+        assert!(!crate::policy::is_system_log_not_allowed(&tagged));
     }
 }

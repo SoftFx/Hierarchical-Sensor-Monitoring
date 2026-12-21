@@ -327,13 +327,19 @@ namespace HSMServer.Core.ProductLogs.Host
                     return null;
 
                 case "journald":
-                    if (Unknown(source, "type", "includeUnits", "excludeUnits") is { } unknownJournald)
+                    if (Unknown(source, "type", "includeUnits", "excludeUnits", "wholeJournal") is { } unknownJournald)
                         return $"{what}: unknown field '{unknownJournald}'";
+
+                    if (NotBoolean(source, "wholeJournal"))
+                        return $"{what}: wholeJournal is not a boolean";
 
                     var units = Strings(source, "includeUnits");
 
+                    if (source["wholeJournal"] is { } whole && whole.GetValue<bool>())
+                        return units is { Count: > 0 } || source["excludeUnits"] is not null ? $"{what}: wholeJournal names no units" : null;
+
                     if (units is not { Count: > 0 })
-                        return $"{what}: includeUnits is empty (the whole journal is not shipped)";
+                        return $"{what}: includeUnits is empty (the whole journal is wholeJournal)";
 
                     foreach (var unit in units.Concat(Strings(source, "excludeUnits") ?? []))
                         if (unit is null || !UnitRegex().IsMatch(unit))
@@ -579,8 +585,11 @@ namespace HSMServer.Core.ProductLogs.Host
                     return null;
 
                 case "windows_event_log":
-                    if (Unknown(source, "type", "channels", "eventQuery") is { } unknownEvents)
+                    if (Unknown(source, "type", "channels", "eventQuery", "systemLog") is { } unknownEvents)
                         return $"{what}: unknown field '{unknownEvents}'";
+
+                    if (NotBoolean(source, "systemLog"))
+                        return $"{what}: systemLog is not a boolean";
 
                     var channels = Strings(source, "channels");
 

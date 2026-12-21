@@ -144,13 +144,15 @@ namespace HSMServer.Core.Tests.ProductLogs
                     Assert.False(errors.Any, errors.ToString());
 
                     // The page writes it like any other.
-                    var module = Assert.Single(ProductLogsService.TemplateModules(type));
+                    var modules = ProductLogsService.TemplateModules(type);
+                    Assert.Equal([(ProductLogsService.AgentModuleName, false), (ProductLogsService.SystemModuleName, true)], modules.Select(m => (m.Name, m.SystemLog)));
+                    var module = modules[0];
                     Assert.True(service.SaveTemplateModule(type.Name, module.Name, module with { Sources = [.. module.Sources.Select(s => s with { Mask = "hsm*.log" })] }, null, Admin).Success);
                 });
 
                 WithServer(service =>
                 {
-                    Assert.Equal("hsm*.log", Assert.Single(service.GetProductType(ProductLogsService.AgentTemplateName).Value.Modules).Kinds.Single().Mask);
+                    Assert.Equal("hsm*.log", service.GetProductType(ProductLogsService.AgentTemplateName).Value.Modules.Single(m => m.Name == ProductLogsService.AgentModuleName).Kinds.Single().Mask);
                     Assert.True(service.DeleteType(ProductLogsService.AgentTemplateName, Admin).Success);
                     Assert.True(service.SetGlobalMasking([new LogMaskingRule { Id = "pw", Kind = LogMaskingKind.JsonKeys, Keys = ["password"] }], Admin).Success);
                 });

@@ -10,6 +10,7 @@
 //!                      [--state-dir <path>] [--vector <path>] [--unit-folder <path>] [--once]
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --write-unit-drop-ins
 //! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-folder <folder>
+//! hsm-linux-probe-logs [--policy <path>] [--unit-folder <path>] --allow-system-log
 //! hsm-linux-probe-logs --add-product-key   (the key on stdin)
 //! hsm-linux-probe-logs [--policy <path>] --prepare-view read|delete
 //! hsm-linux-probe-logs --clear-view read|delete
@@ -37,6 +38,12 @@
 //! `CAP_DAC_READ_SEARCH`, and what it reads is cut down to the roots its unit binds. A folder that
 //! does not exist, or that another user could replace (the view would leave it out), is refused.
 //! It needs root.
+//!
+//! `--allow-system-log` allows Vector to read the computer's own log, run by its administrator: it
+//! adds `*` (the whole journal, kernel lines included) to `journaldUnits` of the policy, then goes on
+//! as `--allow-folder` does: the rest of the file is kept, the drop-ins written, the units restarted.
+//! Without it the helper refuses the system log of the server's configuration and nothing else. It
+//! needs root.
 //!
 //! `--add-product-key` (#2118 part 6a) lets this host's agent serve one more product: it reads
 //! the product's access key from stdin (a prompt that does not echo it when stdin is a terminal;
@@ -121,6 +128,7 @@ mod linux {
         clear_view: Option<ViewKind>,
         explain: bool,
         allow_folder: Option<String>,
+        allow_system_log: bool,
         add_product_key: bool,
     }
 
@@ -143,6 +151,7 @@ mod linux {
             clear_view: None,
             explain: false,
             allow_folder: None,
+            allow_system_log: false,
             add_product_key: false,
         };
         let mut list = list.into_iter();
@@ -167,6 +176,7 @@ mod linux {
                 "--policy" => args.policy = value(&arg)?.into(),
                 "--write-unit-drop-ins" => args.write_unit_drop_ins = true,
                 "--allow-folder" => args.allow_folder = Some(value(&arg)?),
+                "--allow-system-log" => args.allow_system_log = true,
                 "--add-product-key" => args.add_product_key = true,
                 "--once" => args.once = true,
                 "--explain" => args.explain = true,
@@ -184,6 +194,7 @@ mod linux {
             ("--prepare-view", args.prepare_view.is_some()),
             ("--clear-view", args.clear_view.is_some()),
             ("--allow-folder", args.allow_folder.is_some()),
+            ("--allow-system-log", args.allow_system_log),
             ("--add-product-key", args.add_product_key),
         ];
         if args.explain {
@@ -198,8 +209,15 @@ mod linux {
                 return Err(format!("--allow-folder cannot be combined with {other}"));
             }
         }
-        if args.add_product_key {
+        if args.allow_system_log {
             if let Some((other, _)) = others[..4].iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "--allow-system-log cannot be combined with {other}"
+                ));
+            }
+        }
+        if args.add_product_key {
+            if let Some((other, _)) = others[..5].iter().find(|(_, set)| *set) {
                 return Err(format!("--add-product-key cannot be combined with {other}"));
             }
         }
@@ -333,11 +351,27 @@ mod linux {
                 );
             }
         }
-        if write_unit_drop_ins(policy_path, unit_folder) != ExitCode::SUCCESS {
-            return ExitCode::FAILURE;
+        if let Err(error) = take_effect(policy_path, unit_folder, "the folder is in the policy") {
+            return fail(error);
         }
         println!(
-            "wrote the unit drop-ins under {} (the folders Vector's unit binds)",
+            "Vector reads '{}' and every folder below it from now on, through its CAP_DAC_READ_SEARCH: no file permission was changed",
+            folder.display()
+        );
+        ExitCode::SUCCESS
+    }
+
+    /// The drop-ins written from the policy and systemd told, after `done` was put into the policy.
+    fn take_effect(
+        policy_path: &std::path::Path,
+        unit_folder: &std::path::Path,
+        done: &str,
+    ) -> Result<(), String> {
+        if write_unit_drop_ins(policy_path, unit_folder) != ExitCode::SUCCESS {
+            return Err(format!("{done}, the unit drop-ins are not written"));
+        }
+        println!(
+            "wrote the unit drop-ins under {} (what Vector's unit sees of the host)",
             unit_folder.display()
         );
         for command in [
@@ -356,17 +390,69 @@ mod linux {
             match outcome {
                 Ok(()) => println!("ran {shown}"),
                 Err(error) => {
-                    return fail(format!(
-                        "{error}: the folder is in the policy; run `systemctl daemon-reload` and \
+                    return Err(format!(
+                        "{error}: {done}; run `systemctl daemon-reload` and \
                          `systemctl try-restart hsm-linux-probe-logs hsm-vector` for Vector to see it"
                     ))
                 }
             }
         }
-        println!(
-            "Vector reads '{}' and every folder below it from now on, through its CAP_DAC_READ_SEARCH: no file permission was changed",
-            folder.display()
-        );
+        Ok(())
+    }
+
+    /// `--allow-system-log`: `*` added to `journaldUnits` (`policy::allow_system_log`), the drop-ins
+    /// written, systemd told. What it did goes to stdout.
+    fn allow_system_log(policy_path: &std::path::Path, unit_folder: &std::path::Path) -> ExitCode {
+        let fail = |message: String| {
+            eprintln!("hsm-linux-probe-logs: {message}");
+            ExitCode::FAILURE
+        };
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return fail(format!(
+                "--allow-system-log changes {} and the systemd units: run it as root (sudo hsm-linux-probe-logs --allow-system-log)",
+                policy_path.display()
+            ));
+        }
+        let text = match policy::read_text_from(policy_path) {
+            Ok(text) => text,
+            Err(error) => return fail(format!("{error}; nothing was changed")),
+        };
+        match policy::allow_system_log(text.as_deref().unwrap_or("{}"), Platform::linux()) {
+            Err(error) => return fail(error),
+            Ok(None) => {
+                println!(
+                    "the system log is already allowed in {}",
+                    policy_path.display()
+                );
+                let current = match Policy::read_from(policy_path) {
+                    Ok(policy) => policy,
+                    Err(error) => return fail(error),
+                };
+                if current.stale_drop_ins(unit_folder).is_empty() {
+                    println!("the unit drop-ins match it: nothing to do");
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Ok(Some(text)) => {
+                if let Err(error) = write_policy(policy_path, &text) {
+                    return fail(format!(
+                        "cannot write {}: {error}; nothing was changed",
+                        policy_path.display()
+                    ));
+                }
+                println!(
+                    "added '{}' to journaldUnits in {}",
+                    policy::WHOLE_JOURNAL,
+                    policy_path.display()
+                );
+            }
+        }
+        if let Err(error) = take_effect(policy_path, unit_folder, "the system log is in the policy")
+        {
+            return fail(error);
+        }
+        println!("Vector may read the whole journal of this computer, kernel lines included, from now on");
         ExitCode::SUCCESS
     }
 
@@ -763,6 +849,9 @@ mod linux {
                 "hsm-linux-probe-logs: built with insecure-test-sinks (plain HTTP sinks), for tests only"
             );
             return ExitCode::from(2);
+        }
+        if args.allow_system_log {
+            return allow_system_log(&args.policy, &args.unit_folder);
         }
         if let Some(folder) = &args.allow_folder {
             return allow_folder(&args.policy, &args.unit_folder, folder);

@@ -85,10 +85,11 @@ namespace HSMServer.Core.ProductLogs
             Modules = type.Modules.Count == 0 ? null : [.. type.Modules.Select(m => new LogTypeModuleEntity
             {
                 Name = m.Name,
-                Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
+                Kinds = [.. m.Kinds.Where(k => k.ReadsFiles).Select(k => new LogTypeKindEntity { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing })],
                 ContainerKinds = m.Kinds.Any(k => k.ReadsContainer)
                     ? [.. m.Kinds.Where(k => k.ReadsContainer).Select(k => new LogTypeKindEntity { Name = k.Name, Parsing = k.Parsing })]
                     : null,
+                SystemLogKind = m.Kinds.FirstOrDefault(k => k.ReadsSystemLog)?.Name,
                 DefaultContainer = m.DefaultContainer is { } container
                     ? new LogDefaultContainerEntity { Name = container.Name, Prefix = container.Prefix, EnteredTicks = container.EnteredAt.Ticks }
                     : null,
@@ -111,10 +112,11 @@ namespace HSMServer.Core.ProductLogs
             Modules = [.. (entity.Modules ?? []).Where(m => m is not null).Select(m => new LogTypeModule
             {
                 Name = m.Name,
-                // The file categories, then the container category (stored apart, LogTypeModuleEntity.ContainerKinds).
+                // The file categories, then the container category and the system log's (stored apart, LogTypeModuleEntity).
                 Kinds = [.. (m.Kinds ?? []).Where(k => k is not null).Select(k => new LogTypeKind { Name = k.Name, Mask = k.Mask, Parsing = k.Parsing }),
                          .. (m.ContainerKinds ?? []).Where(k => k is not null)
-                             .Select(k => new LogTypeKind { Name = k.Name, Parsing = k.Parsing, ReadsFrom = LogKindReadsFrom.Container })],
+                             .Select(k => new LogTypeKind { Name = k.Name, Parsing = k.Parsing, ReadsFrom = LogKindReadsFrom.Container }),
+                         .. m.SystemLogKind is { } system ? [new LogTypeKind { Name = system, ReadsFrom = LogKindReadsFrom.SystemLog }] : Array.Empty<LogTypeKind>()],
                 DefaultContainer = m.DefaultContainer is { } container
                     ? new LogDefaultContainer { Name = container.Name, Prefix = container.Prefix, EnteredAt = new DateTime(container.EnteredTicks, DateTimeKind.Utc) }
                     : null,

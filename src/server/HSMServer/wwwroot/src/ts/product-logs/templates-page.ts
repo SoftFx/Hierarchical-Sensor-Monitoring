@@ -24,7 +24,8 @@ interface Details {
     productId: string;
     productName: string;
     template: string;
-    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; detail: string | null; tone: string }[];
+    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; detail: string | null; tone: string; note: string | null;
+        allow: { host: string; where: string; command: string }[] }[];
     hosts: { name: string; state: string; tone: string }[];
     logsUrl: string | null;
 }
@@ -40,6 +41,7 @@ interface Source {
 interface Module {
     name: string;
     docker: boolean;
+    systemLog: boolean;
     place: string | null;
     sources: Source[];
 }
@@ -56,6 +58,9 @@ interface Template {
 const Suffix = ' template';
 const DockerHint = 'Docker is read on Linux hosts only.';
 const FolderHint = 'A folder inside the one the module reports; empty: that folder itself. Each source below reads its files there.';
+
+const SystemHint = "The computer's own log. Linux: the system journal. Windows: Event Log, System and Application.";
+const PlaceTags: Record<string, string> = { folder: 'Folder', docker: 'Docker', system: 'System log' };
 
 // What the card shows: a module (index into the template's modules; -1 a new one) and one of its sources (-1 a new one).
 interface Selection {
@@ -192,10 +197,15 @@ export function initTemplatesPage(data: PageData): void {
                 el('td', { text: m.module }),
                 el('td', {},
                     el('div', { className: 'd-flex align-items-center gap-2' },
-                        el('span', { className: 'kind-tag', text: folder ? 'Folder' : 'Docker' }),
-                        el('span', { className: 'mono', text: m.place ?? '' })),
-                    files),
-                el('td', { className: `pl-tone-${m.tone}`, text: m.state, attrs: m.detail ? { title: m.detail } : {} })));
+                        el('span', { className: 'kind-tag', text: PlaceTags[m.source] ?? m.source }),
+                        el('span', { className: m.source === 'system' ? 'muted' : 'mono', text: m.place ?? '' })),
+                    files,
+                    ...m.allow.map(a => el('div', { className: 'small12 mt-2', attrs: { 'data-pl-allow': a.host } },
+                        el('div', { text: `To allow it, run this once on ${a.host}, ${a.where}:` }),
+                        el('code', { className: 'user-select-all', text: a.command })))),
+                el('td', { className: `pl-tone-${m.tone}`, attrs: m.detail ? { title: m.detail } : {} },
+                    el('div', { text: m.state }),
+                    m.note ? el('div', { className: 'small12', text: m.note }) : null)));
         }
 
         if (details.modules.length === 0)
@@ -283,18 +293,19 @@ export function initTemplatesPage(data: PageData): void {
             return;
 
         template.modules.forEach((m, mi) => {
-            const add = m.docker ? null : el('a', { className: 'tree-act', text: '+ source', attrs: { role: 'button', tabindex: '0' } });
+            const single = m.docker || m.systemLog;
+            const add = single ? null : el('a', { className: 'tree-act', text: '+ source', attrs: { role: 'button', tabindex: '0' } });
             add?.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); select({ module: mi, source: -1 }); });
 
-            const head = el('div', { className: `tree-mod${m.docker ? ' tree-pick' : ''}${m.docker && selection?.module === mi ? ' sel' : ''}`, attrs: { 'data-pl-tree-module': m.name } },
+            const head = el('div', { className: `tree-mod${single ? ' tree-pick' : ''}${single && selection?.module === mi ? ' sel' : ''}`, attrs: { 'data-pl-tree-module': m.name } },
                 el('span', { text: `\u{1F4C1} ${m.name}` }), add);
 
-            if (m.docker)
+            if (single)
                 head.addEventListener('click', () => select({ module: mi, source: 0 }));
 
             tree.append(head);
 
-            if (!m.docker)
+            if (!single)
                 m.sources.forEach((s, si) => {
                     const row = el('div', { className: `tree-cat${selection?.module === mi && selection.source === si ? ' sel' : ''}`, attrs: { 'data-pl-tree-source': `${m.name}/${s.name}` } },
                         el('span', { text: s.name ?? '' }));
@@ -334,7 +345,7 @@ export function initTemplatesPage(data: PageData): void {
         }
 
         const isNew = selection.module < 0;
-        const module: Module = isNew ? { name: '', docker: true, place: '', sources: [] } : template.modules[selection.module];
+        const module: Module = isNew ? { name: '', docker: true, systemLog: false, place: '', sources: [] } : template.modules[selection.module];
         const source: Source = selection.source >= 0 && module.sources[selection.source]
             ? module.sources[selection.source]
             : { name: '', mask: '*.log', startPattern: null, vrl: null };
@@ -348,9 +359,10 @@ export function initTemplatesPage(data: PageData): void {
         const name = el('input', { className: 'form-control form-control-sm mono', attrs: { 'aria-label': 'Module name', placeholder: 'Module name', autocomplete: 'off' } });
         name.value = module.name;
 
-        const kind = el('select', { className: 'form-select form-select-sm h28 pl-kind', attrs: { 'aria-label': 'Docker or Folder' } },
-            el('option', { text: 'Docker', attrs: { value: 'docker' } }), el('option', { text: 'Folder', attrs: { value: 'folder' } }));
-        kind.value = module.docker ? 'docker' : 'folder';
+        const kind = el('select', { className: 'form-select form-select-sm h28 pl-kind', attrs: { 'aria-label': 'Docker, Folder or System log' } },
+            el('option', { text: 'Docker', attrs: { value: 'docker' } }), el('option', { text: 'Folder', attrs: { value: 'folder' } }),
+            el('option', { text: 'System log', attrs: { value: 'system' } }));
+        kind.value = module.docker ? 'docker' : module.systemLog ? 'system' : 'folder';
 
         const place = el('input', { className: 'form-control form-control-sm mono h28', attrs: { autocomplete: 'off', spellcheck: 'false' } });
         place.value = module.place ?? '';
@@ -391,13 +403,16 @@ export function initTemplatesPage(data: PageData): void {
 
         function describe(): void {
             const docker = kind.value === 'docker';
+            const system = kind.value === 'system';
             const moduleName = name.value || 'new';
             place.setAttribute('aria-label', docker ? 'Container name' : 'Folder');
             place.setAttribute('placeholder', docker ? '' : '(the reported folder itself)');
             show(placeRoot, !docker);
-            setText(hint, docker ? DockerHint : FolderHint);
-            show(fileFields, !docker);
-            show(removeLine, !docker && !isNew && selection!.source >= 0 && module.sources.length > 0);
+            show(placeGroup, !system);
+            show(parsingFields, !system);
+            setText(hint, docker ? DockerHint : system ? SystemHint : FolderHint);
+            show(fileFields, !docker && !system);
+            show(removeLine, !docker && !system && !isNew && selection!.source >= 0 && module.sources.length > 0);
             setText(where, `Module ${moduleName}: where its logs are`);
             // A new module's name is typed in the title: it stays there, so typing keeps the focus.
             if (isNew) {
@@ -407,7 +422,7 @@ export function initTemplatesPage(data: PageData): void {
                 clear(title);
                 title.append(el('span', { text: module.name }));
 
-                if (!docker)
+                if (!docker && !system)
                     title.append(el('span', { className: 'muted fw-normal', text: ' / ' }), el('span', { text: sourceName.value || 'new source' }));
             }
         }
@@ -415,6 +430,14 @@ export function initTemplatesPage(data: PageData): void {
         const where = el('div', { className: 'where-head' });
         kind.addEventListener('change', describe);
         name.addEventListener('input', describe);
+
+        // The system log has nothing to fill in: its records, time and level are known.
+        const parsingFields = el('div', {},
+            el('div', { className: 'border-top my-3' }),
+            el('div', { className: 'muted mb-1', text: 'A record starts with' }),
+            ...field('startPattern', start),
+            el('div', { className: 'muted mb-1', text: 'Parsing script (VRL)' }),
+            ...field('vrl', vrl));
 
         const users = template.usedBy;
         const general = el('div', { className: 'small12 text-danger mt-2 d-none' });
@@ -433,11 +456,7 @@ export function initTemplatesPage(data: PageData): void {
                 ...field('place', el('span', {})),
                 hint),
             fileFields,
-            el('div', { className: 'border-top my-3' }),
-            el('div', { className: 'muted mb-1', text: 'A record starts with' }),
-            ...field('startPattern', start),
-            el('div', { className: 'muted mb-1', text: 'Parsing script (VRL)' }),
-            ...field('vrl', vrl),
+            parsingFields,
             removeLine,
             general,
             el('div', { className: 'border-top mt-2 pt-2 d-flex align-items-center gap-2' },
@@ -450,12 +469,15 @@ export function initTemplatesPage(data: PageData): void {
 
         async function save(removing: boolean): Promise<void> {
             const docker = kind.value === 'docker';
+            const systemLog = kind.value === 'system';
             const edited: Source = { oldName: selection!.source >= 0 && !isNew ? source.name : null, name: sourceName.value.trim(), mask: mask.value.trim(), startPattern: start.value, vrl: vrl.value };
             let sources: Source[];
 
-            if (docker)
+            if (systemLog)
+                sources = [];
+            else if (docker)
                 sources = [{ ...edited, name: null, mask: null }];
-            else if (module.docker || isNew)
+            else if (module.docker || module.systemLog || isNew)
                 sources = [edited];
             else {
                 sources = module.sources.map(s => ({ ...s, oldName: s.name }));
@@ -468,10 +490,18 @@ export function initTemplatesPage(data: PageData): void {
                     sources.push(edited);
             }
 
+            // Another place drops what the module read until now: said before, as a removal is.
+            const lost = isNew || !systemLog ? null
+                : module.docker ? (module.sources.some(s => s.startPattern || s.vrl) ? 'its parsing' : null)
+                : module.sources.length > 0 ? `its ${module.sources.length === 1 ? 'source' : 'sources'} ${module.sources.map(s => s.name).join(', ')}` : null;
+
+            if (lost && !window.confirm(`Read the system log instead? The module ${module.name} loses ${lost}.`))
+                return;
+
             if (removing && !window.confirm(`Remove the source ${source.name} of the module ${module.name}?`))
                 return;
 
-            const written: Module = { name: (isNew ? name.value : module.name).trim(), docker, place: place.value.trim(), sources };
+            const written: Module = { name: (isNew ? name.value : module.name).trim(), docker, systemLog, place: systemLog ? '' : place.value.trim(), sources };
             saveButton.disabled = true;
             const result = await post<Template>('SaveTemplateModule', { name: template!.name },
                 { oldName: isNew ? null : module.name, module: written, expectedRevision: template!.notMade ? null : template!.revision, productId: template!.notMade ? template!.productId : null });
@@ -482,7 +512,7 @@ export function initTemplatesPage(data: PageData): void {
 
             await refreshGridQuietly();
             ++loads; // a load asked for before this write is not shown over it
-            applyTemplate(result.data, { module: written.name, source: docker || removing ? null : edited.name });
+            applyTemplate(result.data, { module: written.name, source: docker || systemLog || removing ? null : edited.name });
             chooser.value = result.data.name;
         }
 

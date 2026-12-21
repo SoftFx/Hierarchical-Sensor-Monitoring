@@ -75,13 +75,18 @@ namespace HSMServer.Core.ProductLogs.Host
 
         /// <summary>
         /// The row of an agent that says <paramref name="report"/>. <paramref name="compositions"/>: the product's
-        /// configuration now for the platforms the agent may be of, as this agent gets it.
+        /// configuration now for the platforms the agent may be of, as this agent gets it. <paramref name="systemLogNotAllowed"/>:
+        /// the agent says the computer's own log is not allowed on its host; it counts the configuration as applied without it.
         /// </summary>
         public static ProductLogHost Of(string host, AgentLogReport report, IReadOnlyCollection<HostComposition> compositions, HostPlatform? platform, bool shared,
-            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now, IReadOnlyList<HostReportedSource> sources = null)
+            IReadOnlyList<LogModuleFolder> modules, DateTime lastReport, DateTime now, IReadOnlyList<HostReportedSource> sources = null,
+            bool systemLogNotAllowed = false)
         {
             var folders = RefusedFolder().Matches(report.Said).SelectMany(m => modules.Where(r => IsIn(m.Groups[1].Value, r.Folder))).Select(r => r.Folder).Distinct().ToList();
             var (state, text) = Judge(report, compositions, folders);
+
+            if (state == ProductLogHostState.Applied && systemLogNotAllowed)
+                (state, text) = (ProductLogHostState.Waiting, "The computer's own log is not allowed on this host yet; everything else is read.");
 
             // The one place a reader learns why lines written to the conventional folder are not here.
             if (state == ProductLogHostState.Applied && compositions.Any(c => c.Sources.Any(s => s.Skipped == HostConfigurationComposer.ConventionalRootIsShared)))

@@ -998,6 +998,7 @@ namespace HSMServer.Core.ProductLogs
 
             var moduleNames = new HashSet<string>(StringComparer.Ordinal);
             var defaults = new List<(string Key, LogModuleContainer Default)>();
+            string systemModule = null;
 
             foreach (var (key, module) in errors.Present(modules, "modules", "A module must not be null."))
             {
@@ -1017,6 +1018,9 @@ namespace HSMServer.Core.ProductLogs
                 var kindNames = new HashSet<string>(StringComparer.Ordinal);
                 LogTypeKind containerKind = null;
 
+                if (kinds.Any(k => k is { ReadsSystemLog: true }) && (kinds.Count > 1 || !string.IsNullOrEmpty(module.Folder) || module.DefaultContainer is not null))
+                    errors.Add($"{key}.kinds", $"The module '{module.Name}' reads the computer's own log: it has no other category, no folder and no container.");
+
                 foreach (var (kindKey, kind) in errors.Present(kinds, $"{key}.kinds", "A kind must not be null."))
                 {
                     CheckModuleName(kind.Name, $"{kindKey}.name", errors, required: true);
@@ -1027,8 +1031,19 @@ namespace HSMServer.Core.ProductLogs
                     // A container category has no mask (one given is not read): it reads the module's containers each product
                     // lists. Two of one module would read the same containers and store each line twice.
                     if (!Enum.IsDefined(kind.ReadsFrom))
-                        errors.Add($"{kindKey}.readsFrom", "A category reads files or a container.");
-                    else if (!kind.ReadsContainer)
+                        errors.Add($"{kindKey}.readsFrom", "A category reads files, a container or the system log.");
+                    else if (kind.ReadsSystemLog)
+                    {
+                        // One of a type: two would store every line of the computer's log twice.
+                        if (systemModule is not null)
+                            errors.Add($"{kindKey}.readsFrom", $"The module '{systemModule}' reads the system log already: it is read once.");
+                        else
+                            systemModule = module.Name ?? string.Empty;
+
+                        if (kind.Parsing is not null)
+                            errors.Add($"{kindKey}.parsing", "The system log has no parsing of its own: its time and level are known.");
+                    }
+                    else if (kind.ReadsFiles)
                         CheckKindMask(kind.Mask, $"{kindKey}.mask", errors);
                     else if (containerKind is not null)
                         errors.Add($"{kindKey}.readsFrom", $"The module '{module.Name}' has two container categories, '{containerKind.Name}' and '{kind.Name}': " +

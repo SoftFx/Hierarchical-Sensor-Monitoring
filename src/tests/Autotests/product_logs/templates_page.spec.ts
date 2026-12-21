@@ -103,7 +103,7 @@ test.describe('Product logs page: products and templates', () => {
 
     await page.locator('#plAddModule').click();
     await page.getByRole('textbox', { name: 'Module name' }).fill('importer');
-    await page.getByRole('combobox', { name: 'Docker or Folder' }).selectOption('folder');
+    await page.getByRole('combobox', { name: 'Docker, Folder or System log' }).selectOption('folder');
     await expect(page.locator('#plCard .prefix-chip').first()).toHaveText('<folder the module reports>/');
     await page.getByRole('textbox', { name: 'Folder' }).fill('/srv/shop/importer');
     await page.getByRole('textbox', { name: 'Name', exact: true }).fill('requests');
@@ -228,5 +228,50 @@ test.describe('Product logs page: products and templates', () => {
 
     await expect(page.locator('#plTemplate')).toHaveValue(`${newTemplate} template`);
     await expect(page.locator('#plUsedBy')).toHaveText('Used by: no product');
+  });
+
+  // #2034: the computer's own log is a third place, without a path. A module that reads elsewhere loses its sources when
+  // it reads the system log instead, so the page asks first, as Remove does; No keeps the module as it was.
+  test('System log: no path field, and a Folder module asks before it loses its sources', async ({ adminPage: page }) => {
+    const template = `${newTemplate} template`;
+    await page.goto('/ProductLogs');
+    await page.locator('#plTabTemplates').click();
+    await page.locator('#plTemplate').selectOption(template);
+
+    await page.locator('#plAddModule').click();
+    await page.getByRole('textbox', { name: 'Module name' }).fill('importer');
+    const kind = page.getByRole('combobox', { name: 'Docker, Folder or System log' });
+    await kind.selectOption('folder');
+    await page.getByRole('textbox', { name: 'Folder' }).fill('logs');
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('requests');
+    await page.getByRole('textbox', { name: 'Files to read' }).fill('requests-*.log');
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    const source = page.locator('#plTree [data-pl-tree-source="importer/requests"]');
+    await expect(source).toBeVisible();
+
+    await source.click();
+    await kind.selectOption('system');
+    await expect(page.locator('#plCard')).toContainText("The computer's own log. Linux: the system journal. Windows: Event Log, System and Application.");
+    await expect(page.getByRole('textbox', { name: 'Folder' })).toHaveCount(0);
+
+    const asked: string[] = [];
+    let accept = false;
+    page.on('dialog', dialog => { asked.push(dialog.message()); void (accept ? dialog.accept() : dialog.dismiss()); });
+
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => asked.length).toBe(1);
+    expect(asked[0]).toBe('Read the system log instead? The module importer loses its source requests.');
+    await page.reload();
+    await page.locator('#plTabTemplates').click();
+    await page.locator('#plTemplate').selectOption(template);
+    await expect(source).toBeVisible();
+
+    await source.click();
+    await kind.selectOption('system');
+    accept = true;
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    await expect(source).toHaveCount(0);
+    await expect(page.locator('#plTree [data-pl-tree-module="importer"]')).toBeVisible();
+    expect(asked).toHaveLength(2);
   });
 });

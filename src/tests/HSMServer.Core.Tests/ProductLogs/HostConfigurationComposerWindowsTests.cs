@@ -298,6 +298,41 @@ namespace HSMServer.Core.Tests.ProductLogs
         }
 
 
+        /// <summary>
+        /// The agents' template for a Windows agent (the agent's own log folder and the computer's own log), kept as
+        /// <c>tests/contracts/product-logs/host-configuration.windows-system-log.json</c>: the elevated end-to-end smoke of the
+        /// agent reads the real Event Log with its source and stamp. Regenerate with HSM_UPDATE_GOLDEN=1.
+        /// </summary>
+        [Fact]
+        public void TheAgentTemplateOnWindows_MatchesTheGoldenFile()
+        {
+            var type = ProductLogsService.AgentTemplate();
+            var product = new HSMServer.Core.ProductLogs.ProductLogs
+            {
+                ProductType = type.Name,
+                ModuleFolders = [new LogModuleFolder { Module = ProductLogsService.AgentModuleName, Folder = "C:\\ProgramData\\HSM Agent\\logs", Origin = LogSourceOrigin.Administrator }],
+            };
+            var input = HostConfigurationComposerTests.Input(type, own: []);
+            var composition = Compose(input with { Sources = [.. input.Sources, .. ProductLogsService.ModuleSources(product, type), ProductLogsService.SystemLogSource(type)] });
+
+            Assert.True(composition.Outcome == HostCompositionOutcome.Composed, composition.Reason);
+
+            var json = JsonNode.Parse(composition.Configuration.ToJson(knownSources: true))!.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }).Replace("\r\n", "\n") + "\n";
+
+            var path = Path.Combine(HostConfigurationComposerTests.RepositoryRoot(), "tests", "contracts", "product-logs", "host-configuration.windows-system-log.json");
+
+            if (Environment.GetEnvironmentVariable("HSM_UPDATE_GOLDEN") == "1")
+                File.WriteAllText(path, json);
+
+            Assert.True(File.Exists(path), $"{path} is missing: run with HSM_UPDATE_GOLDEN=1");
+            Assert.Equal(File.ReadAllText(path).Replace("\r\n", "\n"), json);
+        }
+
+
         // === Helpers ===
 
         private static JsonObject WindowsSpec() => JsonNode.Parse("""

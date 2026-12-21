@@ -58,9 +58,10 @@ namespace HSMServer.Core.ProductLogs
     /// type's tree (#2118): the composer knows them by it, never by their id, so no source an administrator wrote or a
     /// stored row holds is taken for one. <see cref="ModuleContainer"/> is set only on the sources the server generates from
     /// the product's module containers and its type's container categories (#2118, server 3.46.19), known by it in the same way.
+    /// <see cref="SystemLog"/> is set only on the source of the type's module that reads the computer's own log.
     /// </summary>
     public sealed record EffectiveLogSource(LogSource Source, bool FromProductType, bool Implicit, ModuleFolderSource ModuleFolder = null,
-        ModuleContainerSource ModuleContainer = null);
+        ModuleContainerSource ModuleContainer = null, bool SystemLog = false);
 
 
     /// <summary>
@@ -1326,7 +1327,7 @@ namespace HSMServer.Core.ProductLogs
             // whose mask is not read and not kept.
             modules = [.. modules.Select(m => m with
             {
-                Kinds = [.. m.Kinds.Where(k => !k.ReadsContainer), .. m.Kinds.Where(k => k.ReadsContainer).Select(k => k with { Mask = null })],
+                Kinds = [.. m.Kinds.Where(k => k.ReadsFiles), .. m.Kinds.Where(k => !k.ReadsFiles).Select(k => k with { Mask = null })],
             })];
 
             BeforeTypeModulesLock?.Invoke();
@@ -1449,7 +1450,7 @@ namespace HSMServer.Core.ProductLogs
             [.. modules.Select(m => m with
             {
                 Folder = m.Folder is { } given ? (given.Length == 0 ? null : given)
-                    : m.Kinds.Any(k => k.ReadsContainer) ? null
+                    : m.Kinds.Any(k => !k.ReadsFiles) ? null
                     : stored.Modules.FirstOrDefault(s => s.Name == m.Name)?.Folder,
             })];
 
@@ -2147,8 +2148,23 @@ namespace HSMServer.Core.ProductLogs
 
             result.AddRange(ModuleSources(model, type, containers: moduleContainers));
 
+            // Last, and past no cap: at most one of a type.
+            if (SystemLogSource(type) is { } system)
+                result.Add(system);
+
             return result;
         }
+
+        /// <summary>The source of the type's module that reads the computer's own log; null when it has none.</summary>
+        internal static EffectiveLogSource SystemLogSource(LogProductType type) => SystemLogModuleOf(type) is not var (module, kind) ? null :
+            new(new LogSource
+            {
+                Id = LogSource.SystemLogSourceId(module, kind),
+                Kind = LogSourceKind.Journal,
+                Origin = LogSourceOrigin.Administrator,
+                Module = module,
+                LogKind = kind,
+            }, false, false, SystemLog: true);
 
         /// <summary>
         /// The sources of the module-folder path (#2118): one folder source per row of the product's module table and kind of
@@ -2490,6 +2506,10 @@ namespace HSMServer.Core.ProductLogs
             return [.. from own in effective where !own.FromType from d in defaults where own.Overlaps(d) select (own, d)];
         }
 
+        /// <summary>The module of a type that reads the computer's own log, and its category; null when none does.</summary>
+        public static (string Module, string Kind)? SystemLogModuleOf(LogProductType type) =>
+            type?.Modules.FirstOrDefault(m => m.Kinds.Any(k => k.ReadsSystemLog)) is { } module ? (module.Name, module.Kinds.First(k => k.ReadsSystemLog).Name) : null;
+
         /// <summary>The container category of <paramref name="module"/> in <paramref name="type"/>'s tree (#2118): at most one; null when none.</summary>
         public static LogTypeKind ContainerCategoryOf(LogProductType type, string module) =>
             type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.FirstOrDefault(k => k.ReadsContainer);
@@ -2611,7 +2631,7 @@ namespace HSMServer.Core.ProductLogs
         // module's containers, never its folder (#2118, server 3.46.18).
         private static IEnumerable<ModuleRowKind> TypeKindsRead(LogProductType type, string module, string host) =>
             (type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds ?? [])
-                .Where(k => !k.ReadsContainer)
+                .Where(k => k.ReadsFiles)
                 .Select(k => new ModuleRowKind(k.Name, k.Mask, k.Parsing is null ? null : type.Parsings.FirstOrDefault(p => p.Name == k.Parsing), false, host));
 
         // The kinds declared with a collector's row that are read: not overridden by the type's, nor switched off on it.
@@ -2646,7 +2666,7 @@ namespace HSMServer.Core.ProductLogs
         /// container category reads no folder, so it overrides no declared kind.
         /// </summary>
         public static bool IsDeclaredKindOverridden(LogProductType type, string module, string kind) =>
-            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.Any(k => k.Name == kind && !k.ReadsContainer) == true;
+            type?.Modules.FirstOrDefault(m => m.Name == module)?.Kinds.Any(k => k.Name == kind && k.ReadsFiles) == true;
 
         // A declared kind's start pattern and VRL as the parsing of its source; null when it has neither.
         private static LogParsing DeclaredParsing(LogDeclaredKind kind) =>

@@ -191,12 +191,16 @@ namespace HSMServer.Core.ProductLogs.Host
             var files = new List<HostConfigurationFile>();
             var stamps = new List<(string Id, bool Containers)>();
             var keys = new HashSet<string>(StringComparer.Ordinal);
+            // The agent's own log is read from its file (the system log's source comes after every other).
+            var agentIsRead = false;
+            // The Event Log channels the sources composed so far read, and what reads each (Vector reads a channel with one source only).
+            var channelReaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var otherContainers = new List<(int File, int Entry, LogSource Source, string ComponentId, string StampId)>();
             var moduleContainers = new List<(int File, int Entry, ModuleContainerSource Source, string Output, string ComponentId)>();
 
             foreach (var effective in input.Sources)
             {
-                var source = effective.Source;
+                var source = effective.SystemLog ? SystemLogOn(platform, effective.Source) : effective.Source;
 
                 if (!source.Enabled)
                     continue;
@@ -222,6 +226,12 @@ namespace HSMServer.Core.ProductLogs.Host
                 if (skipped is null && effective.ModuleContainer is { } containers)
                     (output, skipped) = AddModuleContainers(input, containers, spec, naming.Id($"p-{key}-"), componentId, stampId);
 
+                if (skipped is null && effective.SystemLog && platform == HostPlatform.Windows)
+                    skipped = SystemLogChannelsTaken(channelReaders);
+
+                if (skipped is null && effective.SystemLog)
+                    AddSystemLog(platform, spec, componentId, stampId, agentIsRead);
+
                 // Skipped, not dropped: it stays among the known sources, so an agent that gets them keeps its read positions.
                 // Without the positions the deletion rule takes a file both products have read as the own product's alone, and
                 // deletes it after the quiet period instead of the retention.
@@ -236,10 +246,16 @@ namespace HSMServer.Core.ProductLogs.Host
                     skipped = ModuleContainersPastInputs(past);
 
                 entries.Add(new HostSourceEntry(source.Id, source.Kind, effective.FromProductType, componentId, fileName, skipped, effective.ModuleFolder is not null,
-                    effective.ModuleContainer is not null));
+                    effective.ModuleContainer is not null, effective.SystemLog));
 
                 if (skipped is not null)
                     continue;
+
+                agentIsRead |= effective.ModuleFolder?.Module == ProductLogsService.AgentModuleName;
+
+                if (source.Kind == LogSourceKind.WindowsEventLog)
+                    foreach (var channel in source.Channels ?? [])
+                        channelReaders.TryAdd(channel, source.Module ?? source.Id);
 
                 if (effective.ModuleContainer is { } read)
                     moduleContainers.Add((files.Count, entries.Count - 1, read, output, componentId));
@@ -649,6 +665,60 @@ namespace HSMServer.Core.ProductLogs.Host
                 transforms[component.Id] = RemapSpec(component.Definition);
 
             return (chain.OutputId, null);
+        }
+
+        // The units and the Event Log source the agents write their own log under (hsm-linux-probe.service; event_log.cpp).
+        private const string LinuxAgentUnit = "hsm-linux-probe.service";
+        private const string WindowsAgentProvider = "HSMAgent";
+
+        private static readonly string[] SystemLogChannels = ["System", "Application"];
+
+        /// <summary>
+        /// Why the computer's own log is not read on Windows: another source of the configuration already reads one of its
+        /// channels. Vector refuses a second source of a channel, so that one keeps working and the computer's log is left out.
+        /// </summary>
+        internal static string SystemLogChannelsTaken(IReadOnlyDictionary<string, string> channelReaders) =>
+            SystemLogChannels.Select(c => channelReaders.GetValueOrDefault(c)).FirstOrDefault(r => r is not null) is { } reader
+                ? $"System or Application is already read by {reader} of this product: remove that source to read the computer's log here."
+                : null;
+
+        // The computer's own log as a source of the platform.
+        private static LogSource SystemLogOn(HostPlatform platform, LogSource source) => platform == HostPlatform.Windows
+            ? source with { Kind = LogSourceKind.WindowsEventLog, Channels = SystemLogChannels }
+            : source with { Kind = LogSourceKind.Journal, Units = [] };
+
+        // The computer's own log, whole, from its new lines on (the agents' rule). A line keeps its time, text and level and
+        // what wrote it; the other fields of the journal and of an event (command lines, event data) are not stored: the
+        // masking does not see them. The agent's own lines are left out while they are read from its file.
+        private static void AddSystemLog(HostPlatform platform, JsonObject spec, string componentId, string stampId, bool agentIsRead)
+        {
+            const string kept = "\"timestamp\": .timestamp, \"message\": .message, \"source_type\": .source_type, \"product\": .product, " +
+                                "\"product_type\": .product_type, \"host\": .host, \"module\": .module, \"kind\": .kind, \"level\": hsm_level";
+            string own, level, fields;
+
+            if (platform == HostPlatform.Windows)
+            {
+                // Tells the agent this source from an administrator's own one with the same channels: its refusal is no fault.
+                spec["sources"]![componentId]!["systemLog"] = true;
+                own = $"(string(.provider_name) ?? \"\") == {LogVrlGenerator.Str(WindowsAgentProvider)}";
+                // 0 and 4 are information, 5 verbose.
+                level = "hsm_n = to_int(.level_value) ?? 4\n" +
+                        "hsm_level = if hsm_n == 1 { \"critical\" } else if hsm_n == 2 { \"error\" } else if hsm_n == 3 { \"warning\" } else if hsm_n == 5 { \"debug\" } else { \"info\" }\n";
+                fields = "\"channel\": .channel, \"provider\": .provider_name, \"event_id\": .event_id";
+            }
+            else
+            {
+                spec["sources"]![componentId] = new JsonObject { ["type"] = "journald", ["wholeJournal"] = true };
+                own = $"(string(._SYSTEMD_UNIT) ?? \"\") == {LogVrlGenerator.Str(LinuxAgentUnit)}";
+                level = "hsm_n = to_int(.PRIORITY) ?? 6\n" +
+                        "hsm_level = if hsm_n <= 2 { \"critical\" } else if hsm_n == 3 { \"error\" } else if hsm_n == 4 { \"warning\" } else if hsm_n <= 6 { \"info\" } else { \"debug\" }\n" +
+                        "hsm_program = if ._TRANSPORT == \"kernel\" { \"kernel\" } else { .SYSLOG_IDENTIFIER || ._COMM }\n";
+                fields = "\"unit\": ._SYSTEMD_UNIT, \"program\": hsm_program, \"pid\": ._PID";
+            }
+
+            var stamp = spec["transforms"]![stampId]!.AsObject();
+
+            stamp["source"] = (string)stamp["source"] + (agentIsRead ? $"if {own} {{ abort }}\n" : "") + level + $". = compact({{ {kept}, {fields} }}, string: false)\n";
         }
 
         // The time a module container was listed as the Linux agent compares it (#2118, agent 0.18.18): UTC, seven fraction

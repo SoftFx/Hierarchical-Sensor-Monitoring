@@ -590,6 +590,22 @@ computer name is the one the product logs compare). The server reads it through 
   `Policy::check_read_by` refuses a source of another product (its ids carry a product tag) that reads it, also
   with wildcards from a folder above it that the host's administrator allowed (`platform::may_reach`). It is no deletion root: `systemd-tmpfiles` deletes files after 30 days, shipped or not. A
   `logging.directory` elsewhere is reported as it is and needs `--allow-folder` like any folder.
+
+*The computer's own log (#2034, 0.21.0).* The server sends it, for the agent's own product only, as a `journald`
+source with `wholeJournal: true` and no units. The helper takes it only for an untagged (own) component and only
+when `journaldUnits` holds `*` itself (`Policy::check_whole_journal`: a narrower pattern does not allow it, however
+many units it matches); it renders `since_now: true` with `journalctl` arguments for every boot, merged, so the first
+read starts at new lines and a restart or a reboot goes on from Vector's cursor without loss or repeat (Vector's own
+`current_boot_only: false` is refused with systemd 250 to 257; the arguments were tried with systemd 245, 249, 252,
+257 and 263). Until allowed, that source alone is refused with "the system log: '*' is not in journaldUnits of …":
+its sensor says `not applied` with the text and status Ok, every other source is applied and `Configuration` says
+"applied" (`policy::is_system_log_not_allowed`, `FileOutcome::waits_for_system_log`; the server shows a yellow wait);
+any other refusal stays a problem. `sudo hsm-linux-probe-logs --allow-system-log` (root only, no other action with it,
+nothing the server sends calls it) adds `*` to `journaldUnits`, keeps every other key, writes the drop-ins and runs
+`systemctl daemon-reload` and `systemctl try-restart hsm-linux-probe-logs hsm-vector`; run again it changes nothing.
+The stamp keeps the level (from `PRIORITY`), `unit`, `program` (the kernel's lines say `kernel`) and `pid`; the agent's
+own lines (unit `hsm-linux-probe.service`) are dropped while the module `agent` reads its file. A product's own
+journald source of some units runs beside it (two journald sources validate together).
 - **No loop.** The agent logs changes of the product logs, not amounts; Vector's log goes to the journal.
 
 *The local policy (`policy`; `/etc/hsm-linux-probe/logs-policy.json`, root 0644, seeded by postinst

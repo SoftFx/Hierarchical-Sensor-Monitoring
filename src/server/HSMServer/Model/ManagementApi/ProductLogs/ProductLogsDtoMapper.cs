@@ -65,6 +65,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         {
             [LogKindReadsFrom.Files] = "files",
             [LogKindReadsFrom.Container] = "container",
+            [LogKindReadsFrom.SystemLog] = "systemLog",
         };
 
         internal const string OwnNameOrigin = "ownName";
@@ -160,6 +161,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             ModuleLogState.NotSent => "notSent",
             ModuleLogState.Waiting => "waiting",
             ModuleLogState.Refused => "refused",
+            ModuleLogState.OtherProduct => "otherProduct",
+            ModuleLogState.Skipped => "skipped",
             _ => "read",
         };
 
@@ -195,7 +198,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 .Select(r => r is null ? null : new LogModuleFolder { Module = r.Module, Folder = r.Folder, Origin = LogSourceOrigin.Administrator })];
 
         // A kind's readsFrom null (or left out) is a file category, as before it was answered (#2118, server 3.46.18); any
-        // other value than files or container, an empty one included, is an error under modules[i].kinds[j].readsFrom.
+        // other value than files, container or systemLog, an empty one included, is an error under modules[i].kinds[j].readsFrom.
         public static IReadOnlyList<LogTypeModule> ToModel(IReadOnlyList<LogTypeModuleDto> modules, Errors errors) =>
             [.. (modules ?? []).Select((m, i) => m is null ? null : new LogTypeModule
             {
@@ -435,6 +438,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 {
                     // The one served to the agents that take module containers (#2118, server 3.46.19), whole and apart.
                     ModuleContainers = p.Value.ModuleContainers is { } taken ? PlatformDto(p.Key, taken) : null,
+                    // The one served to the agents that read the computer's own log (server 3.46.27).
+                    WithSystemLog = p.Value.WithSystemLog is { } system ? PlatformDto(p.Key, system) : null,
                 })],
                 Deliveries = [.. states.Deliveries.Select(d => new ProductLogHostDeliveryDto
                 {

@@ -423,7 +423,7 @@ impl ProductLogs<'_> {
                 }
             }
             if let Some(sensor) = self.sensors.sources.get(id) {
-                let status = collector_status(sensors::source_status(state));
+                let status = collector_status(sensors::source_status(state, detail.as_deref()));
                 if let Err(error) = sensor.add_with(state, status, detail.as_deref()) {
                     problems.push(format!("{SOURCES}/{id}: {error}"));
                 }
