@@ -99,7 +99,7 @@ The dump password belongs to a product (a root product; its nested nodes use it)
 
 **Who.** A **Manager of the product** and an **admin** set it and see it, in the product's settings page (which only they open), section **Dump password**; the section says "Set" or "Not set". Everyone else learns that a password is missing from the notice on the **Files** tab. No API, MCP tool, journal record or log line carries the password itself.
 
-**Setting it.** Click **Generate** (24 letters and digits, made by the server), copy it, click **Save**. Or type one: at least 16 and at most 256 printable ASCII characters. A password can be replaced, not removed. The page answers, for example, "Saved: dump password version 1. The kept secure archives of the product are re-encrypted with it in the background."
+**Setting it.** Click **Generate** (24 letters and digits, made by the server), copy it, click **Save**. Or type one: at least 16 and at most 99 printable ASCII characters, not spaces only (99 is the longest password 7-Zip opens an encrypted zip with). A password can be replaced, not removed. The page answers, for example, "Saved: dump password version 1. The kept secure archives of the product are re-encrypted with it in the background."
 
 **Hand it out** to the people who open the dumps, the way you hand out other secrets. HSM does not send it anywhere.
 
@@ -110,7 +110,7 @@ The dump password belongs to a product (a root product; its nested nodes use it)
 - The secure zips the server keeps are re-encrypted with the new password in the background, one at a time. Meanwhile a file shows `ready (being re-encrypted under the new password)` and stays downloadable under the old password.
 - A re-encrypted file gets a new zip, so a download link to the old zip stops working (it answers "not found"): take the link from the page again.
 - **A copy downloaded earlier is not changed**: it still opens with the password it was made with. The download names that version (`X-Hsm-Password-Version`).
-- The settings page lists the kept versions to a Manager and an admin: version, set at, set by, and the state (`current`; `replaced, archives are being re-encrypted`; `replaced, kept until <date>`). **Show** shows their values. A replaced version is kept for 30 days (by default, `LargeFileArchives.PasswordRetentionDays`) after the last zip under it was re-encrypted, so a copy downloaded under it can still be opened.
+- The settings page lists the kept versions to a Manager and an admin: version, set at, set by, and the state (`current`; `replaced, archives are being re-encrypted`; `replaced, kept until <date>`). **Show** shows their values; the button then reads **Hide**, which takes them off the page. A replaced version is kept for 30 days (by default, `LargeFileArchives.PasswordRetentionDays`) after the last zip under it was re-encrypted, so a copy downloaded under it can still be opened.
 - Ordinary (not secure) files are not touched by a password change.
 
 ---
