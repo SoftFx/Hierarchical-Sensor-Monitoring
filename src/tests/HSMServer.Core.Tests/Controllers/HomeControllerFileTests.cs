@@ -367,6 +367,45 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Empty(second.Uploads);
         }
 
+        // #2133, #2095: the first large file of a new sensor. The sensor has no value yet, so the description is empty (the
+        // page's script must still load the list), and the list carries the upload; "No data" only without a value and an upload.
+        [Fact]
+        public async Task ASensorWithoutAValue_ListsItsUploadInProgress_AndSaysNoDataOnlyWithoutOne()
+        {
+            var controller = Controller(Viewer());
+            var id = Encode(_sensor);
+
+            Assert.IsType<EmptyResult>(controller.GetFileInfo(id).Result);
+
+            var empty = PageOf(await controller.GetRecentFilesView(id));
+            Assert.Empty(empty.Uploads);
+            Assert.Empty(empty.Rows);
+            Assert.True(empty.ShowNoData);
+
+            _largeFiles.Uploads[_sensor.Id] =
+            [
+                new LargeFileUploadFacts
+                {
+                    FileId = Guid.NewGuid(), Name = "first.dmp", Size = 5L << 30, PiecesReceived = 3, PiecesTotal = 10,
+                    LastPieceUtc = DateTime.UtcNow, StalledAfter = TimeSpan.FromMinutes(3),
+                },
+            ];
+
+            var uploading = PageOf(await controller.GetRecentFilesView(id));
+            var upload = Assert.Single(uploading.Uploads);
+
+            Assert.Equal((LargeFileRowState.Uploading, "uploading, 30%"), (upload.State, upload.StateText));
+            Assert.False(uploading.ShowNoData);
+
+            // A sensor that holds a value never says "No data": its value is shown above the list.
+            _largeFiles.Uploads.Remove(_sensor.Id);
+            AddValues(_sensor, 1);
+
+            var valued = PageOf(await controller.GetRecentFilesView(id));
+            Assert.Empty(valued.Rows);
+            Assert.False(valued.ShowNoData);
+        }
+
         [Fact]
         public async Task AProductWithoutAPassword_SaysWhatIsMissing_AndLinksTheSettings_ToWhoCanSetIt()
         {

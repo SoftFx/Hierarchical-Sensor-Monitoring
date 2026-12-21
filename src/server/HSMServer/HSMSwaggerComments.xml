@@ -2501,6 +2501,12 @@
         <member name="P:HSMServer.Model.FileSensors.FileValuesPageViewModel.PasswordSettingsUrl">
             <summary>The user may set the password (a Manager of the product or an admin): the notice links the settings.</summary>
         </member>
+        <member name="P:HSMServer.Model.FileSensors.FileValuesPageViewModel.ShowNoData">
+            <summary>
+            The first page of a sensor with neither a value nor an upload: the list says "No data". A sensor without a value
+            but with an upload lists the upload instead (#2133).
+            </summary>
+        </member>
         <member name="T:HSMServer.Model.FileSensors.FileSensorPageService">
             <summary>
             The file values of a File sensor for its page (#1886): the description of the last value, one value by its time, and
