@@ -36,8 +36,9 @@
     <div class="d-flex w-100">
         <li class='@Model.Status.ToIcon() sensor-icon-with-margin align-self-center' title='Status: @Model.Status'></li>
         <span>@Model.Status</span>
-        @* "Edit last value" writes into the sensor: it is offered to those who manage it, as in the tree's menu. *@
-        @if (!Model.IsMuted && User is User user && user.IsManager(Model.RootProductId))
+        @* "Edit last value" writes into the sensor: it is offered to those who manage it, as in the tree's menu.
+           A table sensor has no value to edit (#2156). *@
+        @if (!Model.IsMuted && Model.SensorType != SensorType.Table && User is User user && user.IsManager(Model.RootProductId))
         {
             <span onclick="loadEditSensorStatusModal('@Model.EncodedId')">
                 <i class="fas fa-edit align-self-center ms-2" style="cursor: pointer"></i>

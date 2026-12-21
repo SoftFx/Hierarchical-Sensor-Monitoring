@@ -13,8 +13,18 @@ namespace HSMServer.Middleware.Telemetry
     public class TelemetryMiddleware(RequestDelegate _next, ISensorApiTelemetry _telemetry, ITreeValuesCache _cache)
         : TelemetryCollector(_telemetry, _cache)
     {
+        // The routes of SensorsController: the Sensor API collectors and scripts call.
+        private const string SensorApiPrefix = "/api/sensors";
+
+
         public async Task InvokeAsync(HttpContext context)
         {
+            // Every answer of the Sensor API, a refusal written here and every result of its routes, says its type is the
+            // one it names (#2159): refusals are text/plain and some echo what the client sent (a path), so a browser must
+            // not sniff them into HTML. Set before anything is written, so the routes need not repeat it.
+            if (context.Request.Path.StartsWithSegments(SensorApiPrefix, StringComparison.OrdinalIgnoreCase))
+                context.Response.Headers.XContentTypeOptions = "nosniff";
+
             // A rejected key (unknown, expired, blocked, missing permission)
             // is answered HERE, before MVC runs — nothing later formats a
             // result over the written response (#1649). Everything else —

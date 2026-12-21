@@ -848,18 +848,9 @@ namespace HSMServer.Controllers
                 User, JournalWriteOptions(), new CookieUserAccess(CurrentUser, _treeValuesCache));
 
             if (!policiesResult.Success)
-            {
-                ModelState.AddModelError(string.Empty,
-                    policiesResult.Failure.Message ?? "The policy lists could not be saved.");
-
-                // Re-render the SUBMITTED form (#1588 review round 4): the
-                // save is two steps now, and rebuilding from the live sensor
-                // would silently discard the user's description/unit/period
-                // edits along with the unsaved policy lists.
-                PopulateAlertSchedules(newModel);
-
-                return PartialView("_MetaInfo", newModel);
-            }
+                return SensorInfoSaveFailed(sensor, policiesResult.Failure.Message
+                    ?? policiesResult.Failure.Errors?.Values.SelectMany(e => e).FirstOrDefault()
+                    ?? "The policy lists could not be saved.");
 
             var update = new SensorUpdate
             {
@@ -874,13 +865,31 @@ namespace HSMServer.Controllers
                 DisplayUnit = newModel.DisplayUnit
             };
 
-            await _treeValuesCache.UpdateSensorAsync(update);
+            var settingsResult = await _treeValuesCache.UpdateSensorAsync(update);
+
+            if (!settingsResult.IsOk)
+                return SensorInfoSaveFailed(sensor, settingsResult.Error);
 
             var model = new SensorInfoViewModel(sensor);
             var schedulesList = GetAlertSchedulesSelectList();
             foreach (var (key, dataAlerts) in model.DataAlerts)
                 foreach(var alert in dataAlerts)
                     alert.Schedules = schedulesList;
+
+            return PartialView("_MetaInfo", model);
+        }
+
+        // A refused save (#2155): the form is rebuilt from the live sensor, as
+        // for an invalid form. The submitted model cannot be rendered: it
+        // carries only the posted fields (no header, status or alert icons).
+        // Inputs bound with tag helpers still show the posted values from
+        // ModelState; the error is shown in the form's validation summary.
+        private PartialViewResult SensorInfoSaveFailed(SensorNodeViewModel sensor, string error)
+        {
+            ModelState.AddModelError(string.Empty, error);
+
+            var model = new SensorInfoViewModel(sensor);
+            PopulateAlertSchedules(model);
 
             return PartialView("_MetaInfo", model);
         }

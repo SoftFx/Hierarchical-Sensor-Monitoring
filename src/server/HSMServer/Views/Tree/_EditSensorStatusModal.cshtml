@@ -89,6 +89,7 @@
                 </div>
 
                 <div class="modal-footer">
+                    <span id="editSensorStatus_error" class="text-danger text-break me-auto d-none"></span>
                     <button class="btn btn-secondary col-2" type="submit">OK</button>
                     <button class="btn btn-secondary col-2" type="button" onclick="hideEditSensorModal()">Cancel</button>
                 </div>
@@ -125,20 +126,47 @@
                 }
             },
             error: function (jqXHR) {
-                $('span.field-validation-valid').each(function () {
-                    let errFor = $(this).data('valmsgFor'); 
-                    if (jqXHR.responseJSON[errFor] !== undefined) {
-                        $(this).removeClass('field-validation-valid')
-                        $(this).addClass('field-validation-error')
-                        $(this).html(jqXHR.responseJSON[errFor][0]);
-                        
-                        if (errFor === 'RootProductId' && '@isAdmin' === 'True') {
-                            $('#buttonAddKey').removeClass('d-none')
+                // Whatever the server answered, the form can be sent again.
+                allowSubmitEditStatus = true;
+
+                let errors = jqXHR.responseJSON;
+                let general = $('#editSensorStatus_error');
+                general.addClass('d-none').text('');
+
+                // A model-state answer: each message goes under its field.
+                let shownUnderField = false;
+                if (errors && typeof errors === 'object') {
+                    $('span.field-validation-valid').each(function () {
+                        let errFor = $(this).data('valmsgFor');
+                        if (errors[errFor] !== undefined) {
+                            $(this).removeClass('field-validation-valid')
+                            $(this).addClass('field-validation-error')
+                            $(this).html(errors[errFor][0]);
+                            shownUnderField = true;
+
+                            if (errFor === 'RootProductId' && '@isAdmin' === 'True') {
+                                $('#buttonAddKey').removeClass('d-none')
+                            }
                         }
-                    }
-                    allowSubmitEditStatus = true;
-                })
-               
+                    })
+                }
+
+                // Any other refusal (#2156: a plain-text reason such as "Table sensors have no values to edit.",
+                // a 404, or model errors of no field shown here) is said in the window instead of being ignored.
+                if (!shownUnderField) {
+                    let message;
+                    if (errors && typeof errors === 'object')
+                        message = Object.values(errors).flat().filter(m => typeof m === 'string').join(' ');
+                    else if (typeof errors === 'string')
+                        message = errors;
+                    else
+                        message = jqXHR.responseText;
+
+                    if (!message)
+                        message = `The server refused the change (${jqXHR.status} ${jqXHR.statusText}).`;
+
+                    general.text(message).removeClass('d-none');
+                }
             }
         })
     });

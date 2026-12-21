@@ -12,6 +12,8 @@ namespace HSMServer.Model.UserTreeShallowCopy
 
         public override bool HasUnconfiguredAlerts { get; }
 
+        public override bool IsTableSensor => Data.IsTableSensor;
+
 
         internal SensorShallowModel(SensorNodeViewModel data, User user) : base(data, user)
         {
