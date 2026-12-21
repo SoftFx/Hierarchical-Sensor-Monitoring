@@ -1,6 +1,6 @@
 # Initiative: Rebuild the HSM wiki for external users and AI agents
 
-> Owner: shared | Last reviewed: 2026-12-16 | Status: every planned page is written, merged in #2214 and published to the GitHub wiki on 2026-12-16; 43 old pages were removed the same day; open: checking `Product-Logs` again when epic #2034 reaches master | Canonical: yes
+> Owner: shared | Last reviewed: 2026-12-21 | Status: every planned page is written, merged in #2214 and published to the GitHub wiki on 2026-12-16; 43 old pages were removed the same day; open: `Product-Logs` stays out of the menu until epic #2034 reaches master, then check it again | Canonical: yes
 
 ## Problem
 
@@ -165,7 +165,7 @@ Before you start: ...
 | 4 | Wave 3: the remaining pages | Alerts, Automate, then the other 20 pages together with a refresh of all earlier pages against `master` |
 | 5 | Keeping the pages current | `scripts/wiki-freshness.py`; see below |
 | 6 | Retire the old pages | Done 2026-12-16: 43 pages removed, their addresses open Home. The last one, `Product-Logs`, is rewritten as a page of this wiki. `McpWikiUrl` in `ViewConstants.cs` still links to the removed page `MCP`: it should link to `Connect-an-MCP-Client` |
-| 7 | Check `Product-Logs` when epic #2034 reaches master | The page was written from `feature/2034-product-logs` (server 3.46.20) and not tried on a server. Then check its steps, drop "not in a release yet", add **Product logs** to the menu table of `Configuration`, and map the page to the feature's own documents in `sources.json` |
+| 7 | Check `Product-Logs` when epic #2034 reaches master | The page was written from `feature/2034-product-logs` (server 3.46.20) and not tried on a server. Because this wiki describes the latest release only, no other page links to it since 2026-12-21; it opens by its address. When the epic lands: check its steps, drop "not in a release yet", link it from `_Sidebar`, `Home`, `Choose-a-Source`, `Linux-Probe` and `Windows-Agent`, add **Product logs** to the menu table of `Configuration`, delete the older copy `wiki-git/Product-Logs.md` that the epic's branch carries, and map the page to the feature's own documents in `sources.json` |
 
 ## Wave 1 verification (2026-11-30)
 
