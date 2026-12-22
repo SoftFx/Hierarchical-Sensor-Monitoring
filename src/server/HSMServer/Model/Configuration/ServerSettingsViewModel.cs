@@ -15,6 +15,12 @@ namespace HSMServer.Model.Configuration
         [Display(Name = "Port")]
         public int Port { get; set; }
 
+        [Display(Name = "VictoriaLogs address")]
+        public string LogsAddress { get; set; }
+
+        // The field is shown only while the bundled log store is on: in the other modes the links are not made.
+        public bool ShowLogsAddress { get; set; }
+
 
         public ServerSettingsViewModel() { }
 
@@ -24,6 +30,9 @@ namespace HSMServer.Model.Configuration
             CertificateKey = config.ServerCertificate.Key;
 
             Port = config.Kestrel.Port;
+
+            LogsAddress = config.LogsUi.Address;
+            ShowLogsAddress = config.LogStore.Options.Mode == HSMServer.Core.LogStore.LogStoreMode.Bundled;
         }
     }
 }

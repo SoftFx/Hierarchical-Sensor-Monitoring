@@ -128,7 +128,9 @@
                 success: function (viewData) {
                     $(`#${formId}`).html(viewData);
                     obs[formId] = createFormObserver(formId);
-                    showToast(successMessage);
+                    // A refused field comes back with its message: nothing was saved.
+                    if ($(`#${formId}`).find('.field-validation-error').length === 0)
+                        showToast(successMessage);
                 }
             });
         });

@@ -31,6 +31,8 @@
 
         LogStoreConfig LogStore { get; }
 
+        LogsUiConfig LogsUi { get; }
+
 
         void ResaveSettings();
     }

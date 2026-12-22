@@ -103,6 +103,9 @@ namespace HSMServer.ServerConfiguration
         // file (LogsConfig.Bind); applied to every NLog file target at startup (Logging.LogArchiveRetention).
         public LogsConfig Logs { get; }
 
+        // Where the "Open logs" links open the bundled store's web UI (#2034): an origin, or empty for HSM's own.
+        public LogsUiConfig LogsUi { get; }
+
         // A client secret found in the settings file (#1782): ignored, dropped by the resave,
         // reported once at startup without its value.
         [JsonIgnore]
@@ -159,6 +162,7 @@ namespace HSMServer.ServerConfiguration
             CollectorSessions = Register<CollectorSessionsConfig>(nameof(CollectorSessions));
             HistorySealing = Register<HistorySealingConfig>(nameof(HistorySealing));
             HistoryCompaction = Register<HistoryCompactionConfig>(nameof(HistoryCompaction));
+            LogsUi = Register<LogsUiConfig>(nameof(LogsUi));
             TableSensors = Register<TableSensorsConfig>(nameof(TableSensors));
             LargeFileArchives = Register<LargeFileArchivesConfig>(nameof(LargeFileArchives));
             LargeFiles = Register<LargeFilesConfig>(nameof(LargeFiles));
