@@ -14,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -35,6 +36,17 @@ namespace HSMServer.Core.Tests.Controllers
         [InlineData("/logs/long/select/vmui/?x=1")]
         public void TheLogStoresWebUi_IsFollowed(string returnUrl)
         {
+            Assert.Equal(returnUrl, LogsSignInReturn.Target(returnUrl, Url.IsLocalUrl));
+        }
+
+        // A product with many log names: its link's query is long, and the return still holds it.
+        [Fact]
+        public void ALongQuery_IsFollowed()
+        {
+            var names = string.Join("%2C", System.Linq.Enumerable.Range(1, 400).Select(i => $"%22{new string('a', 197)}{i:D3}%22"));
+            var returnUrl = $"{Vmui}#/?query=%7Bproduct%20in%20%28{names}%29%7D&g0.range_input=1h";
+
+            Assert.True(returnUrl.Length > 80_000);
             Assert.Equal(returnUrl, LogsSignInReturn.Target(returnUrl, Url.IsLocalUrl));
         }
 

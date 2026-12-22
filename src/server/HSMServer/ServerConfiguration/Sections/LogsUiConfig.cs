@@ -32,10 +32,20 @@ namespace HSMServer.ServerConfiguration
                 error = "The address must not hold a user name or password.";
             else if (text.Contains('?') || text.Contains('#'))
                 error = "The address must not hold a query (?) or a fragment (#).";
-            else if (uri.AbsolutePath != "/" || text.Contains('\\'))
+            else if (uri.AbsolutePath != "/" || text.Contains('\\') || RawPath(text) is not ("" or "/"))
                 error = $"The address is an origin only, without a path: the links add /logs/... themselves, such as {AddressExample}.";
 
             return error is null ? uri.GetLeftPart(UriPartial.Authority) : string.Empty;
+        }
+
+        // The path as typed, before Uri removes dot segments (https://logs.example.com/a/../ reads as the origin).
+        private static string RawPath(string text)
+        {
+            var authority = text.IndexOf("://", StringComparison.Ordinal);
+            var rest = authority < 0 ? text : text[(authority + 3)..];
+            var slash = rest.IndexOf('/');
+
+            return slash < 0 ? string.Empty : rest[slash..];
         }
     }
 }

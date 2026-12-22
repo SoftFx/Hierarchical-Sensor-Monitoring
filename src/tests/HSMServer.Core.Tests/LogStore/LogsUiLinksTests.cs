@@ -87,6 +87,9 @@ namespace HSMServer.Core.Tests.LogStore
         [InlineData("https://logs.example.com/?a=1", "query (?) or a fragment (#)")]
         [InlineData("https://logs.example.com/#x", "query (?) or a fragment (#)")]
         [InlineData("https://logs.example.com/logs/", "without a path")]
+        [InlineData("https://logs.example.com/a/../", "without a path")]
+        [InlineData("https://logs.example.com/.", "without a path")]
+        [InlineData("https://logs.example.com//", "without a path")]
         [InlineData("https://logs.example.com\\x", "The address must")]
         public void AnyOtherAddress_IsRefused_WithItsReason(string address, string reason)
         {

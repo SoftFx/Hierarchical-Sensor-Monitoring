@@ -12,6 +12,10 @@ namespace HSMServer.Authentication
     {
         public const string LogsPrefix = "/logs/";
 
+        // A link's query lists every log name of the product (the store takes queries up to 256 KiB, its
+        // -search.maxQueryLen): the return is bounded only well above that.
+        public const int MaxLength = 1024 * 1024;
+
 
         /// <summary>
         /// The address to return to, or null. <paramref name="returnUrl"/> is the form's, with the fragment the page's script
@@ -21,7 +25,7 @@ namespace HSMServer.Authentication
         {
             ArgumentNullException.ThrowIfNull(isLocalUrl);
 
-            if (string.IsNullOrEmpty(returnUrl) || returnUrl.Length > 8192 || !isLocalUrl(returnUrl))
+            if (string.IsNullOrEmpty(returnUrl) || returnUrl.Length > MaxLength || !isLocalUrl(returnUrl))
                 return null;
 
             // Printable ASCII only: it goes into the Location header as it is (the browser sends the fragment encoded).
