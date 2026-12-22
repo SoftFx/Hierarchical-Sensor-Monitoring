@@ -64,6 +64,7 @@ namespace HSMServer.Core.Tests.Controllers
         [InlineData("/%2F/evil.example/logs/")]
         [InlineData("/logs/short/\r\nSet-Cookie: x=1")]
         [InlineData("/logs/short/ x")]
+        [InlineData("/logs/short/select/vmui/#/?query=caf\u00e9")]
         public void AnyOtherAddress_IsNotFollowed(string returnUrl)
         {
             Assert.Null(LogsSignInReturn.Target(returnUrl, Url.IsLocalUrl));

@@ -24,8 +24,9 @@ namespace HSMServer.Authentication
             if (string.IsNullOrEmpty(returnUrl) || returnUrl.Length > 8192 || !isLocalUrl(returnUrl))
                 return null;
 
+            // Printable ASCII only: it goes into the Location header as it is (the browser sends the fragment encoded).
             foreach (var c in returnUrl)
-                if (c < ' ' || c == '\u007f' || c == '\\' || c == ' ')
+                if (c <= ' ' || c >= '\u007f' || c == '\\')
                     return null;
 
             var end = returnUrl.IndexOfAny(['?', '#']);
