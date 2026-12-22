@@ -81,7 +81,9 @@ namespace HSMServer.ServiceExtensions
                     // The links to vmui on product and sensor pages (#2039); none unless the store is bundled.
                     .AddSingleton(provider => new HSMServer.LogStore.LogsUiLinks(
                         provider.GetService<HSMServer.Core.LogStore.LogStoreOptions>() ?? HSMServer.Core.LogStore.LogStoreOptions.Off,
-                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>()))
+                        provider.GetRequiredService<HSMServer.Core.ProductLogs.ProductLogsService>(),
+                        // The setting "VictoriaLogs address", read for every link: a save applies without a restart.
+                        () => provider.GetRequiredService<HSMServer.ServerConfiguration.IServerConfig>().LogsUi.Address))
                     // The host log configuration of the agents (#2038); AddLogStore registers the options and the secret folder.
                     .AddSingleton(HostLogConfiguration)
                     .AddSingleton<HSMServer.Model.ManagementApi.ProductLogs.ProductLogsStoreNames>()

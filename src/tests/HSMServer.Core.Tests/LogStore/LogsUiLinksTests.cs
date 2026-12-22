@@ -7,6 +7,7 @@ using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
 using HSMServer.Core.Tests.ProductLogs;
 using HSMServer.LogStore;
 using HSMServer.Model.ManagementApi.ProductLogs;
+using HSMServer.ServerConfiguration;
 using Moq;
 using System;
 using System.Collections.Generic;
@@ -60,6 +61,41 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Empty(existing.ForSensor(Guid.NewGuid(), DateTime.UtcNow));
             Assert.Empty(off.ForProduct(Guid.NewGuid()));
         }
+
+        // The setting "VictoriaLogs address" (#2034): an origin the links get as a prefix, or nothing.
+        [Theory]
+        [InlineData(null, "")]
+        [InlineData("", "")]
+        [InlineData("   ", "")]
+        [InlineData("https://logs.example.com", "https://logs.example.com")]
+        [InlineData(" https://logs.example.com/ ", "https://logs.example.com")]
+        [InlineData("http://10.0.0.5:9443", "http://10.0.0.5:9443")]
+        [InlineData("HTTPS://Logs.Example.com:443/", "https://logs.example.com")]
+        public void TheVictoriaLogsAddress_IsAnOrigin_WithoutATrailingSlash(string address, string origin)
+        {
+            Assert.Equal(origin, LogsUiConfig.Origin(address, out var error));
+            Assert.Null(error);
+        }
+
+        [Theory]
+        [InlineData("javascript:alert(1)", "must start with http:// or https://")]
+        [InlineData("ftp://logs.example.com", "must start with http:// or https://")]
+        [InlineData("logs.example.com", "must start with http:// or https://")]
+        [InlineData("/logs", "must start with http:// or https://")]
+        [InlineData("//logs.example.com", "must start with http:// or https://")]
+        [InlineData("https://user:secret@logs.example.com", "user name or password")]
+        [InlineData("https://logs.example.com/?a=1", "query (?) or a fragment (#)")]
+        [InlineData("https://logs.example.com/#x", "query (?) or a fragment (#)")]
+        [InlineData("https://logs.example.com/logs/", "without a path")]
+        [InlineData("https://logs.example.com/a/../", "without a path")]
+        [InlineData("https://logs.example.com/.", "without a path")]
+        [InlineData("https://logs.example.com//", "without a path")]
+        [InlineData("https://logs.example.com\\x", "The address must")]
+        public void AnyOtherAddress_IsRefused_WithItsReason(string address, string reason)
+        {
+            Assert.Equal(string.Empty, LogsUiConfig.Origin(address, out var error));
+            Assert.Contains(reason, error);
+        }
     }
 
 
@@ -103,6 +139,30 @@ namespace HSMServer.Core.Tests.LogStore
                 Assert.Contains(Uri.EscapeDataString($"{{product in (\"{Sorted(product.DisplayName, legacy)}\")}}"), l.Url);
                 Assert.Contains("&g0.relative_time=last_1_hour&accountID=0&projectID=0", l.Url);
             });
+        }
+
+        // With the setting "VictoriaLogs address" every link opens there: the path, query, tenant and time range as they were.
+        // Read for every link, so a save applies at once; a value it refuses keeps the links on HSM's own address.
+        [Fact]
+        public async Task TheVictoriaLogsAddress_PrefixesEveryLink_OfProductSensorGridAndDetails()
+        {
+            var (relative, product, _) = await WithLogsAsync();
+            var address = "https://logs.example.com/";
+            var links = new LogsUiLinks(LogReadGateTests.Bundled(), _services[^1], () => address);
+            var update = new DateTime(2026, 12, 5, 14, 0, 0, DateTimeKind.Utc);
+            var access = Mock.Of<IProductLogsAccess>(a => a.CanRead == true);
+            var page = new ProductLogsTemplatesService(_services[^1], null, links);
+
+            Assert.Equal(relative.ForProduct(product.Id).Select(l => "https://logs.example.com" + l.Url), links.ForProduct(product.Id).Select(l => l.Url));
+            Assert.Equal("https://logs.example.com" + relative.ForSensor(product.Id, update)[0].Url, links.ForSensor(product.Id, update)[0].Url);
+            Assert.Equal(links.ForProduct(product.Id)[0].Url, page.GetGrid(access).Value.Products.Single(p => p.ProductId == product.Id).LogsUrl);
+            Assert.Equal(links.ForProduct(product.Id)[0].Url, page.GetDetails(product.Id, access).Value.LogsUrl);
+
+            address = "javascript:alert(1)";
+            Assert.Equal(relative.ForProduct(product.Id).Select(l => l.Url), links.ForProduct(product.Id).Select(l => l.Url));
+
+            address = string.Empty;
+            Assert.Equal(relative.ForProduct(product.Id).Select(l => l.Url), links.ForProduct(product.Id).Select(l => l.Url));
         }
 
         [Fact]

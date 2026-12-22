@@ -15,7 +15,7 @@ namespace HSMServer.LogStore
 
     /// <summary>
     /// The links from HSM's pages to vmui (#2039, ADR-0026 point 23): one per storage class of the bundled store, at
-    /// <c>/logs/&lt;class&gt;/select/vmui/</c> on HSM's own address, with the product's log names as the query, its tenant,
+    /// <c>/logs/&lt;class&gt;/select/vmui/</c> on HSM's own address (or the origin of the setting "VictoriaLogs address"), with the product's log names as the query, its tenant,
     /// and a time range. Only for the bundled store and a product whose logs are in use. The query only narrows what the
     /// reader sees: the read gate forces the reader's own filter on every request whatever the link says.
     /// </summary>
@@ -32,12 +32,18 @@ namespace HSMServer.LogStore
 
         private readonly LogStoreOptions _options;
         private readonly ProductLogsService _model;
+        private readonly Func<string> _address;
 
 
-        public LogsUiLinks(LogStoreOptions options, ProductLogsService model)
+        /// <param name="address">
+        /// The setting "VictoriaLogs address" (<see cref="HSMServer.ServerConfiguration.LogsUiConfig"/>), read for every
+        /// link: an origin the links get as a prefix; empty, or a value it refuses, keeps them on HSM's own address.
+        /// </param>
+        public LogsUiLinks(LogStoreOptions options, ProductLogsService model, Func<string> address = null)
         {
             _options = options ?? LogStoreOptions.Off;
             _model = model;
+            _address = address;
         }
 
 
@@ -82,13 +88,14 @@ namespace HSMServer.LogStore
             if (!_model.GetReadableNames([productId]).TryGetValue(tenant, out var names) || names.Count == 0)
                 return [];
 
+            var origin = HSMServer.ServerConfiguration.LogsUiConfig.Origin(_address?.Invoke(), out _);
             var end = lastUpdateUtc?.Add(SensorAfter);
             var range = lastUpdateUtc is null ? TimeSpan.FromHours(1) : SensorBefore + SensorAfter;
             var links = new List<LogsUiLink>();
 
             foreach (var className in _options.Classes)
                 if (_options.Find(className, tenant.AccountId, tenant.ProjectId) is { } target)
-                    links.Add(new LogsUiLink(className, Build(className, LogsQlFilter.NameFilter(target.NameField, target.StreamFields, names), tenant, end, range)));
+                    links.Add(new LogsUiLink(className, origin + Build(className, LogsQlFilter.NameFilter(target.NameField, target.StreamFields, names), tenant, end, range)));
 
             return links;
         }
