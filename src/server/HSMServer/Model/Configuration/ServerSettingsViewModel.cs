@@ -32,7 +32,7 @@ namespace HSMServer.Model.Configuration
             Port = config.Kestrel.Port;
 
             LogsAddress = config.LogsUi.Address;
-            ShowLogsAddress = config.LogStore.Options.Mode == HSMServer.Core.LogStore.LogStoreMode.Bundled;
+            ShowLogsAddress = config.LogStore?.Options.Mode == HSMServer.Core.LogStore.LogStoreMode.Bundled;
         }
     }
 }
