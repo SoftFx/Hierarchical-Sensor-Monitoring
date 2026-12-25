@@ -3,7 +3,7 @@
 // chosen or written to.
 
 import { ApiFail, ApiResult, failed, get, PageData, post } from './api';
-import { byId, clear, el, setText, show } from './dom';
+import { byId, clear, el, setLogsAddress, setText, show } from './dom';
 
 interface ProductRow {
     productId: string;
@@ -128,9 +128,8 @@ export function initTemplatesPage(data: PageData): void {
             select.value = row.template;
             select.addEventListener('change', () => void setTemplate(row, select.value));
 
-            const logs = row.logsUrl
-                ? el('a', { className: 'small12 me-3', text: 'Open logs', attrs: { href: row.logsUrl, target: '_blank', rel: 'noopener' } })
-                : null;
+            const open = el('a', { className: 'small12 me-3', text: 'Open logs', attrs: { target: '_blank', rel: 'noopener' } });
+            const logs = setLogsAddress(open, row.logsUrl) ? open : null;
 
             const details = el('a', { className: 'small12', text: 'Details', attrs: { role: 'button', tabindex: '0' } });
             details.addEventListener('click', event => { event.preventDefault(); void openDetails(row.productId); });
@@ -219,12 +218,10 @@ export function initTemplatesPage(data: PageData): void {
 
         const logs = byId<HTMLAnchorElement>('plDetailsLogs');
 
-        if (details.logsUrl) {
-            logs.href = details.logsUrl;
+        if (setLogsAddress(logs, details.logsUrl)) {
             logs.classList.remove('disabled');
             logs.removeAttribute('aria-disabled');
         } else {
-            logs.removeAttribute('href');
             logs.classList.add('disabled');
             logs.setAttribute('aria-disabled', 'true');
         }
