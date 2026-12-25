@@ -172,6 +172,22 @@ test.describe('Product logs page: products and templates', () => {
     }
   });
 
+  test('The products grid keeps the product name and the actions in a narrow window', async ({ adminPage: page }) => {
+    await page.setViewportSize({ width: 790, height: 900 });
+    await page.goto('/ProductLogs');
+    const row = productRow(page);
+    await expect(row).toBeVisible();
+
+    // A fixed-layout column without room is a few pixels wide and its text lies over the next one.
+    const name = await row.locator('td').first().evaluate(td => ({ width: td.clientWidth, text: td.scrollWidth }));
+    expect(name.width).toBeGreaterThan(90);
+    expect(name.text).toBeLessThanOrEqual(name.width);
+
+    const card = (await page.locator('.pl-products').boundingBox())!;
+    const edit = (await row.getByRole('button', { name: 'Edit template' }).boundingBox())!;
+    expect(edit.x + edit.width).toBeLessThanOrEqual(card.x + card.width);
+  });
+
   test('Delete module is in the menu of the card, not in the list', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs');
     await productRow(page).getByRole('button', { name: 'Edit template' }).click();
