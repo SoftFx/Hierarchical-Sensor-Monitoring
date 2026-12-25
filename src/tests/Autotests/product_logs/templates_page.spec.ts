@@ -158,10 +158,18 @@ test.describe('Product logs page: products and templates', () => {
     await expect(link).toHaveAttribute('rel', 'noopener');
     await expect(page.locator('#plProductRows').getByRole('link', { name: 'Open logs' })).toHaveCount(1);
 
-    logsUrl = null;
+    // With the setting "VictoriaLogs address" the server gives an absolute address: the grid is drawn with it.
+    logsUrl = `https://logs.example.com${address}`;
     await page.reload();
-    await expect(productRow(page)).toBeVisible();
-    await expect(page.locator('#plProductRows').getByRole('link', { name: 'Open logs' })).toHaveCount(0);
+    await expect(link).toHaveAttribute('href', logsUrl);
+
+    // No link without an address, nor for a scheme that is not http(s); the row stays either way.
+    for (const none of [null, 'javascript:alert(1)']) {
+      logsUrl = none;
+      await page.reload();
+      await expect(productRow(page)).toBeVisible();
+      await expect(page.locator('#plProductRows').getByRole('link', { name: 'Open logs' })).toHaveCount(0);
+    }
   });
 
   test('Delete module is in the menu of the card, not in the list', async ({ adminPage: page }) => {

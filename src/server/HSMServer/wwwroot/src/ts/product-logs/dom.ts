@@ -54,6 +54,19 @@ export function isRelativePath(value: string): boolean {
     return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\');
 }
 
+// The address of an "Open logs" link, the one address of this page that may be absolute: with the setting "VictoriaLogs
+// address" the server gives an http(s) one. Any other scheme (javascript:, data:) gives no link.
+export function setLogsAddress(anchor: HTMLAnchorElement, address: string | null | undefined): boolean {
+    const usable = !!address && (isRelativePath(address) || /^https?:\/\/[^/]/i.test(address));
+
+    if (usable)
+        anchor.setAttribute('href', address);
+    else
+        anchor.removeAttribute('href');
+
+    return usable;
+}
+
 // A link to a path of this server; every query value is encoded.
 export function link(path: string, query: Record<string, string>, text: string, className?: string): HTMLAnchorElement {
     const parts = Object.entries(query).map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
