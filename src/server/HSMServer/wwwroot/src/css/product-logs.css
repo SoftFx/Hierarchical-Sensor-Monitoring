@@ -629,6 +629,19 @@
 .pl-v4 .pl-card th { font-weight: 400; color: var(--bs-secondary-color); padding: 10px 12px; text-align: left; }
 .pl-v4 .pl-card td { padding: 8px 12px; border-top: 1px solid var(--bs-border-color); vertical-align: top; }
 .pl-v4 .mono { font-family: var(--bs-font-monospace); font-size: 12px; }
+/* The products grid: the columns beside Product have a fixed width, narrower in a narrow window, so Product keeps its
+   place; below that the card scrolls sideways. */
+.pl-v4 .pl-products { overflow-x: auto; }
+.pl-v4 .pl-products table { min-width: 720px; }
+.pl-v4 .pl-products td:first-child { overflow-wrap: anywhere; }
+.pl-v4 .pl-products .pl-col-template { width: 240px; }
+.pl-v4 .pl-products .pl-col-state { width: 300px; }
+.pl-v4 .pl-products .pl-col-open { width: 270px; }
+@media (max-width: 1100px) {
+    .pl-v4 .pl-products .pl-col-template { width: 190px; }
+    .pl-v4 .pl-products .pl-col-state { width: 160px; }
+    .pl-v4 .pl-products .pl-col-open { width: 240px; }
+}
 .pl-v4 .muted { color: var(--bs-secondary-color); }
 .pl-v4 .small12 { font-size: 12px; }
 .pl-v4 .badge-type { background: var(--bs-primary-bg-subtle); color: var(--bs-primary-text-emphasis); font-size: 12px; padding: 3px 10px; border-radius: 6px; }
