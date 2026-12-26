@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Xunit;
@@ -28,7 +29,8 @@ namespace HSMServer.Core.Tests
         {
             LoggingConfiguration config = LoadProductionConfig();
 
-            // The server logs to exactly these three text targets; the structured
+            // The server logs to exactly these three text targets, and to the container
+            // output when Logs__Console asks for it (the test below); the structured
             // JSON target (and the log-store pipeline behind it) was removed by
             // ADR-0015 (#1594) and must not come back unnoticed. A new target must
             // consciously extend the retention contract below.
@@ -37,7 +39,7 @@ namespace HSMServer.Core.Tests
                 .ToHashSet();
             Assert.Null(config.FindTargetByName("jsonfile"));
             Assert.All(
-                config.LoggingRules.SelectMany(rule => rule.Targets),
+                config.LoggingRules.SelectMany(rule => rule.Targets).Where(target => target.Name != "console"),
                 target => Assert.Contains(UnwrapTarget(target), fileTargets));
 
             // The Microsoft.AspNetCore* rule is final for framework logs (IgnoreFinal
@@ -115,6 +117,70 @@ namespace HSMServer.Core.Tests
             // MCP dispatch entries are not ASP.NET framework logs: the aspfile
             // rule (Microsoft.AspNetCore*) never picks them up.
             Assert.Empty(capture["aspfile"].Logs);
+        }
+
+        // Logs__Console=true repeats HSM-all-log.txt to the container output for a log shipper that reads containers.
+        // Without it nothing is written there. The real rules run, with the targets behind the async wrappers swapped for
+        // in-memory ones; the console's own layout is kept.
+        [Theory]
+        [InlineData(null, false)]
+        [InlineData("false", false)]
+        [InlineData("true", true)]
+        [InlineData("True", true)]
+        public void ConsoleRepeatsTheGeneralLogOnlyWhenAsked(string value, bool written)
+        {
+            const string variable = "Logs__Console";
+            var previous = Environment.GetEnvironmentVariable(variable);
+            var factory = new LogFactory { ThrowConfigExceptions = true };
+
+            try
+            {
+                Environment.SetEnvironmentVariable(variable, value);
+
+                LoggingConfiguration config = LoadProductionConfig(factory);
+                var capture = new Dictionary<string, MemoryTarget>();
+                foreach (var name in new[] { "errorfile", "allfile", "aspfile", "console" })
+                {
+                    var wrapper = Assert.IsAssignableFrom<WrapperTargetBase>(config.FindTargetByName(name));
+                    var real = Assert.IsAssignableFrom<TargetWithLayout>(UnwrapTarget(wrapper));
+                    wrapper.WrappedTarget = capture[name] = new MemoryTarget { Layout = real.Layout };
+                }
+                factory.Configuration = config;
+
+                var material = HSMServer.Authentication.ApiTokenMaterial.Generate();
+                var secret = HSMServer.Authentication.ApiTokenMaterial.FormatToken(material.TokenId, material.Secret);
+                var logger = factory.GetLogger("HSMServer.SomeComponent");
+                logger.Info("started");
+                logger.Error(new InvalidOperationException($"first line\nsecond line {secret}"), $"failed with \"{secret}\"");
+                factory.Flush();
+
+                var output = capture["console"].Logs;
+                Assert.Equal(2, capture["allfile"].Logs.Count);
+                Assert.Equal(written ? 2 : 0, output.Count);
+
+                if (!written)
+                    return;
+
+                Assert.All(output, line => Assert.DoesNotContain('\n', line));
+                Assert.All(output, line => Assert.DoesNotContain(secret, line));
+
+                var info = JsonDocument.Parse(output[0]).RootElement;
+                Assert.Equal("info", info.GetProperty("level").GetString());
+                Assert.Equal("HSMServer.SomeComponent", info.GetProperty("logger").GetString());
+                Assert.Equal("started", info.GetProperty("message").GetString());
+                Assert.False(info.TryGetProperty("exception", out _));
+                Assert.InRange(info.GetProperty("time").GetDateTimeOffset(), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(1));
+
+                var error = JsonDocument.Parse(output[1]).RootElement;
+                Assert.Equal("error", error.GetProperty("level").GetString());
+                Assert.StartsWith("failed with", error.GetProperty("message").GetString());
+                Assert.Contains("first line\nsecond line", error.GetProperty("exception").GetString());
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(variable, previous);
+                factory.Shutdown();
+            }
         }
 
         // The retention contract pinned from the 2026-10 dev incident (49 GiB in Logs/,
