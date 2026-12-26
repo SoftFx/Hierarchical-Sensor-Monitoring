@@ -363,7 +363,7 @@ HSM writes its own logs to text files under `Logs/`: `HSM-all-log.txt` (Info and
 
 The environment variable `Logs__RetentionDays` sets the same value and wins over `appsettings.json` (the file keeps its own value; remove the variable to go back to it). Like other settings, a change takes effect on the next start.
 
-The environment variable `Logs__Console=true` also writes the general log to the container output (`docker logs`), one JSON object a line, for a log shipper that reads containers. It is off by default and is not a setting of `appsettings.json`. The files are written either way. Limit the size of the container's log in the compose file (`max-size`, `max-file`), as the shipped compose files do.
+The environment variable `Logs__Console=true` also writes the general log to the container output (`docker logs`), one JSON object a line, for a log shipper that reads containers. It is off by default and is not a setting of `appsettings.json`; write the name exactly so, on Linux its case matters. The files are written either way. Limit the size of the container's log in the compose file (`max-size`, `max-file`), as the shipped compose files do.
 
 When the server's logs are shipped to a log store, set `RetentionDays` to the retention of that store: the files on the host only have to last until they are delivered. Without a log store keep the default, 7 days. The server applies the limit when it opens a log file, that is at the start and at every rotation, and removes only the archives of its own log files; files of other names in `Logs/` (such as dated `HSM-all-log-2025-01-02.txt` files that older versions left behind) are never removed.
 
