@@ -408,6 +408,8 @@ read_value() {
 }
 
 # Why the value cannot be a token of the kind, or nothing. The value is never in the answer.
+# Of another shape, the person is told the rule itself, and the keyboard layout to check: the
+# value is typed hidden, and with another layout its letters are not Latin, which nobody sees.
 shape_problem() {
   [ -n "$value" ] || { echo 'Nothing was entered.'; return 0; }
   if [ "${#value}" -gt "$value_limit" ]; then
@@ -416,11 +418,11 @@ shape_problem() {
   fi
   if [ "$kind" = bot-token ]; then
     [[ "$value" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] && return 0
-    echo 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... Copy the token alone, without a space or a line break.'
+    echo 'A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... The first part is digits, the second Latin letters, digits, _ and -. Check the keyboard layout, and copy the token alone, without a space or a line break.'
     return 0
   fi
   [[ "$value" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] && return 0
-  echo 'It has a character no token has: a space, a quote, a line break. Copy the token alone.'
+  echo 'It has a character no token has (a token has Latin letters, digits and . _ ~ + / - alone, and = at its end). Check the keyboard layout, and copy the token alone.'
 }
 
 # $1 = an address. Sets the option that makes a request to an address of this machine go there

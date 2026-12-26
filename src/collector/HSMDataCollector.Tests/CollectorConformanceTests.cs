@@ -1251,6 +1251,10 @@ namespace HSMDataCollector.Tests
                     state.Collector.LogFolderReporter.MaxRetryDelay = TimeSpan.FromMilliseconds(int.Parse(step.Arg(1)));
                     break;
 
+                case "log_folder_report_waits_for_the_stop":
+                    state.Collector.LogFolderReporter.HoldAttemptsForTests = true;
+                    break;
+
                 case "session_server_stay_silent":
                     SessionServer(state).StaySilentFor(int.Parse(step.Arg(0)));
                     break;

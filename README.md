@@ -43,11 +43,11 @@ flowchart LR
 
 | Source | Use it when | You need |
 |---|---|---|
-| HSM Agent | You want CPU, memory, disk and network of a Windows machine | Administrator rights on that machine |
-| HSM Linux probe | You want the same for a Debian host | root on that host |
-| [HSMDataCollector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/HSMDataCollector) | Your .NET application reports its own metrics | .NET 8 or .NET Framework 4.7.2 |
-| [Native collector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/tree/master/src/native/collector) | Your C++ application reports its own metrics | C++17; the `hsm-collector` vcpkg port |
-| [Sensor API](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/REST-API) | Anything that can make an HTTPS request | An access key |
+| [HSM Agent](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Windows-Agent) | You want CPU, memory, disk and network of a Windows machine | Administrator rights on that machine |
+| [HSM Linux probe](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Linux-Probe) | You want the same for a Debian host | root on that host |
+| [HSMDataCollector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/DotNet-Collector-Quick-Start) | Your .NET application reports its own metrics | .NET 8 or .NET Framework 4.7.2 |
+| [Native collector](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Cpp-Collector) | Your C++ application reports its own metrics | C++17; the `hsm-collector` vcpkg port |
+| [Sensor API](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Reference-Sensor-API) | Anything that can make an HTTPS request | An access key |
 
 The Windows agent and the Linux probe come as a ready bundle that already holds the product's
 access key: download it under **Configuration → Downloads**, or let your AI agent get a one-time
@@ -195,7 +195,7 @@ HSM_DOMAIN=hsm.example.com
 HSM_CERTIFICATE=letsencrypt-http
 ```
 
-Other certificate modes: [Installation](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Installation).
+Other certificate modes: [Install](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Install).
 
 **3. Start the server.** The first start can take several minutes.
 
@@ -218,23 +218,25 @@ curl -X POST https://<HSM_DOMAIN>/api/sensors/double -H "Key: <ACCESS_KEY>" -H "
 A `200` response means HSM accepted it. The sensor `demo/temperature` appears in your product.
 
 **7. Add an alert** on the sensor, and connect a chat to receive it:
-[Alerts](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Alerts-Overview),
-[Telegram setup](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Telegram-Setup).
+[Value Rules](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Value-Rules),
+[Chats](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Chats).
 
 ## Documentation
 
 | I want to | Page |
 |---|---|
 | Let an AI agent set it up | [AGENT-SETUP.md](https://raw.githubusercontent.com/SoftFx/Hierarchical-Sensor-Monitoring/master/AGENT-SETUP.md) |
-| Install and update the server | [Installation](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Installation) |
-| Configure the server | [Server configuration](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Server-Configuration) |
-| Use the web UI | [Using the HSM site](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Using-HSM-Site) |
-| Manage HSM from code | `https://<HSM_DOMAIN>/api/swagger` on your server |
-| Connect an AI agent over MCP | [MCP](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/MCP) |
-| Send data over HTTP | [Sensor API](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/REST-API) |
-| Set up alerts | [Alerts](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Alerts-Overview) |
+| Learn HSM step by step | [Tutorial: Getting Started](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Tutorial-Getting-Started) |
+| Install the server | [Install](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Install) |
+| Update the server | [Upgrade and Roll Back](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Upgrade-and-Roll-Back) |
+| Configure the server | [Configuration](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Configuration) |
+| Use the web UI | [Web UI Tour](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Web-UI-Tour) |
+| Manage HSM from code | [Management API Guide](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Management-API-Guide), and `https://<HSM_DOMAIN>/api/swagger` on your server |
+| Connect an AI agent over MCP | [Connect an MCP Client](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Connect-an-MCP-Client) |
+| Send data | [Choose a Source](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Choose-a-Source) |
+| Set up alerts | [How Alerts Work](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/How-Alerts-Work) |
 | Read all documentation | [HSM wiki](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki) |
-| Connect Grafana | [Grafana](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Integration-with-Grafana) |
+| Connect Grafana | [Grafana](https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/wiki/Grafana) |
 
 ## Repository
 

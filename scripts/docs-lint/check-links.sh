@@ -32,7 +32,7 @@ exact_case_exists() {
     [ -z "$part" ] || [ "$part" = "." ] && continue
     found=""
     for entry in "$current"/*; do
-      if [ "$(basename "$entry")" = "$part" ]; then
+      if [ "${entry##*/}" = "$part" ]; then
         found="$entry"
         break
       fi
@@ -63,6 +63,9 @@ for f in "${FILES[@]}"; do
     [ -z "$clean" ] && continue
 
     total=$((total + 1))
+    # GitHub wiki pages link to each other by page name, without the extension.
+    if [ "$dir" = "docs/wiki" ] && [[ "$clean" != *.md ]]; then clean="$clean.md"; fi
+
     resolved="$(cd "$dir" && realpath -m "$clean" 2>/dev/null || true)"
     if [ ! -e "$resolved" ]; then
       echo "BROKEN  $f  ->  $target"
