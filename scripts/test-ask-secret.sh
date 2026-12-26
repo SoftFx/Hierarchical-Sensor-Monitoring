@@ -174,6 +174,10 @@ bot_busy='1234567890:AAAAa-bot-asked-about-too-often'
 bot_down='1234567890:AAAAa-bot-while-telegram-is-down'
 bot_gone='1234567890:AAAAa-bot-that-is-not-found'
 bot_other='1234567890:AAAAanother-token-of-another-bot'
+# Typed with a Russian keyboard layout, where the keys of abcdef give фисвуа and a digit and a
+# colon stay the same (#2165). Nothing shows it, for the value is typed hidden.
+token_in_russian="$(printf 'фисвуа%.0s' $(seq 13))"
+bot_in_russian="1234567890:$(printf 'Фисвуа%.0s' $(seq 6))"
 # Their check makes a file, or a link to a folder, stand at the path the helper will save to: a
 # second run that saved first, while this one waited for the value.
 appearing_token="hsm_pat_v1_$(printf 'G%.0s' $(seq 22)).$(printf 'h%.0s' $(seq 43))"
@@ -425,9 +429,17 @@ run_with_secret "$good_token" token --server "http://127.0.0.1:$closed_port" --o
 confirm_that 'nothing answers: exit 4, and so it says' "$([ "$code" -eq 4 ] && has_all "$out" "Could not check the token: nothing answers at 127.0.0.1:$closed_port" && echo "$yes" || echo "$no")" "exit $code: $out"
 confirm_nothing_saved "$file"
 
+# The answer names the rule itself, and the keyboard layout: the value is typed hidden, and in
+# another layout its letters are not Latin, which nobody sees.
+token_rule='It has a character no token has (a token has Latin letters, digits and . _ ~ + / - alone, and = at its end). Check the keyboard layout, and copy the token alone.'
 clear_requests
 run_with_secret 'has a space, and a quote"too' token --server "$hsm" --out-file "$file" --stdin
-confirm_that 'not a token: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'It has a character no token has' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_that 'not a token: exit 2, the rule is named, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" "$token_rule" && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_nothing_saved "$file"
+
+clear_requests
+run_with_secret "$token_in_russian" token --server "$hsm" --out-file "$file" --stdin
+confirm_that 'typed with another keyboard layout: exit 2, the rule is named, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" "$token_rule" && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 confirm_nothing_saved "$file"
 
 run_with_secret '' token --server "$hsm" --out-file "$file" --stdin
@@ -564,9 +576,15 @@ confirm_that 'a proxy in the environment, a bot token: the request reached this 
 run_with_secret "$bot_no_name" bot-token --out-file "$bot_other_file" --stdin
 confirm_that "no username in the answer: exit 4, could not be checked" "$([ "$code" -eq 4 ] && has_all "$out" "Telegram answered HTTP 200 without the bot's username" && echo "$yes" || echo "$no")" "exit $code: $out"
 
+bot_token_rule='A bot token is two parts with a colon between, as @BotFather shows it: 123456789:AA... The first part is digits, the second Latin letters, digits, _ and -. Check the keyboard layout, and copy the token alone, without a space or a line break.'
 clear_requests
 run_with_secret '1234567890 has a space' bot-token --out-file "$bot_other_file" --stdin
-confirm_that 'not a bot token: exit 2, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" 'A bot token is two parts with a colon between' && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_that 'not a bot token: exit 2, the rule is named, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" "$bot_token_rule" && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
+confirm_nothing_saved "$bot_other_file"
+
+clear_requests
+run_with_secret "$bot_in_russian" bot-token --out-file "$bot_other_file" --stdin
+confirm_that 'a bot token typed with another keyboard layout: exit 2, the rule is named, and nothing was sent' "$([ "$code" -eq 2 ] && has_all "$out" "$bot_token_rule" && [ -z "$(requests)" ] && echo "$yes" || echo "$no")" "exit $code: $out; the requests are: $(requests)"
 confirm_nothing_saved "$bot_other_file"
 
 # With Telegram itself, the prompt says so and names no other address. Nothing is sent: the value

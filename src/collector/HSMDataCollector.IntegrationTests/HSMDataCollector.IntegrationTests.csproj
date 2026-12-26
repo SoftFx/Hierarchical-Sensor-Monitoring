@@ -61,6 +61,8 @@
     <Compile Include="..\HSMDataCollector.Tests\ProcessTimeInGcSensorTests.cs" Link="Shared\ProcessTimeInGcSensorTests.cs" />
     <!-- Errors reported while the collector takes no values, kept until it runs (#1772): lifecycle code. -->
     <Compile Include="..\HSMDataCollector.Tests\PreStartCollectorErrorsTests.cs" Link="Shared\PreStartCollectorErrorsTests.cs" />
+    <!-- The log folder report's own loop (#2118): its tasks and the token source of each run, on two runtimes. -->
+    <Compile Include="..\HSMDataCollector.Tests\LogFolderReportTests.cs" Link="Shared\LogFolderReportTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

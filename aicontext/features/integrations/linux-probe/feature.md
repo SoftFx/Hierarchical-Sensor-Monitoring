@@ -116,7 +116,7 @@ The probe registers **two separately pinned sets**:
    cgroup directory → `Own memory` only, one INFO line per container. Pinned for demo-server's
    captures (12 Compose containers, 11 monitored services; cgroup fixtures `demo/cgroup-t0|t1`,
    102 paths with the host sensor below) by `DOCKER_DEMO_SET`.
-   **Containers without log size limit (#2034, probe 0.17.0):** one Int (count) sensor per host,
+   **Containers without log size limit (#2034, probe 0.14.0):** one Int (count) sensor per host,
    `.probe/Docker/Containers without log size limit`, beside the project nodes (a name with spaces
    cannot be a project segment). Registered once the daemon answers (before Start when it answers at
    prime). At every state poll the inspect the poll already makes is classified
@@ -130,11 +130,11 @@ The probe registers **two separately pinned sets**:
    of the monitored services (not excluded ones, unlabelled under `composeOnly`, one-offs or
    completed jobs), exited ones included. Posted **only when the set changes** (and once after each
    probe start; the set is not persisted): value = how many, status always Ok, the comment naming
-   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`; none at 0).
+   them `<container> (<project>/<service>)` (sorted, at most 20, then `and N more`, the same limit again for the ones not reported; none at 0).
    The default alert, value > 0, sends a warning (⚠) notification with no status change, the
    pattern of the other Docker warnings (the server has no Warning status: a posted Warning would
-   be stored as Error); it fires once per posted change, not hourly. No TTL. A failed post is
-   posted again at the next poll. A container whose inspect fails, or answers without
+   be stored as Error); it fires once per posted value above 0 (a change of the set, or the post
+   after a probe start), not hourly. No TTL. A failed post is posted again at the next poll. A container whose inspect fails, or answers without
    `LogConfig.Type` (logged once), keeps its last known limit; one never read is not counted and is
    named after the others, `; log driver not reported for: <names>`, so the count is visibly
    incomplete and never a confident 0, while the known containers are still reported. A change of

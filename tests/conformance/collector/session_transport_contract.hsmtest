@@ -24,6 +24,8 @@
 #                                                            acknowledged with this status (-1: every one); a 200 may
 #                                                            carry the per-path error of one path
 #   log_folder_retry_delays|first_ms|max_ms                  the pauses between the attempts of a log folder report
+#   log_folder_report_waits_for_the_stop                     no attempt of a log folder report while the collector
+#                                                            runs: the stop drain makes the first one
 #   session_server_stay_silent|count                         the next count requests are recorded and get no ack
 #   session_server_stop_answering_pings                      heartbeats are recorded and not answered
 #   session_server_drop_sessions                             every open session is cut without a close handshake
@@ -315,6 +317,28 @@ log_folder_report_right_before_a_stop_arrives_once|report_log_folder|/var/log/ap
 log_folder_report_right_before_a_stop_arrives_once|stop
 log_folder_report_right_before_a_stop_arrives_once|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
 log_folder_report_right_before_a_stop_arrives_once|expect_no_http_requests
+
+# The report the stop drain sends, which the server does not take: the error, kept for the next Start as any error of a
+# stop, says that the next Start sends the folder again, not that it is retried while the collector runs (here the
+# report is held, so the drain makes the first attempt in both runs, whatever the timing).
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|create_collector_on_session|50|20|5000
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|add_collector_monitoring_sensors
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|log_folder_report_waits_for_the_stop
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|create_int_sensor|contract/session/log-folder-first
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|session_server_ack_containing|commands|"Folder":"/var/log/api"|500|1
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|start
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_accepted_contains|commands|contract/session/log-folder-first"|15
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|report_log_folder|/var/log/api
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|stop
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_requests_containing|commands|"Folder":"/var/log/api"|1|0
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|start
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_accepted_contains|list|"The server did not take the log folder report of conformance-host/conformance-module: HTTP 500. It is sent again at the next Start; HSMServer before 3.43.0 never takes it.|15
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|stop
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_accepted_contains|commands|"Folder":"/var/log/api"|0
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_requests_containing|commands|"Folder":"/var/log/api"|2|0
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_requests_containing|list|The server did not take the log folder report|1|0
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_session_requests_containing|list|ever more rarely|0|0
+log_folder_report_not_taken_in_the_stop_drain_waits_for_the_next_start|expect_no_http_requests
 
 # A value batch answered 4xx goes back to the queue and is sent again, as over HTTP.
 value_batch_refused_with_4xx_is_sent_again|create_collector_on_session|50|20|5000
