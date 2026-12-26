@@ -1,0 +1,89 @@
+@using HSMServer.Model.ProductLogsPage
+@model ProductLogsPageViewModel
+
+@{
+    ViewData["Title"] = "Product logs";
+}
+
+@* The product logs page (#2118, mockup v4, owner 2026-12-17): the products and their templates. Names and paths reach the
+   page from the JSON actions, and the script (wwwroot/src/ts/product-logs/templates-page.ts) writes them as text only. *@
+<div id="productLogsPage" class="pl-v4 mx-auto py-3 px-4" style="max-width: 1280px;">
+    @Html.AntiForgeryToken()
+    <script id="productLogsData" type="application/json">@Html.Raw(Model.InitialJson)</script>
+
+    <h4 class="mb-1">Product logs</h4>
+    <div class="pl-lead">Where each product's modules keep their logs, and the templates that say how they are read.</div>
+
+    <ul class="nav nav-tabs mb-3" role="tablist">
+        <li class="nav-item"><button class="nav-link active" id="plTabProducts" type="button">Products</button></li>
+        <li class="nav-item"><button class="nav-link" id="plTabTemplates" type="button">Templates</button></li>
+    </ul>
+
+    <div id="plError" class="alert alert-danger py-2 d-none" role="alert"></div>
+
+    <div id="plProducts">
+        <div class="pl-card pl-products">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Product</th>
+                        <th class="pl-col-template">Template</th>
+                        <th class="pl-col-state">State</th>
+                        <th class="pl-col-open"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody id="plProductRows"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <div id="plTemplates" class="d-none">
+        <div class="d-flex align-items-center gap-2 mb-2">
+            <select class="form-select form-select-sm fw-medium" style="width:auto" id="plTemplate" aria-label="Template"></select>
+            <span class="badge-type" id="plUsedBy"></span>
+            <div class="flex-grow-1"></div>
+            <a href="#" class="small12" id="plCopy">Copy template</a>
+            <a href="#" class="small12" id="plNew">+ New template</a>
+        </div>
+        <div class="d-none mb-3 p-2 pl-card" id="plNameForm" style="background:var(--bs-body-bg)">
+            <div class="d-flex align-items-center gap-2">
+                <span class="muted" id="plNameWhat"></span>
+                <div class="input-group input-group-sm" style="width:300px">
+                    <input class="form-control form-control-sm" id="plNameInput" placeholder="Name" aria-label="Template name" autocomplete="off">
+                    <span class="input-group-text prefix-chip">template</span>
+                </div>
+                <button class="btn btn-sm btn-primary" id="plNameOk" type="button"></button>
+                <a href="#" class="small12 muted" id="plNameCancel">Cancel</a>
+                <span class="small12 muted" id="plNameNote"></span>
+            </div>
+            <div class="small12 text-danger mt-1 d-none" id="plNameError"></div>
+        </div>
+
+        <div class="d-flex gap-3 align-items-start">
+            <div class="pl-card" style="width:270px; flex:none">
+                <div class="px-3 py-2 muted">Modules</div>
+                <div id="plTree"></div>
+                <a href="#" class="d-block px-3 py-2 border-top small12" id="plAddModule">+ Add module</a>
+            </div>
+
+            <div class="pl-card p-3 flex-grow-1" id="plCard"></div>
+        </div>
+    </div>
+
+    <div class="dlg-wrap d-none" id="plDetails">
+        <div class="dlg" style="width:min(980px,100%)" role="dialog" aria-labelledby="plDetailsTitle">
+            <div class="dlg-head"><span id="plDetailsTitle"></span><span class="muted fw-normal ms-2 small12" id="plDetailsTemplate"></span><div class="flex-grow-1"></div><button class="btn-close" id="plDetailsClose" type="button" aria-label="Close"></button></div>
+            <div class="pl-card m-3">
+                <table>
+                    <thead><tr><th style="width:190px">Module</th><th>Where the logs are</th><th style="width:240px">State</th></tr></thead>
+                    <tbody id="plDetailsRows"></tbody>
+                </table>
+            </div>
+            <div class="px-3 pb-2 small12 muted" id="plDetailsHosts"></div>
+            <div class="px-3 py-2 border-top d-flex align-items-center gap-2">
+                <a href="#" class="btn btn-sm btn-primary" id="plDetailsEdit"></a>
+                <a class="btn btn-sm btn-outline-secondary" id="plDetailsLogs" target="_blank" rel="noopener">Open logs</a>
+            </div>
+        </div>
+    </div>
+</div>

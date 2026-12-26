@@ -86,7 +86,17 @@ namespace HSMServer.Middleware.Telemetry
             context.TryWriteInfo(AccessKeyHeader, accessKey);
 
 
-        private static bool IsPublicApiRequest(HttpContext context) => context.TryReadInfo(AccessKeyHeader, out _);
+        // GET /api/agent/key (#2118 part 6a) is not a public-API request of the key it carries: an agent checks there a
+        // key its host gave it for ANOTHER product. The action judges the key itself (401, 403, 200) and records
+        // nothing; registering it here would answer an unknown key 406 before the action runs, and count a known one
+        // as the key's use (last use, address, telemetry).
+        internal const string AgentKeyCheckRoute = "/api/agent/key";
+
+        private static bool IsPublicApiRequest(HttpContext context) =>
+            context.TryReadInfo(AccessKeyHeader, out _) && !IsAgentKeyCheck(context.Request.Path);
+
+        private static bool IsAgentKeyCheck(PathString path) =>
+            path.StartsWithSegments(AgentKeyCheckRoute, StringComparison.OrdinalIgnoreCase, out var rest) && (!rest.HasValue || rest.Value == "/");
 
         private bool TryBuildPublicApiInfo(HttpContext context, out PublicApiRequestInfo info, out string error)
         {

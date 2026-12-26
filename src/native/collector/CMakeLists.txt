@@ -12,7 +12,7 @@ endif()
 
 # VERSION tracks the C ABI semver (HSM_COLLECTOR_VERSION_* in include/hsm_collector/hsm_collector.h);
 # keep the two in sync. It feeds the find_package(hsm_collector x.y) version check (#1100).
-project(HsmCollectorNative VERSION 0.19.0 LANGUAGES CXX)
+project(HsmCollectorNative VERSION 0.21.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # Target topology (epic #1093 / issue #1095 §1 — "core lib / C ABI lib / C++
@@ -738,6 +738,9 @@ if(HSM_COLLECTOR_HTTP)
     add_test(NAME native_http_posts_file_values_in_the_wire_format
         COMMAND hsm_collector_tests native_http_posts_file_values_in_the_wire_format
     )
+    add_test(NAME native_http_server_get_fetches_with_the_collectors_headers
+        COMMAND hsm_collector_tests native_http_server_get_fetches_with_the_collectors_headers
+    )
     add_test(NAME native_http_hands_header_directives_to_the_host
         COMMAND hsm_collector_tests native_http_hands_header_directives_to_the_host
     )
@@ -782,6 +785,8 @@ if(HSM_COLLECTOR_HTTP)
     )
     # A module's log folder (#2118 part 4): a request of its own after the registrations, on a thread of its
     # own; a 4xx is final, a 5xx or no answer is retried with growing pauses and holds nothing else.
+    add_test(NAME native_http_log_folder_of_another_module
+        COMMAND hsm_collector_tests native_http_log_folder_of_another_module)
     add_test(NAME native_http_log_folder_report_goes_alone_after_registrations
         COMMAND hsm_collector_tests native_http_log_folder_report_goes_alone_after_registrations
     )

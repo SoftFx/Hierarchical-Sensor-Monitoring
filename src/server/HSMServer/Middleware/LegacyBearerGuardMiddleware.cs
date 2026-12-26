@@ -36,7 +36,7 @@ namespace HSMServer.Middleware
         // its first value's scheme and hide the credential), and the version-independent
         // family prefix is matched, so a future hsm_pat_v2_ credential cannot slip past
         // this guard into the legacy pipeline either.
-        private static bool ContainsHsmBearer(IHeaderDictionary headers) =>
+        internal static bool ContainsHsmBearer(IHeaderDictionary headers) =>
             headers.TryGetValue(HeaderNames.Authorization, out var values) &&
             values.Any(value => ApiTokenMaterial.TryReadBearerCredential(value, out var credential) &&
                                 credential.StartsWith(ApiTokenMaterial.TokenFamilyPrefix, StringComparison.Ordinal));
@@ -55,8 +55,16 @@ namespace HSMServer.Middleware
         // endpoint routing matches path segments case-insensitively, so POST
         // /MCP reaches the handler and must not look like a misplaced token
         // here (#1392 review).
+        //
+        // The read gate of product logs (#2039) is the third: Caddy's forward_auth passes the
+        // reader's own Authorization header to it, and an HSM token is a reader's credential
+        // there. The exact path, like /mcp, and case-insensitive for the same reason.
         internal static bool IsTokenRoutePath(PathString path) =>
             IsManagementAreaPath(path) ||
-            path.Equals((PathString)HsmMcp.EndpointPath, StringComparison.OrdinalIgnoreCase);
+            path.Equals((PathString)HsmMcp.EndpointPath, StringComparison.OrdinalIgnoreCase) ||
+            IsLogReadGatePath(path);
+
+        internal static bool IsLogReadGatePath(PathString path) =>
+            path.Equals((PathString)LogStore.LogReadGateService.EndpointPath, StringComparison.OrdinalIgnoreCase);
     }
 }

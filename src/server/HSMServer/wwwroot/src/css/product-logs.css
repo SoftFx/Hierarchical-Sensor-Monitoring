@@ -1,0 +1,678 @@
+/* The product logs page (#2043). The two simple tabs (#2118) follow the owner's prototype of 2026-12-08: a header line,
+   one short line, and cards of the same quiet style (Bootstrap's own variables, so they follow its colour modes).
+   Sizes are in px, as the prototype's: the site's root font is 14px, so rem sizes came out smaller than drawn. */
+
+/* A tab at work (oneAtATime, dom.ts): its fieldset is disabled until the answer is shown, its links with it, and says so. */
+#productLogsPage .pl-tab {
+    position: relative;
+}
+
+#productLogsPage .pl-busy {
+    display: none;
+    position: sticky;
+    top: 8px;
+    z-index: 3;
+    float: right;
+    font-size: 13px;
+    color: var(--bs-secondary-color);
+    background-color: var(--bs-body-bg);
+    padding: 2px 8px;
+}
+
+#productLogsPage .pl-tab:disabled > .pl-busy {
+    display: inline-block;
+}
+
+#productLogsPage .pl-tab:disabled a {
+    pointer-events: none;
+}
+
+/* The header line: the product or type chosen in place, as its title (16px, medium), then " / Logs" muted. */
+#productLogsPage .pl-head-title {
+    font-size: 16px;
+    font-weight: 500;
+}
+
+#productLogsPage .pl-head-title > .text-body-secondary {
+    font-size: 16px;
+}
+
+/* The select is the title itself: no field look, as wide as the name it shows, a small chevron. */
+#productLogsPage .pl-head-select {
+    width: auto;
+    field-sizing: content;
+    min-width: 3rem;
+    max-width: 22rem;
+    font-weight: 500;
+    font-size: 16px;
+    color: var(--bs-body-color);
+    border-color: transparent;
+    background-color: transparent;
+    background-size: 10px 8px;
+    background-position: right 4px center;
+    padding: 0 18px 0 0;
+    min-height: 0;
+    height: auto;
+    box-shadow: none;
+    cursor: pointer;
+}
+
+/* "State of": a small select, link-like. */
+#productLogsPage .pl-state-select {
+    width: auto;
+    field-sizing: content;
+    min-width: 3rem;
+    max-width: 16rem;
+    font-size: 13px;
+    border-color: transparent;
+    background-color: transparent;
+    background-size: 10px 8px;
+    background-position: right 4px center;
+    padding: 2px 18px 2px 4px;
+    min-height: 0;
+    height: auto;
+    cursor: pointer;
+}
+
+#productLogsPage .pl-state-select:hover,
+#productLogsPage .pl-state-select:focus {
+    border-color: var(--bs-border-color);
+}
+
+#productLogsPage .pl-lead {
+    font-size: 13px;
+    color: var(--bs-secondary-color);
+    margin-bottom: 12px;
+}
+
+#productLogsPage .pl-muted {
+    color: var(--bs-secondary-color);
+}
+
+#productLogsPage .pl-small {
+    font-size: 12px;
+}
+
+#productLogsPage .pl-label {
+    font-size: 13px;
+    color: var(--bs-secondary-color);
+    margin-bottom: 4px;
+}
+
+#productLogsPage .pl-head-select:hover,
+#productLogsPage .pl-head-select:focus {
+    border-color: var(--bs-border-color);
+}
+
+#productLogsPage .pl-badge {
+    font-size: 12px;
+    padding: 3px 10px;
+    border-radius: var(--bs-border-radius);
+    font-weight: 400;
+    color: var(--bs-primary-text-emphasis);
+    background-color: var(--bs-primary-bg-subtle);
+}
+
+#productLogsPage .pl-small-link {
+    font-size: 13px;
+    text-decoration: none;
+}
+
+#productLogsPage .pl-info {
+    color: var(--bs-secondary-color);
+    cursor: help;
+    font-size: 13px;
+}
+
+/* A card of the two tabs: a table, a tree or a form, with a link-style last row. Text 13px, regular, the body colour. */
+#productLogsPage .pl-card {
+    border-radius: 12px;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--bs-body-color);
+    background-color: var(--bs-tertiary-bg);
+}
+
+#productLogsPage .pl-card-body {
+    padding: 12px;
+}
+
+#productLogsPage .pl-card-head {
+    padding: 8px 12px;
+    color: var(--bs-secondary-color);
+}
+
+#productLogsPage .pl-card-foot {
+    padding: 8px 12px;
+    border-top: var(--bs-border-width) solid var(--bs-border-color);
+}
+
+#productLogsPage .pl-card-title {
+    font-size: 15px;
+    font-weight: 500;
+}
+
+#productLogsPage .pl-card-link {
+    display: block;
+    width: 100%;
+    padding: 10px 12px;
+    border: 0;
+    border-top: var(--bs-border-width) solid var(--bs-border-color);
+    background: transparent;
+    text-align: left;
+    font-size: 13px;
+    color: var(--bs-link-color);
+}
+
+#productLogsPage .pl-card-link:hover {
+    background-color: var(--bs-secondary-bg);
+}
+
+/* The product card's last row: "+ Add module folder", its info, and Save once something changed. */
+#productLogsPage .pl-card-foot-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 12px;
+    border-top: var(--bs-border-width) solid var(--bs-border-color);
+}
+
+#productLogsPage .pl-card-foot-row > .pl-card-link {
+    width: auto;
+    border-top: 0;
+}
+
+#productLogsPage .pl-card-foot-row .btn {
+    --bs-btn-padding-y: 2px;
+    --bs-btn-padding-x: 12px;
+}
+
+#productLogsPage .pl-card-details {
+    padding: 6px 12px;
+    border-top: var(--bs-border-width) solid var(--bs-border-color);
+}
+
+/* "Host details": a small muted toggle; its content compact. */
+#productLogsPage .pl-details-toggle {
+    font-size: 12px;
+    color: var(--bs-secondary-color);
+    width: max-content;
+}
+
+#productLogsPage .pl-details-body {
+    font-size: 12px;
+    padding-top: 6px;
+}
+
+#productLogsPage .pl-counted {
+    border-bottom: 1px dotted var(--bs-secondary-color);
+    cursor: help;
+    white-space: pre-line;
+}
+
+#productLogsPage .pl-table {
+    --bs-table-bg: transparent;
+    --bs-table-color: var(--bs-body-color);
+    font-size: 13px;
+}
+
+#productLogsPage .pl-table > thead th {
+    font-weight: 400;
+    color: var(--bs-secondary-color);
+    padding: 10px 12px;
+}
+
+#productLogsPage .pl-table > tbody td {
+    padding: 8px 12px;
+}
+
+#productLogsPage .pl-table-compact > thead th,
+#productLogsPage .pl-table-compact > tbody td {
+    padding: 3px 8px;
+    font-size: 12px;
+    vertical-align: top;
+}
+
+/* The product's sources on "Logs of a product": the module named once over its rows, each row a kind and what it reads. */
+#productLogsPage .pl-source-module {
+    vertical-align: top;
+}
+
+#productLogsPage .pl-source-kind {
+    margin-right: 6px;
+}
+
+#productLogsPage .pl-path {
+    font-family: var(--hsm-font-mono, var(--bs-font-monospace));
+    font-size: 12px;
+}
+
+#productLogsPage .pl-source-list {
+    font-size: 12px;
+    color: var(--bs-secondary-color);
+}
+
+#productLogsPage .pl-source-list.font-monospace {
+    font-family: var(--hsm-font-mono, var(--bs-font-monospace));
+}
+
+/* A read-only value: plain text, not a field (nothing to type in). */
+#productLogsPage .pl-readonly {
+    font-size: 13px;
+    padding: 2px 0 6px;
+}
+
+#productLogsPage .pl-readonly.font-monospace {
+    font-size: 12px;
+}
+
+#productLogsPage .pl-col-module {
+    width: 18%;
+}
+
+#productLogsPage .pl-col-state {
+    width: 18%;
+}
+
+#productLogsPage .pl-col-actions {
+    width: 4.5rem;
+}
+
+/* "Logs of a product": a folder entered here is an inline input of its row, monospace and small; a long state must not
+   squeeze it until its path cannot be read. */
+#productLogsPage #plModRows td:nth-child(2) {
+    min-width: 16rem;
+}
+
+#productLogsPage .pl-row-input {
+    font-size: 13px;
+    height: 28px;
+    min-height: 28px;
+    padding: 2px 6px;
+}
+
+#productLogsPage .pl-row-input.font-monospace {
+    font-family: var(--hsm-font-mono, var(--bs-font-monospace));
+    font-size: 12px;
+}
+
+#productLogsPage #plModRows td {
+    padding-top: 6px;
+    padding-bottom: 6px;
+}
+
+/* The state of a row or a category is coloured text, as in the prototype: Bootstrap's text-success, text-danger or
+   text-body-secondary, chosen in module-logs.ts (stateTone). */
+
+/* "Logs of a type": the tree beside the card of the chosen category from the md breakpoint up, the tree 240px wide. */
+#productLogsPage .pl-kind-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+}
+
+@media (min-width: 768px) {
+    #productLogsPage .pl-kind-layout {
+        grid-template-columns: 240px minmax(0, 1fr);
+    }
+}
+
+#productLogsPage .pl-tree-module {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 12px;
+    border-top: var(--bs-border-width) solid var(--bs-border-color);
+    font-weight: 500;
+}
+
+#productLogsPage .pl-tree-module > i {
+    color: var(--bs-secondary-color);
+    width: 1rem;
+}
+
+#productLogsPage .pl-tree-module .pl-tree-actions {
+    margin-left: auto;
+    font-weight: 400;
+    display: flex;
+    gap: 0.5rem;
+}
+
+#productLogsPage .pl-tree-kinds {
+    padding-bottom: 2px;
+}
+
+#productLogsPage .pl-tree-kind {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px 5px 34px;
+}
+
+#productLogsPage .pl-tree-kind.pl-selected {
+    background-color: var(--bs-secondary-bg);
+}
+
+#productLogsPage .pl-tree-kind > .pl-tree-pick {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--bs-body-color);
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#productLogsPage .pl-tree-kind.pl-selected > .pl-tree-pick {
+    font-weight: 500;
+}
+
+#productLogsPage .pl-tree-note {
+    padding: 5px 12px 7px 34px;
+    color: var(--bs-secondary-color);
+}
+
+/* Where a category comes from, quietly: "app" for one an application declares, "source" for a source of the product in
+   "State of" (a category set here has no mark). */
+#productLogsPage .pl-app-marker {
+    font-size: 11px;
+    color: var(--bs-secondary-color);
+}
+
+#productLogsPage .pl-parsing-select {
+    min-width: 11rem;
+}
+
+#productLogsPage .pl-parsing-name {
+    max-width: 16rem;
+}
+
+#productLogsPage .pl-declared-vrl {
+    max-height: 12rem;
+    overflow: auto;
+    white-space: pre;
+    background-color: var(--bs-body-bg);
+    border: var(--bs-border-width) solid var(--bs-border-color);
+    border-radius: var(--bs-border-radius-sm);
+    padding: 0.25rem 0.375rem;
+    margin-bottom: 0.5rem;
+}
+
+/* A declared kind switched off on the type (#2118 part 5e), or overridden by a kind set here: greyed, its controls kept clear. */
+#productLogsPage .pl-switched-off > :not(.pl-kind-actions),
+#productLogsPage .pl-overridden > .pl-tree-pick {
+    opacity: 0.55;
+}
+
+/* A placeholder of the first version (#2118): drawn before it works, quietly greyed, with one small mark
+   (.pl-not-yet-mark, "not working yet") and a title saying what it will do. */
+#productLogsPage .pl-not-yet {
+    color: var(--bs-secondary-color) !important;
+    cursor: not-allowed;
+}
+
+/* Bootstrap takes the pointer events of a disabled button away; the placeholder keeps them so its title shows. A disabled
+   button still sends no click. */
+#productLogsPage .btn.pl-not-yet:disabled {
+    pointer-events: auto;
+    opacity: 0.65;
+}
+
+#productLogsPage .pl-not-yet-node {
+    opacity: 0.7;
+}
+
+#productLogsPage .pl-not-yet-mark {
+    font-size: 11px;
+    font-weight: 400;
+    font-style: italic;
+    color: var(--bs-secondary-color);
+    white-space: nowrap;
+}
+
+/* The category card's fields: monospace 12px, as the prototype's. */
+#productLogsPage #plKindCard .form-control.font-monospace {
+    font-size: 12px;
+}
+
+/* A category's one state on the tree stays on one line. */
+#productLogsPage .pl-tree-kind > .pl-state {
+    white-space: nowrap;
+}
+
+/* "Where the logs are" (#2118, mockup v3 of 2026-12-15): a module's root folder and containers on "Logs of a product",
+   each a small block with the same look: a label line with its mark, what is entered, then what the type reads there. */
+#productLogsPage .pl-where-kind {
+    border-left: 3px solid var(--bs-border-color);
+    padding: 2px 0 2px 10px;
+    margin-bottom: 8px;
+}
+
+#productLogsPage .pl-where-kind:last-child {
+    margin-bottom: 0;
+}
+
+#productLogsPage .pl-where-label {
+    font-size: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    margin-bottom: 4px;
+}
+
+#productLogsPage .pl-where-name {
+    font-weight: 500;
+}
+
+#productLogsPage .pl-where-head {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: var(--bs-secondary-color);
+    margin-bottom: 4px;
+}
+
+/* Where an entry comes from: the type's default (greyed) or entered here. */
+#productLogsPage .pl-src {
+    font-size: 11px;
+    border-radius: 4px;
+    padding: 0 6px;
+    white-space: nowrap;
+}
+
+#productLogsPage .pl-src-default {
+    color: var(--bs-secondary-color);
+    background-color: var(--bs-secondary-bg);
+}
+
+#productLogsPage .pl-src-here {
+    color: var(--bs-primary-text-emphasis);
+    background-color: var(--bs-primary-bg-subtle);
+}
+
+#productLogsPage .pl-is-default input,
+#productLogsPage .pl-is-default select {
+    background-color: var(--bs-secondary-bg);
+    color: var(--bs-secondary-color);
+}
+
+/* A folder the module reported, per host: its host, the path greyed as any value not entered here, and Remove. */
+#productLogsPage .pl-reported-folder + .pl-reported-folder {
+    margin-top: 8px;
+}
+
+#productLogsPage .pl-reported-line {
+    display: grid;
+    grid-template-columns: 120px minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: baseline;
+}
+
+#productLogsPage .pl-reported-host {
+    font-size: 12px;
+}
+
+#productLogsPage .pl-reported-path {
+    font-size: 12px;
+    background-color: var(--bs-secondary-bg);
+    color: var(--bs-secondary-color);
+    border: 1px solid var(--bs-border-color);
+    border-radius: 4px;
+    padding: 3px 8px;
+}
+
+#productLogsPage .pl-reported-unused {
+    margin-top: 8px;
+}
+
+#productLogsPage .pl-where-reads {
+    font-size: 12px;
+    color: var(--bs-secondary-color);
+    display: grid;
+    grid-template-columns: 80px minmax(0, 1fr);
+    column-gap: 8px;
+    row-gap: 1px;
+    margin-top: 4px;
+}
+
+#productLogsPage .pl-where-cat {
+    color: var(--bs-body-color);
+    overflow-wrap: anywhere;
+}
+
+#productLogsPage .pl-path-root {
+    color: var(--bs-secondary-color);
+}
+
+#productLogsPage .pl-path-mask {
+    color: var(--bs-body-color);
+    font-weight: 600;
+}
+
+#productLogsPage .pl-container-entry {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 170px 20px;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 4px;
+}
+
+#productLogsPage .pl-chip {
+    font-family: var(--hsm-font-mono, var(--bs-font-monospace));
+    font-size: 11.5px;
+    background-color: var(--bs-body-bg);
+    border: 1px solid var(--bs-border-color);
+    border-radius: 4px;
+    padding: 1px 6px;
+    margin: 0 4px 4px 0;
+    display: inline-block;
+}
+
+/* A module's row holds one or two kinds: its cells start at the top, as the mockup's. */
+#productLogsPage #plModRows td {
+    vertical-align: top;
+}
+
+#productLogsPage .pl-where-state + .pl-where-state {
+    margin-top: 6px;
+}
+
+/* "Logs of a type": the fixed part of what a category reads (<module folder>/, <module containers>), and the module's
+   default container on top of the card. */
+#productLogsPage .pl-prefix-chip {
+    font-family: var(--hsm-font-mono, var(--bs-font-monospace));
+    font-size: 12px;
+    background-color: var(--bs-secondary-bg);
+    color: var(--bs-secondary-color);
+    border-style: dashed;
+    cursor: default;
+    user-select: none;
+}
+
+#productLogsPage .pl-reads-select {
+    width: 10rem;
+}
+
+#productLogsPage .pl-mod-defaults {
+    background-color: var(--bs-body-bg);
+    border: 1px solid var(--bs-border-color);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+}
+
+#productLogsPage .pl-def-row {
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr) 170px;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 4px;
+}
+
+#productLogsPage .pl-reads-mark {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--bs-secondary-color);
+    margin-left: 4px;
+}
+
+/* The page of mockup v4 (#2118, owner 2026-12-17): the mockup's own sizes and styles. */
+.pl-v4 { font-size: 14px; }
+.pl-v4 .pl-lead { font-size: 13px; color: var(--bs-secondary-color); margin-bottom: 12px; }
+.pl-v4 .pl-card { border: 1px solid var(--bs-border-color); border-radius: 12px; background: var(--bs-tertiary-bg); overflow: hidden; font-size: 13px; }
+.pl-v4 .pl-card table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.pl-v4 .pl-card th { font-weight: 400; color: var(--bs-secondary-color); padding: 10px 12px; text-align: left; }
+.pl-v4 .pl-card td { padding: 8px 12px; border-top: 1px solid var(--bs-border-color); vertical-align: top; }
+.pl-v4 .mono { font-family: var(--bs-font-monospace); font-size: 12px; }
+/* The products grid: the columns beside Product have a fixed width, narrower in a narrow window, so Product keeps its
+   place; below that the card scrolls sideways. */
+.pl-v4 .pl-products { overflow-x: auto; }
+.pl-v4 .pl-products table { min-width: 720px; }
+.pl-v4 .pl-products td:first-child { overflow-wrap: anywhere; }
+.pl-v4 .pl-products .pl-col-template { width: 240px; }
+.pl-v4 .pl-products .pl-col-state { width: 300px; }
+.pl-v4 .pl-products .pl-col-open { width: 270px; }
+@media (max-width: 1100px) {
+    .pl-v4 .pl-products .pl-col-template { width: 190px; }
+    .pl-v4 .pl-products .pl-col-state { width: 160px; }
+    .pl-v4 .pl-products .pl-col-open { width: 240px; }
+}
+.pl-v4 .muted { color: var(--bs-secondary-color); }
+.pl-v4 .small12 { font-size: 12px; }
+.pl-v4 .badge-type { background: var(--bs-primary-bg-subtle); color: var(--bs-primary-text-emphasis); font-size: 12px; padding: 3px 10px; border-radius: 6px; }
+.pl-v4 .not-yet { color: var(--bs-secondary-color); opacity: .75; }
+.pl-v4 .not-yet-mark { font-size: 11px; font-style: italic; }
+.pl-v4 .tree-mod { padding: 7px 12px; border-top: 1px solid var(--bs-border-color); font-weight: 500; display: flex; justify-content: space-between; align-items: center; }
+.pl-v4 .tree-cat { padding: 5px 12px 5px 34px; display: flex; justify-content: space-between; cursor: pointer; }
+.pl-v4 .tree-cat:hover { background: var(--bs-secondary-bg); }
+.pl-v4 .tree-pick { cursor: pointer; }
+.pl-v4 .tree-mod.sel { background: var(--bs-secondary-bg); }
+.pl-v4 .tree-cat.sel { background: var(--bs-secondary-bg); font-weight: 500; }
+.pl-v4 .tree-act { color: var(--bs-primary); font-weight: 400; font-size: 12px; text-decoration: none; }
+.pl-v4 .h28 { height: 28px; font-size: 12px; padding-top: 2px; padding-bottom: 2px; }
+.pl-v4 textarea.mono { white-space: pre; }
+.pl-v4 .where-head { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--bs-secondary-color); margin-bottom: 4px; }
+.pl-v4 .reads { font-size: 12px; color: var(--bs-secondary-color); display: grid; grid-template-columns: 80px minmax(0,1fr); column-gap: 8px; row-gap: 1px; margin-top: 4px; }
+.pl-v4 .reads .cat { color: var(--bs-body-color); }
+.pl-v4 .path .root { color: var(--bs-secondary-color); }
+.pl-v4 .path .mask { color: var(--bs-body-color); font-weight: 600; }
+.pl-v4 .prefix-chip { font-family: var(--bs-font-monospace); font-size: 12px; background: var(--bs-secondary-bg); color: var(--bs-secondary-color); border-style: dashed; cursor: default; user-select: none; }
+.pl-v4 .mod-defaults { background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
+.pl-v4 .dlg-wrap { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: flex-start; justify-content: center; padding: 60px 16px; z-index: 1060; }
+.pl-v4 .dlg { background: var(--bs-body-bg); border-radius: 12px; width: min(760px, 100%); max-height: calc(100vh - 120px); overflow: auto; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
+.pl-v4 .dlg-head { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--bs-border-color); font-weight: 500; }
+.pl-v4 .kind-tag { font-size: 12px; color: var(--bs-secondary-color); background: var(--bs-secondary-bg); border-radius: 4px; padding: 1px 8px; min-width: 58px; text-align: center; }
+.pl-v4 .pl-tone-read { color: var(--bs-success); }
+.pl-v4 .pl-tone-waiting { color: var(--bs-warning-text-emphasis); }
+.pl-v4 .pl-tone-problem { color: var(--bs-danger); }
+.pl-v4 .pl-tone-none { color: var(--bs-secondary-color); }
+.pl-v4 a[role="button"] { cursor: pointer; }
+.pl-v4 .pl-kind { width: 110px; flex: none; }
+.pl-v4 .pl-card-title { font-size: 15px; font-weight: 500; }
+.pl-v4 .pl-more { color: var(--bs-secondary-color); padding: 0 6px; line-height: 1.4; }
+.pl-v4 .pl-more:hover, .pl-v4 .pl-more.show { color: var(--bs-body-color); background: var(--bs-secondary-bg); }

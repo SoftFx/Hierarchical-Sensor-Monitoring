@@ -1,0 +1,54 @@
+name: Product logs (Windows)
+
+# The Windows layer of the product logs crate and the C ABI the HSM agent links (#2040, part W2):
+# src/probe-linux/hsm-linux-probe-logs (its `win` module) and src/probe-linux/hsm-agent-logs-ffi.
+# The Linux lane (probe-linux.yml) builds the same workspace on Linux; this one runs what only
+# Windows can: relative opens without reparse points, POSIX delete, the restricted `vector
+# validate`, the policy file's ACL, and the header's layout check under MSVC. Only these two
+# crates are built: the rest of the workspace is Linux only.
+
+on:
+  push:
+    branches: [master, develop]
+    paths:
+      - 'src/probe-linux/**'
+      - 'tests/contracts/product-logs/**'
+      - '.github/workflows/product-logs-windows.yml'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/probe-linux/**'
+      - 'tests/contracts/product-logs/**'
+      - '.github/workflows/product-logs-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: src/probe-linux
+
+jobs:
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Clippy
+        run: cargo clippy --locked -p hsm-linux-probe-logs -p hsm-agent-logs-ffi --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked -p hsm-linux-probe-logs -p hsm-agent-logs-ffi

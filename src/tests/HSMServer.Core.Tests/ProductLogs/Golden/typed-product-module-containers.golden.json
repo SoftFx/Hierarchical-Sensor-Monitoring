@@ -1,0 +1,1192 @@
+== Linux Own: Composed 
+source convention:root Folder src-root source-root.json fromType=False skipped=
+source convention:containers Containers src-containers source-containers.json fromType=False skipped=No container names to include: the Linux agent ships only containers given by name (or name prefix).
+source module:api/info Folder src-module-api-info-f6a5a211 source-module-api-info-f6a5a211.json fromType=False skipped=
+source module:api/errors Folder src-module-api-errors-d8e8a20f source-module-api-errors-d8e8a20f.json fromType=False skipped=
+source container:api/out Containers src-container-api-out-8ea92975 source-container-api-out-8ea92975.json fromType=False skipped=
+source container:worker/audit Containers src-container-worker-audit-7684d638 source-container-worker-audit-7684d638.json fromType=False skipped=
+source container:db/out Containers src-container-db-out-9bc9acff source-container-db-out-9bc9acff.json fromType=False skipped=
+source module:worker@host-1/main Folder src-module-worker-host-1-main-bc45823b source-module-worker-host-1-main-bc45823b.json fromType=False skipped=
+source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=
+{
+  "files": [
+    {
+      "name": "pipeline.json",
+      "spec": {
+        "transforms": {
+          "logs_mask": {
+            "type": "remap",
+            "inputs": [
+              "p-module-api-info-f6a5a211-out",
+              "stamp-module-api-errors-d8e8a20f",
+              "stamp-module-worker-host-1-audit-a6c7acdc",
+              "stamp-module-worker-host-1-main-bc45823b",
+              "stamp-root"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "logs_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "logs_parse": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask",
+              "logs_mask_failed"
+            ],
+            "source": "sha256:c708ba9777f75ec7b8d70ddf85bb2a67967138cf59c5c1b5345ef52fc694ecbb (1760 chars)"
+          },
+          "logs_restamp": {
+            "type": "remap",
+            "inputs": [
+              "logs_parse"
+            ],
+            "source": "sha256:6dde30dc92150ca9916534abe8618ff81a86d195330e77749b9892f5ce0be122 (427 chars)",
+            "dropOnAbort": false
+          },
+          "logs_route": {
+            "type": "remap",
+            "inputs": [
+              "logs_restamp"
+            ],
+            "source": "sha256:ef1129ec748129e6f52bf805a20739ebd644a7f32eb897b906d0eb5af6644d15 (220 chars)",
+            "dropOnAbort": false
+          },
+          "logs_guard": {
+            "type": "remap",
+            "inputs": [
+              "logs_route"
+            ],
+            "source": "sha256:4006b584c8ebc4c99541c42dc575b59dbea5948ad2493cac788cf5654d36bace (5416 chars)"
+          },
+          "logs_class": {
+            "type": "route",
+            "inputs": [
+              "logs_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \u0022long\u0022",
+              "short": "%hsm_class == \u0022short\u0022"
+            },
+            "rerouteUnmatched": false
+          },
+          "logs_ctr_mask": {
+            "type": "remap",
+            "inputs": [
+              "p-container-api-out-8ea92975-out",
+              "stamp-container-db-out-9bc9acff",
+              "stamp-container-worker-audit-7684d638"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "logs_ctr_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "logs_ctr_parse": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_mask",
+              "logs_ctr_mask_failed"
+            ],
+            "source": "sha256:c708ba9777f75ec7b8d70ddf85bb2a67967138cf59c5c1b5345ef52fc694ecbb (1760 chars)"
+          },
+          "logs_ctr_restamp": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_parse"
+            ],
+            "source": "sha256:6dde30dc92150ca9916534abe8618ff81a86d195330e77749b9892f5ce0be122 (427 chars)",
+            "dropOnAbort": false
+          },
+          "logs_ctr_route": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_restamp"
+            ],
+            "source": "sha256:ef1129ec748129e6f52bf805a20739ebd644a7f32eb897b906d0eb5af6644d15 (220 chars)",
+            "dropOnAbort": false
+          },
+          "logs_ctr_guard": {
+            "type": "remap",
+            "inputs": [
+              "logs_ctr_route"
+            ],
+            "source": "sha256:4006b584c8ebc4c99541c42dc575b59dbea5948ad2493cac788cf5654d36bace (5416 chars)"
+          },
+          "logs_ctr_class": {
+            "type": "route",
+            "inputs": [
+              "logs_ctr_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \u0022long\u0022",
+              "short": "%hsm_class == \u0022short\u0022"
+            },
+            "rerouteUnmatched": false
+          }
+        },
+        "sinks": {
+          "store-long": {
+            "type": "http",
+            "inputs": [
+              "logs_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.long_user]",
+              "password": "SECRET[store.long_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          },
+          "store-short": {
+            "type": "http",
+            "inputs": [
+              "logs_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.short_user]",
+              "password": "SECRET[store.short_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          },
+          "store-long-containers": {
+            "type": "http",
+            "inputs": [
+              "logs_ctr_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.long_user]",
+              "password": "SECRET[store.long_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "disk"
+          },
+          "store-short-containers": {
+            "type": "http",
+            "inputs": [
+              "logs_ctr_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.short_user]",
+              "password": "SECRET[store.short_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "disk"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-container-api-out-8ea92975.json",
+      "spec": {
+        "sources": {
+          "src-container-api-out-8ea92975": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-api"
+            ],
+            "startPattern": "^\\d{4}-",
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-api",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "stamp-container-api-out-8ea92975": {
+            "type": "remap",
+            "inputs": [
+              "src-container-api-out-8ea92975"
+            ],
+            "source": "sha256:32f7e71c22a7dbeb628efb2c7ff5325aff9be75245fceaa29f233095f8a165b7 (230 chars)"
+          },
+          "p-container-api-out-8ea92975-mask": {
+            "type": "remap",
+            "inputs": [
+              "stamp-container-api-out-8ea92975"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "p-container-api-out-8ea92975-mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "p-container-api-out-8ea92975-mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "p-container-api-out-8ea92975-parse": {
+            "type": "remap",
+            "inputs": [
+              "p-container-api-out-8ea92975-mask"
+            ],
+            "source": "parsed = object!(parse_json!(string!(.message)))\n. = merge!(., parsed)\n.parsed_by = \u0022api-json\u0022"
+          },
+          "p-container-api-out-8ea92975-out": {
+            "type": "remap",
+            "inputs": [
+              "p-container-api-out-8ea92975-parse",
+              "p-container-api-out-8ea92975-mask_failed"
+            ],
+            "source": "sha256:acc2843267992ee6cf436d5e4544678cc591f962c604e1f901a467b0f2fe483d (266 chars)",
+            "dropOnAbort": false
+          }
+        }
+      }
+    },
+    {
+      "name": "source-container-db-out-9bc9acff.json",
+      "spec": {
+        "sources": {
+          "src-container-db-out-9bc9acff": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-db"
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-db",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "stamp-container-db-out-9bc9acff": {
+            "type": "remap",
+            "inputs": [
+              "src-container-db-out-9bc9acff"
+            ],
+            "source": "sha256:6c929706284f5e155189da2d10f349915a777e563c04a2d6874264a8ca3b47ca (228 chars)"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-container-worker-audit-7684d638.json",
+      "spec": {
+        "sources": {
+          "src-container-worker-audit-7684d638": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-worker-"
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-worker-",
+                  "prefix": true,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "stamp-container-worker-audit-7684d638": {
+            "type": "remap",
+            "inputs": [
+              "src-container-worker-audit-7684d638"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022audit\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-module-api-errors-d8e8a20f.json",
+      "spec": {
+        "sources": {
+          "src-module-api-errors-d8e8a20f": {
+            "type": "file",
+            "include": [
+              "/srv/shop/api/logs/errors/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true
+          }
+        },
+        "transforms": {
+          "stamp-module-api-errors-d8e8a20f": {
+            "type": "remap",
+            "inputs": [
+              "src-module-api-errors-d8e8a20f"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022api\u0022\n.kind = \u0022errors\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-module-api-info-f6a5a211.json",
+      "spec": {
+        "sources": {
+          "src-module-api-info-f6a5a211": {
+            "type": "file",
+            "include": [
+              "/srv/shop/api/logs/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "startPattern": "^\\d{4}-"
+          }
+        },
+        "transforms": {
+          "stamp-module-api-info-f6a5a211": {
+            "type": "remap",
+            "inputs": [
+              "src-module-api-info-f6a5a211"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022api\u0022\n.kind = \u0022info\u0022\n"
+          },
+          "p-module-api-info-f6a5a211-mask": {
+            "type": "remap",
+            "inputs": [
+              "stamp-module-api-info-f6a5a211"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "p-module-api-info-f6a5a211-mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "p-module-api-info-f6a5a211-mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "p-module-api-info-f6a5a211-parse": {
+            "type": "remap",
+            "inputs": [
+              "p-module-api-info-f6a5a211-mask"
+            ],
+            "source": "parsed = object!(parse_json!(string!(.message)))\n. = merge!(., parsed)\n.parsed_by = \u0022api-json\u0022"
+          },
+          "p-module-api-info-f6a5a211-out": {
+            "type": "remap",
+            "inputs": [
+              "p-module-api-info-f6a5a211-parse",
+              "p-module-api-info-f6a5a211-mask_failed"
+            ],
+            "source": "sha256:5dc5abb49fbcdeb08a2e2628c8be535ffa4f8a44abdc25cdef258c10baf8dae9 (267 chars)",
+            "dropOnAbort": false
+          }
+        }
+      }
+    },
+    {
+      "name": "source-module-worker-host-1-audit-a6c7acdc.json",
+      "spec": {
+        "sources": {
+          "src-module-worker-host-1-audit-a6c7acdc": {
+            "type": "file",
+            "include": [
+              "/srv/shop/worker/logs/audit/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "host": "host-1"
+          }
+        },
+        "transforms": {
+          "stamp-module-worker-host-1-audit-a6c7acdc": {
+            "type": "remap",
+            "inputs": [
+              "src-module-worker-host-1-audit-a6c7acdc"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022audit\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-module-worker-host-1-main-bc45823b.json",
+      "spec": {
+        "sources": {
+          "src-module-worker-host-1-main-bc45823b": {
+            "type": "file",
+            "include": [
+              "/srv/shop/worker/logs/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "host": "host-1"
+          }
+        },
+        "transforms": {
+          "stamp-module-worker-host-1-main-bc45823b": {
+            "type": "remap",
+            "inputs": [
+              "src-module-worker-host-1-main-bc45823b"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022main\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-root.json",
+      "spec": {
+        "sources": {
+          "src-root": {
+            "type": "file",
+            "include": [
+              "/var/log/hsm/*/*/*"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 31536000,
+            "deleteOutsideRoot": false
+          }
+        },
+        "transforms": {
+          "stamp-root": {
+            "type": "remap",
+            "inputs": [
+              "src-root"
+            ],
+            "source": "sha256:799b06c819255c31043f478f365b54b60d1d9d11c382c66fc6d0e50c97901e68 (266 chars)"
+          }
+        }
+      }
+    }
+  ],
+  "secrets": [
+    "long_password",
+    "long_user",
+    "short_password",
+    "short_user"
+  ],
+  "knownSources": [
+    "src-containers"
+  ]
+}
+== Linux Additional: Composed 
+source convention:root Folder <tag>-src-root <tag>-source-root.json fromType=False skipped=The conventional log folder (/var/log/hsm, on Windows %ProgramData%\HSM\logs) holds the logs of every product of a host: an agent of another product reads it for this one only when it is listed among this product's sources.
+source convention:containers Containers <tag>-src-containers <tag>-source-containers.json fromType=False skipped=No container names to include: the Linux agent ships only containers given by name (or name prefix).
+source module:api/info Folder <tag>-src-module-api-info-f6a5a211 <tag>-source-module-api-info-f6a5a211.json fromType=False skipped=
+source module:api/errors Folder <tag>-src-module-api-errors-d8e8a20f <tag>-source-module-api-errors-d8e8a20f.json fromType=False skipped=
+source container:api/out Containers <tag>-src-container-api-out-8ea92975 <tag>-source-container-api-out-8ea92975.json fromType=False skipped=
+source container:worker/audit Containers <tag>-src-container-worker-audit-7684d638 <tag>-source-container-worker-audit-7684d638.json fromType=False skipped=
+source container:db/out Containers <tag>-src-container-db-out-9bc9acff <tag>-source-container-db-out-9bc9acff.json fromType=False skipped=
+source module:worker@host-1/main Folder <tag>-src-module-worker-host-1-main-bc45823b <tag>-source-module-worker-host-1-main-bc45823b.json fromType=False skipped=
+source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6c7acdc <tag>-source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=
+{
+  "files": [
+    {
+      "name": "\u003Ctag\u003E-pipeline.json",
+      "spec": {
+        "transforms": {
+          "\u003Ctag\u003E-logs_mask": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-module-api-info-f6a5a211-out",
+              "\u003Ctag\u003E-stamp-module-api-errors-d8e8a20f",
+              "\u003Ctag\u003E-stamp-module-worker-host-1-audit-a6c7acdc",
+              "\u003Ctag\u003E-stamp-module-worker-host-1-main-bc45823b"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "\u003Ctag\u003E-logs_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_parse": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_mask",
+              "\u003Ctag\u003E-logs_mask_failed"
+            ],
+            "source": "sha256:c708ba9777f75ec7b8d70ddf85bb2a67967138cf59c5c1b5345ef52fc694ecbb (1760 chars)"
+          },
+          "\u003Ctag\u003E-logs_restamp": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_parse"
+            ],
+            "source": "sha256:6dde30dc92150ca9916534abe8618ff81a86d195330e77749b9892f5ce0be122 (427 chars)",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_route": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_restamp"
+            ],
+            "source": "sha256:ef1129ec748129e6f52bf805a20739ebd644a7f32eb897b906d0eb5af6644d15 (220 chars)",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_guard": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_route"
+            ],
+            "source": "sha256:4006b584c8ebc4c99541c42dc575b59dbea5948ad2493cac788cf5654d36bace (5416 chars)"
+          },
+          "\u003Ctag\u003E-logs_class": {
+            "type": "route",
+            "inputs": [
+              "\u003Ctag\u003E-logs_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \u0022long\u0022",
+              "short": "%hsm_class == \u0022short\u0022"
+            },
+            "rerouteUnmatched": false
+          },
+          "\u003Ctag\u003E-logs_ctr_mask": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-container-api-out-8ea92975-out",
+              "\u003Ctag\u003E-stamp-container-db-out-9bc9acff",
+              "\u003Ctag\u003E-stamp-container-worker-audit-7684d638"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "\u003Ctag\u003E-logs_ctr_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_ctr_parse": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_mask",
+              "\u003Ctag\u003E-logs_ctr_mask_failed"
+            ],
+            "source": "sha256:c708ba9777f75ec7b8d70ddf85bb2a67967138cf59c5c1b5345ef52fc694ecbb (1760 chars)"
+          },
+          "\u003Ctag\u003E-logs_ctr_restamp": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_parse"
+            ],
+            "source": "sha256:6dde30dc92150ca9916534abe8618ff81a86d195330e77749b9892f5ce0be122 (427 chars)",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_ctr_route": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_restamp"
+            ],
+            "source": "sha256:ef1129ec748129e6f52bf805a20739ebd644a7f32eb897b906d0eb5af6644d15 (220 chars)",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-logs_ctr_guard": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_route"
+            ],
+            "source": "sha256:4006b584c8ebc4c99541c42dc575b59dbea5948ad2493cac788cf5654d36bace (5416 chars)"
+          },
+          "\u003Ctag\u003E-logs_ctr_class": {
+            "type": "route",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \u0022long\u0022",
+              "short": "%hsm_class == \u0022short\u0022"
+            },
+            "rerouteUnmatched": false
+          }
+        },
+        "sinks": {
+          "\u003Ctag\u003E-store-long": {
+            "type": "http",
+            "inputs": [
+              "\u003Ctag\u003E-logs_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.\u003Ctag\u003E.long_user]",
+              "password": "SECRET[store.\u003Ctag\u003E.long_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          },
+          "\u003Ctag\u003E-store-short": {
+            "type": "http",
+            "inputs": [
+              "\u003Ctag\u003E-logs_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.\u003Ctag\u003E.short_user]",
+              "password": "SECRET[store.\u003Ctag\u003E.short_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          },
+          "\u003Ctag\u003E-store-long-containers": {
+            "type": "http",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.\u003Ctag\u003E.long_user]",
+              "password": "SECRET[store.\u003Ctag\u003E.long_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "disk"
+          },
+          "\u003Ctag\u003E-store-short-containers": {
+            "type": "http",
+            "inputs": [
+              "\u003Ctag\u003E-logs_ctr_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.\u003Ctag\u003E.short_user]",
+              "password": "SECRET[store.\u003Ctag\u003E.short_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "disk"
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-container-api-out-8ea92975.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-container-api-out-8ea92975": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-api"
+            ],
+            "startPattern": "^\\d{4}-",
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-api",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-container-api-out-8ea92975": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-container-api-out-8ea92975"
+            ],
+            "source": "sha256:32f7e71c22a7dbeb628efb2c7ff5325aff9be75245fceaa29f233095f8a165b7 (230 chars)"
+          },
+          "\u003Ctag\u003E-p-container-api-out-8ea92975-mask": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-stamp-container-api-out-8ea92975"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "\u003Ctag\u003E-p-container-api-out-8ea92975-mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-container-api-out-8ea92975-mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-p-container-api-out-8ea92975-parse": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-container-api-out-8ea92975-mask"
+            ],
+            "source": "parsed = object!(parse_json!(string!(.message)))\n. = merge!(., parsed)\n.parsed_by = \u0022api-json\u0022"
+          },
+          "\u003Ctag\u003E-p-container-api-out-8ea92975-out": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-container-api-out-8ea92975-parse",
+              "\u003Ctag\u003E-p-container-api-out-8ea92975-mask_failed"
+            ],
+            "source": "sha256:acc2843267992ee6cf436d5e4544678cc591f962c604e1f901a467b0f2fe483d (266 chars)",
+            "dropOnAbort": false
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-container-db-out-9bc9acff.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-container-db-out-9bc9acff": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-db"
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-db",
+                  "prefix": false,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-container-db-out-9bc9acff": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-container-db-out-9bc9acff"
+            ],
+            "source": "sha256:6c929706284f5e155189da2d10f349915a777e563c04a2d6874264a8ca3b47ca (228 chars)"
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-container-worker-audit-7684d638.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-container-worker-audit-7684d638": {
+            "type": "docker_logs",
+            "includeContainers": [
+              "shop-worker-"
+            ],
+            "module": {
+              "product": "\u003Cproduct-id\u003E",
+              "containers": [
+                {
+                  "name": "shop-worker-",
+                  "prefix": true,
+                  "enteredAt": "<time>"
+                }
+              ]
+            }
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-container-worker-audit-7684d638": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-container-worker-audit-7684d638"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022audit\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-module-api-errors-d8e8a20f.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-module-api-errors-d8e8a20f": {
+            "type": "file",
+            "include": [
+              "/srv/shop/api/logs/errors/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-module-api-errors-d8e8a20f": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-module-api-errors-d8e8a20f"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022api\u0022\n.kind = \u0022errors\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-module-api-info-f6a5a211.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-module-api-info-f6a5a211": {
+            "type": "file",
+            "include": [
+              "/srv/shop/api/logs/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "startPattern": "^\\d{4}-"
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-module-api-info-f6a5a211": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-module-api-info-f6a5a211"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022api\u0022\n.kind = \u0022info\u0022\n"
+          },
+          "\u003Ctag\u003E-p-module-api-info-f6a5a211-mask": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-stamp-module-api-info-f6a5a211"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "\u003Ctag\u003E-p-module-api-info-f6a5a211-mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-module-api-info-f6a5a211-mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "\u003Ctag\u003E-p-module-api-info-f6a5a211-parse": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-module-api-info-f6a5a211-mask"
+            ],
+            "source": "parsed = object!(parse_json!(string!(.message)))\n. = merge!(., parsed)\n.parsed_by = \u0022api-json\u0022"
+          },
+          "\u003Ctag\u003E-p-module-api-info-f6a5a211-out": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-p-module-api-info-f6a5a211-parse",
+              "\u003Ctag\u003E-p-module-api-info-f6a5a211-mask_failed"
+            ],
+            "source": "sha256:5dc5abb49fbcdeb08a2e2628c8be535ffa4f8a44abdc25cdef258c10baf8dae9 (267 chars)",
+            "dropOnAbort": false
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-module-worker-host-1-audit-a6c7acdc.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-module-worker-host-1-audit-a6c7acdc": {
+            "type": "file",
+            "include": [
+              "/srv/shop/worker/logs/audit/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "host": "host-1"
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-module-worker-host-1-audit-a6c7acdc": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-module-worker-host-1-audit-a6c7acdc"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022audit\u0022\n"
+          }
+        }
+      }
+    },
+    {
+      "name": "\u003Ctag\u003E-source-module-worker-host-1-main-bc45823b.json",
+      "spec": {
+        "sources": {
+          "\u003Ctag\u003E-src-module-worker-host-1-main-bc45823b": {
+            "type": "file",
+            "include": [
+              "/srv/shop/worker/logs/*.log"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 5184000,
+            "deleteOutsideRoot": false,
+            "logFilesOnly": true,
+            "host": "host-1"
+          }
+        },
+        "transforms": {
+          "\u003Ctag\u003E-stamp-module-worker-host-1-main-bc45823b": {
+            "type": "remap",
+            "inputs": [
+              "\u003Ctag\u003E-src-module-worker-host-1-main-bc45823b"
+            ],
+            "source": ".product = \u0022\u003Cproduct\u003E\u0022\n.product_type = \u0022\u003Ctype\u003E\u0022\n.host = get_hostname() ?? (string(.host) ?? \u0022\u0022)\n.module = \u0022worker\u0022\n.kind = \u0022main\u0022\n"
+          }
+        }
+      }
+    }
+  ],
+  "secrets": [
+    "\u003Ctag\u003E.long_password",
+    "\u003Ctag\u003E.long_user",
+    "\u003Ctag\u003E.short_password",
+    "\u003Ctag\u003E.short_user"
+  ],
+  "knownSources": [
+    "\u003Ctag\u003E-src-containers",
+    "\u003Ctag\u003E-src-root"
+  ]
+}
+== Windows Own: Composed 
+source convention:root Folder src-root source-root.json fromType=False skipped=
+source convention:containers Containers src-containers source-containers.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
+source module:api/info Folder src-module-api-info-f6a5a211 source-module-api-info-f6a5a211.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:api/errors Folder src-module-api-errors-d8e8a20f source-module-api-errors-d8e8a20f.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:worker@host-1/main Folder src-module-worker-host-1-main-bc45823b source-module-worker-host-1-main-bc45823b.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:worker@host-1/audit Folder src-module-worker-host-1-audit-a6c7acdc source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=A Linux folder: read by Linux agents.
+{
+  "files": [
+    {
+      "name": "pipeline.json",
+      "spec": {
+        "transforms": {
+          "logs_mask": {
+            "type": "remap",
+            "inputs": [
+              "stamp-root"
+            ],
+            "source": "sha256:5e285d9b90a5b2074b46efc1466f4a4fe07e509050f9c93825d1e7adffd32a40 (3419 chars)",
+            "dropOnError": true,
+            "rerouteDropped": true
+          },
+          "logs_mask_failed": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask.dropped"
+            ],
+            "source": "%hsm_stamp = {\u0022host\u0022: .host, \u0022kind\u0022: .kind, \u0022module\u0022: .module, \u0022product\u0022: .product, \u0022product_type\u0022: .product_type}\n.message = \u0022[masking failed]\u0022\n.hsm_masking_failed = true\n",
+            "dropOnAbort": false
+          },
+          "logs_parse": {
+            "type": "remap",
+            "inputs": [
+              "logs_mask",
+              "logs_mask_failed"
+            ],
+            "source": "sha256:c708ba9777f75ec7b8d70ddf85bb2a67967138cf59c5c1b5345ef52fc694ecbb (1760 chars)"
+          },
+          "logs_restamp": {
+            "type": "remap",
+            "inputs": [
+              "logs_parse"
+            ],
+            "source": "sha256:6dde30dc92150ca9916534abe8618ff81a86d195330e77749b9892f5ce0be122 (427 chars)",
+            "dropOnAbort": false
+          },
+          "logs_route": {
+            "type": "remap",
+            "inputs": [
+              "logs_restamp"
+            ],
+            "source": "sha256:ef1129ec748129e6f52bf805a20739ebd644a7f32eb897b906d0eb5af6644d15 (220 chars)",
+            "dropOnAbort": false
+          },
+          "logs_guard": {
+            "type": "remap",
+            "inputs": [
+              "logs_route"
+            ],
+            "source": "sha256:4006b584c8ebc4c99541c42dc575b59dbea5948ad2493cac788cf5654d36bace (5416 chars)"
+          },
+          "logs_class": {
+            "type": "route",
+            "inputs": [
+              "logs_guard"
+            ],
+            "route": {
+              "long": "%hsm_class == \u0022long\u0022",
+              "short": "%hsm_class == \u0022short\u0022"
+            },
+            "rerouteUnmatched": false
+          }
+        },
+        "sinks": {
+          "store-long": {
+            "type": "http",
+            "inputs": [
+              "logs_class.long"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.long_user]",
+              "password": "SECRET[store.long_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          },
+          "store-short": {
+            "type": "http",
+            "inputs": [
+              "logs_class.short"
+            ],
+            "uri": "https://logs.example.com/insert/jsonline?_stream_fields=product,host,module,kind\u0026_msg_field=message\u0026_time_field=timestamp",
+            "auth": {
+              "strategy": "basic",
+              "user": "SECRET[store.short_user]",
+              "password": "SECRET[store.short_password]"
+            },
+            "headers": {
+              "AccountID": "0",
+              "ProjectID": "0"
+            },
+            "compression": "zstd",
+            "buffer": "memory"
+          }
+        }
+      }
+    },
+    {
+      "name": "source-root.json",
+      "spec": {
+        "sources": {
+          "src-root": {
+            "type": "file",
+            "root": "convention",
+            "include": [
+              "*\\*\\*"
+            ],
+            "exclude": [],
+            "maxLineBytes": 4194304,
+            "retentionSecs": 31536000,
+            "deleteOutsideRoot": false
+          }
+        },
+        "transforms": {
+          "stamp-root": {
+            "type": "remap",
+            "inputs": [
+              "src-root"
+            ],
+            "source": "sha256:ae6b5c9048f834aabce65a50678e268aee34c253f0d02a37cc67b89ca2cafb43 (284 chars)"
+          }
+        }
+      }
+    }
+  ],
+  "secrets": [
+    "long_password",
+    "long_user",
+    "short_password",
+    "short_user"
+  ],
+  "knownSources": [
+    "src-containers",
+    "src-module-api-errors-d8e8a20f",
+    "src-module-api-info-f6a5a211",
+    "src-module-worker-host-1-audit-a6c7acdc",
+    "src-module-worker-host-1-main-bc45823b"
+  ]
+}
+== Windows Additional: NothingToSend No log source of the product can be read by a Windows agent. The conventional log folder (/var/log/hsm, on Windows %ProgramData%\HSM\logs) holds the logs of every product of a host: an agent of another product reads it for this one only when it is listed among this product's sources.
+source convention:root Folder <tag>-src-root <tag>-source-root.json fromType=False skipped=The conventional log folder (/var/log/hsm, on Windows %ProgramData%\HSM\logs) holds the logs of every product of a host: an agent of another product reads it for this one only when it is listed among this product's sources.
+source convention:containers Containers <tag>-src-containers <tag>-source-containers.json fromType=False skipped=Containers: read by Linux agents; there are no containers on Windows agents.
+source module:api/info Folder <tag>-src-module-api-info-f6a5a211 <tag>-source-module-api-info-f6a5a211.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:api/errors Folder <tag>-src-module-api-errors-d8e8a20f <tag>-source-module-api-errors-d8e8a20f.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:worker@host-1/main Folder <tag>-src-module-worker-host-1-main-bc45823b <tag>-source-module-worker-host-1-main-bc45823b.json fromType=False skipped=A Linux folder: read by Linux agents.
+source module:worker@host-1/audit Folder <tag>-src-module-worker-host-1-audit-a6c7acdc <tag>-source-module-worker-host-1-audit-a6c7acdc.json fromType=False skipped=A Linux folder: read by Linux agents.

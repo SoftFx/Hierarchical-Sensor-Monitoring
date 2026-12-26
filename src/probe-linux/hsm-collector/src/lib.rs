@@ -26,7 +26,9 @@ pub use alert::{
     instant_hourly_schedule_anchor, Alert, AlertBuilder, AlertCombination, AlertDestination,
     AlertIcon, AlertKind, AlertOperation, AlertProperty, AlertRepeat, AlertTarget,
 };
-pub use collector::{Collector, DefaultSensor, NetworkCounter, LINUX_METRIC_SOURCES_AVAILABLE};
+pub use collector::{
+    Collector, DefaultSensor, NetworkCounter, ServerAnswer, LINUX_METRIC_SOURCES_AVAILABLE,
+};
 pub use error::{Error, Result};
 pub use options::{
     CollectorOptions, CollectorStatus, EnumOption, LogLevel, SensorOptions, SensorStatus,

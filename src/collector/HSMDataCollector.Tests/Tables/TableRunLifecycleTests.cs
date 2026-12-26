@@ -376,6 +376,10 @@ namespace HSMDataCollector.Tests.Tables
 
             using (var collector = new DataCollector(Options(sender)))
             {
+                // The second Start below is refused while a queue's loop still runs, and the rollback waits 1 s at most for
+                // it: not enough on a busy machine. Here it waits until the loops have ended.
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
+
                 collector.CreateTableSensor("t", Quotes());
 
                 var pipeline = collector.TablePipeline;

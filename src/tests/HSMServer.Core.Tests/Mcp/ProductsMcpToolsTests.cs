@@ -82,6 +82,7 @@ namespace HSMServer.Core.Tests.Mcp
         public async System.Threading.Tasks.Task CreateProduct_DuplicateName_IsToolErrorWithTheFieldKey()
         {
             _cache.Setup(c => c.GetProductByName("Alpha")).Returns(BuildProduct("Alpha", Guid.NewGuid()));
+            _cache.Setup(c => c.GetNameHolder("Alpha")).Returns(Guid.NewGuid());
 
             var error = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(
                 async () => await CreateTools().CreateProductAsync("Alpha"));

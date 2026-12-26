@@ -11,12 +11,19 @@ namespace HSMServer.Mcp
     // HsmMcpServerRegistrationTests).
     public static class HsmMcpServiceCollectionExtensions
     {
+        public const string McpLogCategory = "ModelContextProtocol";
+
         public static IServiceCollection AddHsmMcpServer(this IServiceCollection services)
         {
             // The tools resolve the caller through the ambient HTTP context
             // (McpToolContext), which holds only while every tools/call executes
             // INLINE within its POST — see the stateless pin below.
             services.AddHttpContextAccessor();
+
+            // The SDK writes whole JSON-RPC messages (tool arguments and results, #2043)
+            // through its "...Sensitive" log variants whenever its logger is enabled at Trace. Its loggers are floored at
+            // Information, below the filters, so no configuration turns them back on (McpLogFloor).
+            services.AddMcpLogFloor(McpLogCategory);
 
             return services.AddMcpServer(options =>
                 {
@@ -51,6 +58,7 @@ namespace HSMServer.Mcp
                 .WithTools<SensorMoveMcpTools>()
                 .WithTools<LargeFilesMcpTools>()
                 .WithTools<TelegramBotMcpTools>()
+                .WithTools<ProductLogsMcpTools>()
                 .Services;
         }
     }

@@ -495,12 +495,20 @@ namespace HSMDataCollector.Tests.Transport
         // until the value was given back and the loop's frame reached the server, or, when the value is not given back
         // then (it waits for the loop's stop), for a while. The server stores that frame and holds its ack, so the stop's
         // cancellation always finds the send in flight.
+        // A Dispose waits for each queue's loop 1 s at most and drains on a budget of 1 s, both by the clock: a file queue whose
+        // loop was given up is not drained, and a spent budget discards it (the same Expected 1, Actual 0 on a starved CI
+        // runner). The test holds both, as the drain tests above do (#2128).
         [Fact]
         public void A_routed_value_given_back_at_a_stop_is_sent_by_the_drain_only_and_never_by_the_live_file_loop()
         {
             using (var server = new ScriptedSessionServer { MaxFrameBytes = 65536 })
             {
                 var collector = new DataCollector(Unhurried(OptionsFor(server)));
+
+                var disposedInTime = false;
+
+                collector.StopDrainBudgetForTests = _ => new CancellationTokenSource();
+                collector.QueueLoopStopWaitForTests = _ => System.Threading.Timeout.InfiniteTimeSpan;
 
                 try
                 {
@@ -530,9 +538,10 @@ namespace HSMDataCollector.Tests.Transport
                 }
                 finally
                 {
-                    collector.Dispose();
+                    disposedInTime = Task.Run(() => collector.Dispose()).Wait(Patience);
                 }
 
+                Assert.True(disposedInTime);
                 Assert.Equal(1, ListFramesWithTheValue(server));
                 Assert.Equal(0, server.Files.BeginCount("report.txt"));
             }

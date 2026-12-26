@@ -12,7 +12,9 @@
 
 namespace hsm::agent
 {
-    /// Appends timestamped lines to a log file, rolling to `<path>.1` when it exceeds `max_bytes`.
+    /// Appends timestamped lines to a log file, rolling to `<name>.1<ext>` (`hsm-agent.1.log`) when it
+    /// exceeds `max_bytes`: a name a module's folder is read for (`.log`), so the lines written while the
+    /// agent's Vector was stopped are still read after a roll. One rolled file is kept.
     /// Safe to call `Write` from any thread (the collector logs on its scheduler thread).
     class FileLogger
     {

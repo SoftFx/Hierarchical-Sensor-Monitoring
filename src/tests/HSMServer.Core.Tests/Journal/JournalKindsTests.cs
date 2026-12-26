@@ -15,7 +15,7 @@ namespace HSMServer.Core.Tests.Journal
             Assert.Equal(
                 [
                     "sensorDataPolicies", "sensorTtlPolicies", "productTtlPolicies", "alertTemplate", "alertSchedule",
-                    "nodeSettings", "treeCrud", "folder", "chat", "serverSettings",
+                    "nodeSettings", "treeCrud", "folder", "chat", "serverSettings", "productLogs",
                 ],
                 JournalKinds.All);
         }

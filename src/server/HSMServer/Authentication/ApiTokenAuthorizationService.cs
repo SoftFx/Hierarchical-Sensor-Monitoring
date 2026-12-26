@@ -113,6 +113,13 @@ namespace HSMServer.Authentication
         // on unsafe methods): every transport gets the same decision from this one place.
         // Forbidden, never NotFound; recorded ONCE, as AuthorizationDenied.
         ApiTokenAuthorization AuthorizeServerSettingsWrite(ClaimsPrincipal principal);
+
+        // The token's current owner, for a surface that decides by the owner's rights as a
+        // whole rather than per target (the read gate of product logs, #2039): true only when
+        // the token is still live and its owner exists, re-checked now like every decision
+        // here. A read-only token resolves (it reads); its flag is the caller's to apply to
+        // writes, of which that surface has none. Records nothing: the caller decides.
+        bool TryResolveOwner(ClaimsPrincipal principal, out User owner);
     }
 
 
@@ -237,6 +244,15 @@ namespace HSMServer.Authentication
 
         public ApiTokenAuthorization AuthorizeServerSettingsWrite(ClaimsPrincipal principal) =>
             AuthorizeServerSettings(principal, write: true);
+
+        public bool TryResolveOwner(ClaimsPrincipal principal, out User owner)
+        {
+            if (TryResolveCaller(principal, out owner, out _))
+                return true;
+
+            owner = null;
+            return false;
+        }
 
         // The admin-only rule of the server settings in the token mirror's terms: the owner
         // is an admin and, for a write, the token is not read-only. The settings have no

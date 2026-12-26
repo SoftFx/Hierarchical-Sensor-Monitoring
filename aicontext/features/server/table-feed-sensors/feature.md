@@ -47,8 +47,10 @@ The server's own self-monitoring writes into its own product with its own access
 
 ```csharp
 Task<Dictionary<string, string>> AddServerValuesAsync(Guid productId, IReadOnlyList<ServerSensorValue> values, CancellationToken token = default);
-public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit Unit, string Initiator);
+public sealed record ServerSensorValue(SensorValueBase Value, string Description, Unit? Unit, string Initiator) { ServerSensorDefaults Defaults { get; init; } }
 ```
+
+`Defaults` (#2041; none for the table feed) apply only when the value creates its sensor: `DisableTtl` creates the inherited TTL policy switched off, `AlertTemplate` adds the default alert "status changed to Error" (destination from the parent, journaled as the server's, recognised as untouched by its owner info), `Baseline` is an Ok value at the start of the first window so the first Error value is a change. A sensor that exists is never changed by them.
 
 - **Not reachable from outside.** It is not a member of `ITreeValuesCache`, which the controllers, the management API and the collector session see. Its implementation, `ServerSensorValues`, is a small non-disposable adapter over the cache's internal `TreeValuesCache.AddServerValuesAsync`, registered in DI by `ApplicationServiceExtensions.AddTableFeedSensors` and given only to `TableFeedSensorsService`. (A non-disposable adapter, so that the container disposes the cache once: an interface registered as a factory returning the cache itself would be tracked and disposed a second time.)
 - **One decision per value, on the product's queue, for that exact path in that exact product** (`ServerSensorValuesRequest`):
@@ -104,7 +106,8 @@ Section `TableSensors` (`TableSensorsConfig`, validated at startup with an error
 | `src/server/HSMServer.Core/Cache/IServerSensorValues.cs` | The interface, `ServerSensorValue`, the `ServerSensorValues` adapter |
 | `src/server/HSMServer.Core/Cache/TreeValuesCache.ServerValues.cs` | The operation on the product's queue |
 | `src/server/HSMServer.Core/Cache/TreeValuesCache.cs` | Keyless nodes (`AddNonExistingProductsAndGetParentProduct`, `AddProduct`), the sensor's description and unit at creation (`TryAddSensorUnderLock`) |
-| `src/server/HSMServer/BackgroundServices/TableFeedSensorsService.cs` | Ticks, lanes, paths, descriptions, the 0-once state |
+| `src/server/HSMServer/BackgroundServices/TableFeedSensorsService.cs` | Ticks, paths, descriptions, the 0-once state |
+| `src/server/HSMServer.Core/Cache/ServerValueLanes.cs` | The bounded per-product lanes, shared with the sensors from logs (#2041): FIFO per product, the oldest batch dropped past the bound with one Error per stall, each batch's outcome (`ServerValuesOutcome`: not added per path, a failure, dropped) reported to its caller |
 | `src/server/HSMServer/Extensions/ApplicationServiceExtensions.cs` | `AddTableFeedSensors` |
 | `src/server/HSMServer/ServerConfiguration/Sections/TableSensorsConfig.cs` | The settings |
 

@@ -1,4 +1,4 @@
-// _wgetenv is the simplest portable way to read %ProgramData%; the _s variant adds nothing here.
+// _wgetenv is the simplest portable way to read %ProgramFiles%; the _s variant adds nothing here.
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -18,13 +18,38 @@
 #endif
 #include <windows.h>
 
+#include <knownfolders.h>
+#include <shlobj.h>
+
 namespace hsm::agent
 {
+    namespace
+    {
+        std::wstring& ProgramDataOverride()
+        {
+            static std::wstring dir;
+            return dir;
+        }
+    } // namespace
+
+    void OverrideProgramDataDirForTests(const std::wstring& dir) { ProgramDataOverride() = dir; }
+
+    std::wstring ProgramDataDir()
+    {
+        if (!ProgramDataOverride().empty())
+            return ProgramDataOverride();
+        PWSTR known = nullptr;
+        std::wstring base = L"C:\\ProgramData";
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &known)) && known != nullptr &&
+            known[0] != L'\0')
+            base = known;
+        CoTaskMemFree(known);
+        return base;
+    }
+
     std::wstring ProgramDataAgentDir()
     {
-        const wchar_t* program_data = _wgetenv(L"ProgramData");
-        std::wstring base = (program_data != nullptr && program_data[0] != L'\0') ? program_data : L"C:\\ProgramData";
-        return base + L"\\HSM Agent";
+        return ProgramDataDir() + L"\\HSM Agent";
     }
 
     std::wstring DefaultConfigPath()
@@ -32,9 +57,14 @@ namespace hsm::agent
         return ProgramDataAgentDir() + L"\\config.json";
     }
 
+    std::wstring LogDir()
+    {
+        return ProgramDataAgentDir() + L"\\logs";
+    }
+
     std::wstring LogFilePath()
     {
-        return ProgramDataAgentDir() + L"\\logs\\hsm-agent.log";
+        return LogDir() + L"\\hsm-agent.log";
     }
 
     bool EnsureDirectories(std::vector<std::string>* acl_errors)
@@ -45,9 +75,9 @@ namespace hsm::agent
         // Harden on every start, not only when creating: agents installed before #1279 already have a
         // data dir that inherits BUILTIN\Users read from %ProgramData%, and this is what repairs them —
         // the re-propagation tightens the existing config.json and log files in place.
-        const auto harden = [acl_errors](const std::wstring& path) {
+        const auto harden = [acl_errors](const std::wstring& path, VectorAccess vector) {
             std::string error;
-            if (!ApplyAgentDirectoryDacl(path, error) && acl_errors != nullptr)
+            if (!ApplyAgentDirectoryDacl(path, error, vector) && acl_errors != nullptr)
                 acl_errors->push_back(error);
         };
 
@@ -59,18 +89,20 @@ namespace hsm::agent
         const DWORD dir_attributes = GetFileAttributesW(dir.c_str());
         if (dir_attributes != INVALID_FILE_ATTRIBUTES && (dir_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
-            harden(dir);
+            harden(dir, VectorAccess::PassThrough);
             return true;
         }
 
         // Create logs\ before hardening: once the data dir is hardened, a non-elevated console run could
         // no longer create it.
         CreateDirectoryW(logs.c_str(), nullptr);
-        harden(dir);
+        harden(dir, VectorAccess::PassThrough);
         // logs\ gets the same protected DACL (decision documented in aicontext/features/agent): the
         // log never holds the access key but does carry host / process / service names, and a
         // protected DACL of its own keeps it closed even if the parent's ACL is later loosened by hand.
-        harden(logs);
+        // The agent's Vector reads it (and passes through the data dir, which it cannot list or read):
+        // the agent's own log is shipped like any module's.
+        harden(logs, VectorAccess::Read);
 
         return GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES;
     }

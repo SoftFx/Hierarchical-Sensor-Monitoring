@@ -41,6 +41,12 @@ namespace HSMServer.Helpers
             return user.IsAdmin;
         }
 
+        // The product logs administration page (#2043): its actions are admin-only, and so is the service behind them.
+        public static bool IsProductLogsPageAllowed(User user)
+        {
+            return user.IsAdmin;
+        }
+
         public static bool IsChatsPageAllowed(User user)
         {
             return user.IsAdmin;

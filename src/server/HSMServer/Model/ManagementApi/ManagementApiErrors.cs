@@ -68,6 +68,14 @@ namespace HSMServer.Model.ManagementApi
                 StatusCode = StatusCodes.Status404NotFound,
             };
 
+        // A 404 that names what is missing. Only for a part of a resource the caller already sees and may change (a row of
+        // a product an administrator administers, #2118), never for an unknown or invisible id: those keep the single body.
+        public static ObjectResult NotFound(string message) =>
+            new(new ManagementApiErrorDto { Error = NotFoundCode, Message = message ?? NotFoundMessage })
+            {
+                StatusCode = StatusCodes.Status404NotFound,
+            };
+
         public static ObjectResult Forbidden(string message) =>
             new(new ManagementApiErrorDto { Error = ForbiddenCode, Message = message })
             {

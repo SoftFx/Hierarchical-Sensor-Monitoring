@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using HSMCommon.TaskResult;
 using HSMDatabase.AccessManager.DatabaseEntities;
+using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 
 
 namespace HSMDatabase.AccessManager
@@ -97,6 +98,32 @@ namespace HSMDatabase.AccessManager
         DumpPasswordRows ReadAllDumpPasswords();
         void PutDumpPasswords(ProductDumpPasswordsEntity entity);
         void RemoveDumpPasswords(Guid productId);
+
+        #endregion
+
+        #region Product logs
+
+        // The log model of product logs (#2037), in rows of its own (see ProductLogsEntities). A scan failure throws; a row
+        // that cannot be parsed is reported by its key and left as it is; the writes are synced and THROW on failure, so a
+        // change that did not land fails visibly.
+        ProductLogsRows<ProductLogsEntity> ReadAllProductLogs();
+        void PutProductLogs(ProductLogsEntity entity);
+        void RemoveProductLogs(Guid productId);
+
+        ProductLogsRows<LogProductTypeEntity> ReadAllLogProductTypes();
+        void PutLogProductType(LogProductTypeEntity entity);
+        void RemoveLogProductType(string name);
+
+        // Null when no row was ever written; throws when the row cannot be read.
+        LogSettingsEntity ReadLogSettings();
+        void PutLogSettings(LogSettingsEntity entity);
+
+        ProductLogsRows<FolderLogTenantEntity> ReadAllFolderLogTenants();
+        void PutFolderLogTenant(FolderLogTenantEntity entity);
+        void RemoveFolderLogTenant(Guid folderId);
+
+        LogSensorStateEntity ReadLogSensorState();
+        void PutLogSensorState(LogSensorStateEntity entity);
 
         #endregion
 

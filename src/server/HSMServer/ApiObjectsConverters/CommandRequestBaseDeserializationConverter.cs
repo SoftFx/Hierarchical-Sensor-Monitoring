@@ -32,6 +32,7 @@ namespace HSMServer.ApiObjectsConverters
                 return (Command)requestType switch
                 {
                     Command.AddOrUpdateSensor => JsonSerializer.Deserialize<AddOrUpdateSensorRequest>(ref reader, options),
+                    Command.LogFolder => JsonSerializer.Deserialize<LogFolderRequest>(ref reader, options),
                     _ => throw new JsonException(UnexpectedRequestTypeError),
                 };
             }

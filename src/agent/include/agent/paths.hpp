@@ -11,17 +11,30 @@ namespace hsm::agent
 {
     // --- Data / config paths (%ProgramData%) -------------------------------------------------------
 
+    /// The ProgramData known folder (`SHGetKnownFolderPath(FOLDERID_ProgramData)`), not the
+    /// `ProgramData` environment variable, which the environment of an elevated caller may redirect to
+    /// a folder a user controls. `C:\ProgramData` only if the shell cannot answer.
+    std::wstring ProgramDataDir();
+
+    /// Unit tests only: make `ProgramDataDir()` answer `dir` (empty: the known folder again), so the
+    /// tests drive the real directory code against a scratch folder.
+    void OverrideProgramDataDirForTests(const std::wstring& dir);
+
     /// `%ProgramData%\HSM Agent`.
     std::wstring ProgramDataAgentDir();
 
     /// `%ProgramData%\HSM Agent\config.json` — the default config location.
     std::wstring DefaultConfigPath();
 
+    /// `%ProgramData%\HSM Agent\logs`: the agent's own log, the folder it reports to the server.
+    std::wstring LogDir();
+
     /// `%ProgramData%\HSM Agent\logs\hsm-agent.log`.
     std::wstring LogFilePath();
 
     /// Create the agent data dir + its `logs` subdir if missing, and (re)apply the protected
-    /// SYSTEM + Administrators DACL to both (#1279, `ApplyAgentDirectoryDacl`). Runs on every start, so
+    /// SYSTEM + Administrators DACL to both (#1279, `ApplyAgentDirectoryDacl`), with the agent's Vector
+    /// reading `logs` and nothing else of them. Runs on every start, so
     /// an install made before #1279 (data dir inheriting `BUILTIN\Users` read from %ProgramData%) is
     /// tightened on its next service start without touching config.json's contents.
     ///

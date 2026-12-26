@@ -132,6 +132,14 @@
                                                         </a>
                                                     </li>
                                                 }
+                                                @if (UserRoleHelper.IsProductLogsPageAllowed((User)Context.User))
+                                                {
+                                                    <li>
+                                                        <a id="nav_link_ProductLogs" class="dropdown-item" href="@Url.Action(ViewConstants.IndexAction, ViewConstants.ProductLogsController)">
+                                                            <i class="fas fa-scroll me-2"></i>Product logs
+                                                        </a>
+                                                    </li>
+                                                }
                                                 <li>
                                                     <a class="dropdown-item" href="@Url.Action(ViewConstants.IndexAction, ViewConstants.JournalController)">
                                                         <i class="fas fa-history me-2"></i>Journal

@@ -28,6 +28,10 @@ public static class JournalKinds
     public const string Chat = "chat";
     public const string ServerSettings = "serverSettings";
 
+    // Journal-visible only: the log model of products (#2037) — log names, log sources, product types and their rules,
+    // the masking rules of all types, folder tenants.
+    public const string ProductLogs = "productLogs";
+
     public static readonly IReadOnlyList<string> Rollbackable =
     [
         SensorDataPolicies, SensorTtlPolicies, ProductTtlPolicies, AlertTemplate, AlertSchedule,
@@ -35,7 +39,7 @@ public static class JournalKinds
 
     public static readonly IReadOnlyList<string> All =
     [
-        .. Rollbackable, NodeSettings, TreeCrud, Folder, Chat, ServerSettings,
+        .. Rollbackable, NodeSettings, TreeCrud, Folder, Chat, ServerSettings, ProductLogs,
     ];
 
     public static bool IsRollbackable(string kind) => Rollbackable.Contains(kind);

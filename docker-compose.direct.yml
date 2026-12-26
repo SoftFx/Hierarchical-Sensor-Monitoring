@@ -10,6 +10,8 @@
 # ports of the old two-port scheme are no longer published: point every client at 443.
 # Health comes from the image itself (#1465), so `docker ps` shows starting/healthy/unhealthy here
 # too: see docker_scripts/HSMserver/Dockerfile.healthcheck.
+# Docker's json-file driver keeps a container's output unbounded by default; at most 3 files of 50 MB here,
+# as in docker-compose.yml. HSM's own logs are files under ./Logs, not this output.
 services:
   app:
     image: 'hsmonitoring/hierarchical_sensor_monitoring:latest'

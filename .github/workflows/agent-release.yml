@@ -5,8 +5,15 @@ name: HSM Agent release
 #   1. fails fast if the tag and the CMake version disagree (same guardrail family as the
 #      collector's registry publish, #1277),
 #   2. builds src/agent in Release with warnings-as-errors (statically linked, self-contained exe),
-#   3. runs the config-parser ctest suite + the real SCM service smoke (--install/--console/--uninstall),
-#   4. publishes the release with `hsm-agent.exe` + `hsm-agent.exe.sha256` as assets.
+#   3. runs the ctest suite, fetches the Vector pinned in src/vector/vector.pin (product logs, #2040)
+#      and runs the agent's fingerprint + checkpoint reader against that very vector.exe (ADR-0026
+#      point 13; tests/bundled_vector.rs of src/probe-linux/hsm-linux-probe-logs, with
+#      tests/windows_vector.rs and the library's elevated tests) + the real SCM service smokes (the
+#      agent's --install/--console/--uninstall; HsmVector's install/start/update/uninstall; Vector's
+#      account and folders; product logs end to end from a bundle),
+#   4. publishes the release with `hsm-agent.exe` + `hsm-agent.exe.sha256` and `hsm-agent-vector.zip`
+#      (the `vector\` folder the agent ships beside itself: vector.exe unmodified, its licences,
+#      NOTICE.txt) + `hsm-agent-vector.zip.sha256` as assets.
 #
 # Consumers reference the release by version instead of rebuilding the agent from source:
 # server-build.yml downloads the release pinned in src/server/HSMServer/agent-release.txt and stages
@@ -58,6 +65,24 @@ jobs:
         with:
           vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
 
+      # The pinned Vector: SHA-256 from src/vector/vector.pin, any other refused, `--version` checked.
+      - name: Fetch the pinned Vector
+        id: vector
+        shell: pwsh
+        run: |
+          $dir = (& src/agent/packaging/fetch-vector.ps1 "$env:RUNNER_TEMP/hsm-vector" | Select-Object -Last 1)
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      # The product logs library (#2040, part W2 step 5) is Rust, linked into hsm-agent.exe: the agent
+      # CMake runs `cargo build --locked --release --target x86_64-pc-windows-msvc` with a static CRT.
+      # A release builds it from a clean target folder (the build lane caches it, this one does not).
+      - name: Set up the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          rustc --version
+          cargo --version
+
       - name: Configure (Release, HTTP transport on)
         # x64-windows-static + static CRT are forced by src/agent/CMakeLists.txt, so the produced
         # hsm-agent.exe is a self-contained single binary. VCPKG_BINARY_SOURCES=clear for the same
@@ -73,8 +98,24 @@ jobs:
       - name: Build
         run: cmake --build build/agent --config Release --parallel
 
-      - name: Test (config parser)
+      - name: Test
         run: ctest --test-dir build/agent -C Release --output-on-failure
+
+      # A release whose Vector the agent does not understand is never published.
+      # Same step as agent-windows-build.yml: ADR-0026 point 13 (tests/bundled_vector.rs: the
+      # agent's fingerprint and checkpoint reader against the checkpoints that very vector.exe
+      # writes; fails, not skips, without HSM_VECTOR_BIN), tests/windows_vector.rs (the Windows
+      # golden taken by the restricted `vector validate`) and the library's elevated tests.
+      - name: Test the product logs library against the pinned vector.exe
+        working-directory: src/probe-linux
+        env:
+          HSM_VECTOR_BIN: ${{ steps.vector.outputs.dir }}/bin/vector.exe
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/agent/cargo
+        run: |
+          cargo test --locked -p hsm-linux-probe-logs --test bundled_vector --test windows_vector -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p hsm-linux-probe-logs --lib -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Release gate, not just CI hygiene: a binary that cannot register/survive/uninstall as a
       # service must not become a release other machines self-update onto.
@@ -145,6 +186,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--uninstall failed ($LASTEXITCODE)" }
           Write-Host "service install + console-resilience + uninstall smoke ok"
 
+      - name: Vector service smoke
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem -Recurse -Path build/agent -Filter hsm-agent.exe | Select-Object -First 1).FullName
+          & src/agent/tests/vector_service_smoke.ps1 -Exe $exe -Vector "${{ steps.vector.outputs.dir }}"
+
+      # Same as agent-windows-build.yml: Vector's account and the folders through the agent's own code.
+      - name: Product logs smoke (Vector's account and the folders)
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/build/agent/cargo
+        run: |
+          $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName
+          & src/agent/tests/product_logs_smoke.ps1 -Tool $tool -Vector "${{ steps.vector.outputs.dir }}"
+
+      # Same as agent-windows-build.yml, from a bundle laid out as the build lane stages it: what is
+      # released must install, ship and delete product logs end to end.
+      - name: Product logs end-to-end smoke
+        shell: pwsh
+        timeout-minutes: 40
+        run: |
+          $exe = (Get-ChildItem -Recurse -Path build/agent -Filter hsm-agent.exe | Select-Object -First 1).FullName
+          $tool = (Get-ChildItem -Recurse -Path build/agent -Filter hsm_agent_vector_smoke_tool.exe | Select-Object -First 1).FullName
+          $bundle = Join-Path $env:RUNNER_TEMP 'e2e-bundle'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $bundle 'hsm-agent.exe')
+          Copy-Item -LiteralPath "${{ steps.vector.outputs.dir }}" -Destination (Join-Path $bundle 'vector') -Recurse
+          Copy-Item -LiteralPath src/agent/config.template.json -Destination (Join-Path $bundle 'config.json')
+          Copy-Item -LiteralPath src/agent/packaging/install-hsmagent-service.cmd, src/agent/packaging/uninstall-hsmagent-service.cmd -Destination $bundle
+          & src/agent/tests/product_logs_e2e_smoke.ps1 -Bundle $bundle -SddlTool $tool
+
+      # hsm-agent-vector.zip holds one folder, vector\, which goes beside hsm-agent.exe in a bundle;
+      # the install script passes it to `hsm-agent.exe --install --vector-from`.
+      - name: Zip the shipped Vector
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging, vector-zip | Out-Null
+          Copy-Item -LiteralPath "${{ steps.vector.outputs.dir }}" -Destination vector-zip/vector -Recurse
+          Compress-Archive -Path vector-zip/vector -DestinationPath staging/hsm-agent-vector.zip
+
       - name: Stage release assets
         shell: bash
         run: |
@@ -155,7 +236,8 @@ jobs:
           cp "$exe" staging/hsm-agent.exe
           # Standard `sha256sum` format so consumers can `cut -d' ' -f1` or `sha256sum -c`.
           (cd staging && sha256sum hsm-agent.exe > hsm-agent.exe.sha256)
-          cat staging/hsm-agent.exe.sha256
+          (cd staging && sha256sum hsm-agent-vector.zip > hsm-agent-vector.zip.sha256)
+          cat staging/hsm-agent.exe.sha256 staging/hsm-agent-vector.zip.sha256
           ls -l staging
 
       # --latest=false: the repo's "Latest release" badge belongs to the server releases; an agent
@@ -168,12 +250,14 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#agent-v}"
           sha=$(cut -d' ' -f1 staging/hsm-agent.exe.sha256)
+          vector_sha=$(cut -d' ' -f1 staging/hsm-agent-vector.zip.sha256)
+          vector_version=$(grep -E '^VECTOR_VERSION=' src/vector/vector.pin | cut -d= -f2 | tr -d '\r')
           # Lane re-runs must not fail on "release already exists": a complete release is skipped, a
           # partial one (create succeeded, an asset upload didn't) is reported for manual deletion —
           # never silently kept, never auto-deleted.
           have=$(gh release view "$GITHUB_REF_NAME" --json assets -q '[.assets[].name] | sort | join(",")' 2>/dev/null || echo "__absent__")
-          if [ "$have" = "hsm-agent.exe,hsm-agent.exe.sha256" ]; then
-            echo "release $GITHUB_REF_NAME already exists with both assets (lane re-run) — skipping create"
+          if [ "$have" = "hsm-agent-vector.zip,hsm-agent-vector.zip.sha256,hsm-agent.exe,hsm-agent.exe.sha256" ]; then
+            echo "release $GITHUB_REF_NAME already exists with all assets (lane re-run) — skipping create"
             exit 0
           elif [ "$have" != "__absent__" ]; then
             echo "::error::release $GITHUB_REF_NAME exists but is incomplete (assets: '$have') — delete it (gh release delete $GITHUB_REF_NAME) and re-run"
@@ -182,10 +266,12 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             staging/hsm-agent.exe \
             staging/hsm-agent.exe.sha256 \
+            staging/hsm-agent-vector.zip \
+            staging/hsm-agent-vector.zip.sha256 \
             --verify-tag \
             --latest=false \
             --title "HSM Agent $version" \
-            --notes "$(printf 'HSM Agent %s — self-contained Windows service binary.\n\nSHA-256: %s\n\nConsumed by server-build.yml via src/server/HSMServer/agent-release.txt (see #1298). The exe is served byte-identical by the per-product download and the self-update channel.' "$version" "$sha")"
+            --notes "$(printf 'HSM Agent %s — self-contained Windows service binary.\n\nSHA-256: %s\n\nhsm-agent-vector.zip: the vector\\ folder the agent ships beside itself (Vector %s, MPL-2.0, unmodified; licences and NOTICE.txt inside), SHA-256: %s\n\nConsumed by server-build.yml via src/server/HSMServer/agent-release.txt (see #1298). The exe is served byte-identical by the per-product download and the self-update channel.' "$version" "$sha" "$vector_version" "$vector_sha")"
 
       # --latest=false above is not reliable: the bootstrap agent-v0.5.28 release grabbed the repo's
       # "Latest" badge despite it (observed 2026-07-21; GET /releases/latest returned the agent

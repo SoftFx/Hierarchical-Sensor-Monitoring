@@ -16,6 +16,7 @@ using System.Text;
 using HSMServer.Core.DataLayer;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Restore;
+using HSMServer.Core.TableOfChanges;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -39,6 +40,21 @@ namespace HSMServer.Controllers
         [HttpPost]
         public IActionResult SaveServerSettings(ServerSettingsViewModel settings)
         {
+            // The address is only shown and saved while the bundled store is on; a form without it keeps the stored one.
+            settings.ShowLogsAddress = new ServerSettingsViewModel(config).ShowLogsAddress;
+
+            string logsError = null;
+            var logsOrigin = settings.ShowLogsAddress ? LogsUiConfig.Origin(settings.LogsAddress, out logsError) : config.LogsUi.Address ?? string.Empty;
+
+            if (settings.ShowLogsAddress && logsError is not null)
+                ModelState.AddModelError(nameof(ServerSettingsViewModel.LogsAddress), logsError);
+            else
+            {
+                // The page shows what is stored (the origin, without a trailing slash), not what was typed.
+                settings.LogsAddress = logsOrigin;
+                ModelState.Remove(nameof(ServerSettingsViewModel.LogsAddress));
+            }
+
             if (ModelState.IsValid)
             {
                 string changes = BuildServerChangesText(config, settings, GetUserName());
@@ -53,7 +69,14 @@ namespace HSMServer.Controllers
                     config.ServerCertificate.Name = settings.CertificateName;
                     config.ServerCertificate.Key = settings.CertificateKey;
 
+                    var logsAddress = new JournalAppender.Change("VictoriaLogs address", config.LogsUi.Address ?? string.Empty, logsOrigin);
+                    config.LogsUi.Address = logsOrigin;
+
                     config.ResaveSettings();
+
+                    if (logsAddress.OldValue != logsAddress.NewValue)
+                        _journal.Write(LogsUiJournalEntityId, JournalKinds.ServerSettings, "Server settings update", "VictoriaLogs address",
+                            InitiatorInfo.AsUser(GetUserName()), [logsAddress]);
                 }
             }
 
@@ -283,9 +306,15 @@ namespace HSMServer.Controllers
             return Task.FromResult("ViewModel is invalid!");
         }
 
+        // A server setting is no tree node: the address journals under its own fixed id, as the bot settings do.
+        internal static readonly Guid LogsUiJournalEntityId = new("6B0E2C1A-7D4F-4C83-9E52-1F3A8B6D0C27");
+
         private static string BuildServerChangesText(IServerConfig config, ServerSettingsViewModel settings, string userName)
         {
             StringBuilder sb = new StringBuilder();
+
+            if ((config.LogsUi.Address ?? string.Empty) != settings.LogsAddress)
+                sb.AppendLine($"LogsUi.Address: {config.LogsUi.Address} -> {settings.LogsAddress}");
 
             if (config.Kestrel.Port != settings.Port)
                 sb.AppendLine($"Port: {config.Kestrel.Port} -> {settings.Port}");

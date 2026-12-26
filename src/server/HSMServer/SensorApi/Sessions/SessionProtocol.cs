@@ -37,6 +37,8 @@ namespace HSMServer.SensorApi.Sessions
 
         // Facts a collector states about itself on the upgrade request, for the registry.
         public const string AgentVersionHeader = "X-Agent-Version";
+        // linux or windows (missing: linux): the host log configuration the directives name.
+        public const string AgentPlatformHeader = HSMServer.Core.ProductLogs.Host.HostPlatforms.Header;
         public const string CollectorVersionHeader = "X-Collector-Version";
         public const string CollectorKindHeader = "X-Collector-Kind";
         // The collector's name, as on every Sensor API request.
