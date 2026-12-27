@@ -643,12 +643,12 @@
 .pl-v4 .pl-products td:first-child { overflow-wrap: anywhere; }
 .pl-v4 .pl-products .pl-col-template { width: 240px; }
 .pl-v4 .pl-products .pl-col-state { width: 260px; }
-.pl-v4 .pl-products .pl-col-errors { width: 100px; }
+.pl-v4 .pl-products .pl-col-errors { width: 100px; white-space: nowrap; }
 .pl-v4 .pl-products .pl-col-open { width: 270px; }
 @media (max-width: 1100px) {
-    .pl-v4 .pl-products .pl-col-template { width: 165px; }
+    .pl-v4 .pl-products .pl-col-template { width: 150px; }
     .pl-v4 .pl-products .pl-col-state { width: 135px; }
-    .pl-v4 .pl-products .pl-col-errors { width: 80px; }
+    .pl-v4 .pl-products .pl-col-errors { width: 96px; }
     .pl-v4 .pl-products .pl-col-open { width: 240px; }
 }
 .pl-v4 .muted { color: var(--bs-secondary-color); }
