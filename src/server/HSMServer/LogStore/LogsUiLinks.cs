@@ -25,6 +25,10 @@ namespace HSMServer.LogStore
     public sealed class LogsUiLinks
     {
         public const string RelativeLastHour = "last_1_hour";
+        public const string RelativeLastDay = "last_24_hours";
+
+        // The errors the product logs page counts and opens.
+        public static readonly TimeSpan ErrorsRange = TimeSpan.FromHours(24);
 
         // A sensor page opens the hour before the sensor's last update and a few minutes after it.
         public static readonly TimeSpan SensorBefore = TimeSpan.FromHours(1);
@@ -54,6 +58,11 @@ namespace HSMServer.LogStore
         public IReadOnlyList<LogsUiLink> ForSensor(Guid productId, DateTime lastUpdateUtc) =>
             Links(productId, lastUpdateUtc > DateTime.MinValue.Add(SensorBefore) ? lastUpdateUtc : null);
 
+        /// <summary>The errors of the last 24 hours in one class: of a module, or of the whole product (null).</summary>
+        public LogsUiLink ForErrors(Guid productId, string className, string module) =>
+            Links(productId, null, ErrorsRange, (module is null ? string.Empty : $" module:={LogsQlFilter.Quote(module)}") + $" {LogsQlFilter.Errors}")
+                .FirstOrDefault(l => l.Class == className);
+
 
         /// <summary>The address of vmui of a class, on HSM's own origin.</summary>
         public static string Build(string className, string query, LogTenant tenant, DateTime? endUtc, TimeSpan range)
@@ -67,13 +76,13 @@ namespace HSMServer.LogStore
 
             url.Append(endUtc is { } end
                 ? "&g0.end_input=" + Uri.EscapeDataString(VmuiTime(end)) + "&g0.relative_time=none"
-                : "&g0.relative_time=" + RelativeLastHour);
+                : "&g0.relative_time=" + (range == ErrorsRange ? RelativeLastDay : RelativeLastHour));
 
             return url.Append(CultureInfo.InvariantCulture, $"&accountID={tenant.AccountId}&projectID={tenant.ProjectId}").ToString();
         }
 
 
-        private IReadOnlyList<LogsUiLink> Links(Guid productId, DateTime? lastUpdateUtc)
+        private IReadOnlyList<LogsUiLink> Links(Guid productId, DateTime? lastUpdateUtc, TimeSpan? lastRange = null, string filter = null)
         {
             if (_options.Mode != LogStoreMode.Bundled || _model is null)
                 return [];
@@ -90,12 +99,12 @@ namespace HSMServer.LogStore
 
             var origin = HSMServer.ServerConfiguration.LogsUiConfig.Origin(_address?.Invoke(), out _);
             var end = lastUpdateUtc?.Add(SensorAfter);
-            var range = lastUpdateUtc is null ? TimeSpan.FromHours(1) : SensorBefore + SensorAfter;
+            var range = lastUpdateUtc is null ? lastRange ?? TimeSpan.FromHours(1) : SensorBefore + SensorAfter;
             var links = new List<LogsUiLink>();
 
             foreach (var className in _options.Classes)
                 if (_options.Find(className, tenant.AccountId, tenant.ProjectId) is { } target)
-                    links.Add(new LogsUiLink(className, origin + Build(className, LogsQlFilter.NameFilter(target.NameField, target.StreamFields, names), tenant, end, range)));
+                    links.Add(new LogsUiLink(className, origin + Build(className, LogsQlFilter.NameFilter(target.NameField, target.StreamFields, names) + filter, tenant, end, range)));
 
             return links;
         }

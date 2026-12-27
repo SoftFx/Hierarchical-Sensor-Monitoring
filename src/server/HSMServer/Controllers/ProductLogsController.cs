@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Model.ManagementApi;
@@ -60,6 +62,11 @@ namespace HSMServer.Controllers
 
         [HttpGet]
         public IActionResult Details(Guid productId, [FromServices] ProductLogsTemplatesService page) => page.GetDetails(productId, Access).ToActionResult();
+
+        // What the log store says (errors, last lines): asked for after the grid or Details is shown, never before.
+        [HttpGet]
+        public async Task<IActionResult> Activity(Guid? productId, [FromServices] ProductLogsTemplatesService page, CancellationToken token) =>
+            (await page.GetActivityAsync(productId, Access, token)).ToActionResult();
 
         [HttpGet]
         public IActionResult Template(string name, Guid? productId, [FromServices] ProductLogsTemplatesService page) => page.GetTemplate(name, productId, Access).ToActionResult();

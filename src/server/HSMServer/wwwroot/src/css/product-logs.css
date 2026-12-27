@@ -633,13 +633,22 @@
    place; below that the card scrolls sideways. */
 .pl-v4 .pl-products { overflow-x: auto; }
 .pl-v4 .pl-products table { min-width: 720px; }
+.pl-v4 .pl-products, .pl-v4 .pl-modules { font-size: 12px; }
+.pl-v4 .pl-products th, .pl-v4 .pl-modules th { padding: 7px 12px; }
+.pl-v4 .pl-products td, .pl-v4 .pl-modules td { padding: 6px 12px; }
+.pl-v4 .pl-modules .mono { font-size: 11px; }
+/* A number of errors: seen, but pale (owner, 2026-12-27). */
+.pl-v4 .pl-errors { display: inline-block; padding: 0 7px; border-radius: 4px; background: rgba(var(--bs-danger-rgb), .1); color: color-mix(in srgb, var(--bs-danger) 75%, var(--bs-body-color)); }
+.pl-v4 a.pl-errors { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
 .pl-v4 .pl-products td:first-child { overflow-wrap: anywhere; }
 .pl-v4 .pl-products .pl-col-template { width: 240px; }
-.pl-v4 .pl-products .pl-col-state { width: 300px; }
+.pl-v4 .pl-products .pl-col-state { width: 260px; }
+.pl-v4 .pl-products .pl-col-errors { width: 100px; }
 .pl-v4 .pl-products .pl-col-open { width: 270px; }
 @media (max-width: 1100px) {
-    .pl-v4 .pl-products .pl-col-template { width: 190px; }
-    .pl-v4 .pl-products .pl-col-state { width: 160px; }
+    .pl-v4 .pl-products .pl-col-template { width: 165px; }
+    .pl-v4 .pl-products .pl-col-state { width: 135px; }
+    .pl-v4 .pl-products .pl-col-errors { width: 80px; }
     .pl-v4 .pl-products .pl-col-open { width: 240px; }
 }
 .pl-v4 .muted { color: var(--bs-secondary-color); }

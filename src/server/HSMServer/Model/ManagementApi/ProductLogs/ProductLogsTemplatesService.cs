@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using HSMServer.Core.LogStore;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.TableOfChanges;
@@ -187,7 +188,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     /// only. A product without a template is shown with the own template it gets on first need ("&lt;product&gt; template"),
     /// which is made when it is chosen or written to.
     /// </summary>
-    public sealed partial class ProductLogsTemplatesService(ProductLogsService model, HostLogConfigurationService hosts, LogsUiLinks links)
+    public sealed partial class ProductLogsTemplatesService(ProductLogsService model, HostLogConfigurationService hosts, LogsUiLinks links,
+        LogStoreOptions options = null, ILogStoreClient store = null)
     {
         private const string Read = "read", Waiting = "waiting", Problem = "problem", None = "none";
 

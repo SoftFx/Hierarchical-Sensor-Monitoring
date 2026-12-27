@@ -28,6 +28,7 @@ namespace HSMServer.Core.LogSensors
         public const string Last = "last";
         public const string RuleFailed = "rule_failed";
         public const string MaskingFailed = "masking_failed";
+        public const string Errors = "errors";
 
         public const string Module = "module";
         public const string Kind = "kind";
@@ -46,6 +47,23 @@ namespace HSMServer.Core.LogSensors
             $"{TimeFilter(fromUtc, toUtc)} | stats by ({LogsQlFilter.Quote(nameField)}, {Module}, {Kind}) count() {Lines}, sum_len(_msg) {Bytes}, max(_time) {Last}, " +
             $"count() if ({LogVrlOptions.DefaultFailureField}:*) {RuleFailed}, count() if ({LogVrlOptions.DefaultMaskingFailedField}:true) {MaskingFailed}" +
             $" | limit {RowLimit + 1}";
+
+        // === What the product logs page shows (#2034): the last period up to now, by the store's clock ===
+
+        /// <summary>The errors (<see cref="LogsQlFilter.Errors"/>) per name.</summary>
+        public static string ErrorsOfNames(string nameField, TimeSpan period) =>
+            $"{Recent(period)} {LogsQlFilter.Errors} | stats by ({LogsQlFilter.Quote(nameField)}) count() {Errors} | limit {RowLimit + 1}";
+
+        /// <summary>The errors and the time of the last line per module.</summary>
+        public static string ErrorsAndLastOfModules(TimeSpan period) =>
+            $"{Recent(period)} | stats by ({Module}) count() if ({LogsQlFilter.Errors}) {Errors}, max(_time) {Last} | limit {RowLimit + 1}";
+
+        /// <summary>The time of the last line of each of the modules, however old.</summary>
+        public static string LastOfModules(IReadOnlyCollection<string> streamFields, IEnumerable<string> modules) =>
+            $"{LogsQlFilter.NameFilter(Module, streamFields, modules)} | stats by ({Module}) max(_time) {Last} | limit {RowLimit + 1}";
+
+        private static string Recent(TimeSpan period) => $"_time:{(long)period.TotalHours}h";
+
 
         /// <summary>
         /// The names of a tenant as scopes of at most <paramref name="maxFilterBytes"/> each (a name longer than that has
