@@ -106,6 +106,14 @@ rotation), removing only that target's archives:
   `src/server/HSMServer/Logging/LogArchiveRetention.cs`. The start log line
   names the value, its source and the targets.
 
+`Logs__Console=true` (environment only, off by default) also writes the general
+log to the container output, from Info up: one JSON object a line with `time`,
+`level`, `logger`, `message`, `exception` and `trace_id`, redacted like the
+files. It is for a log shipper that reads containers. The target `console` and
+its rule are in `nlog.config`; the files are written either way. Docker keeps
+this output, so the container needs a log size limit
+(`aicontext/architecture/docker.md`).
+
 NLog ages an archive by the calendar day of its creation time (on Linux,
 without a birth time, .NET reports the older of the change and modification
 times) and removes it when it is more than `RetentionDays` days old. A target
