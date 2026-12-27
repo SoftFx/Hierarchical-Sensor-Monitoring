@@ -99,6 +99,20 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.All(anyTime, q => Assert.StartsWith("{module in (\"never\",\"worker\")}", q));
         }
 
+        // Details lists a module only this product has, so its last line is asked for as well.
+        [Fact]
+        public async Task ASilentModuleOnlyTheProductReports_IsAskedForAtAnyTime()
+        {
+            var (product, _) = await WithLogsAsync("api");
+            Assert.Null(_model.ReportModuleFolder(product.Id, "host-a", "importer", "/srv/shop/importer", InitiatorInfo.AsUser("agent")));
+            _store.Answer = (target, query) => target.ClassName == "short" && !query.StartsWith("_time:24h")
+                ? Rows(Row(("module", "importer"), ("last", "2026-12-25T02:03:04Z"))) : Rows();
+
+            var answer = (await Page().GetActivityAsync(product.Id, Reader, default)).Value;
+
+            Assert.Equal(new DateTime(2026, 12, 25, 2, 3, 4, DateTimeKind.Utc), answer.Modules.Single(m => m.Module == "importer").LastLine);
+        }
+
         // Zero is said only when the store said it.
         [Fact]
         public async Task AStoreThatDoesNotAnswer_OrAnswersInPart_IsNotZero()

@@ -182,7 +182,7 @@ test.describe('Product logs page: products and templates', () => {
       const response = await route.fetch();
       const grid = await response.json();
       for (const p of grid.products)
-        p.logsUrl = p.productName === productName ? '/logs/short/select/vmui/#/?query=test' : null;
+        p.logsInUse = p.productName === productName;
       await route.fulfill({ response, json: grid });
     });
     await page.route('**/ProductLogs/Activity*', async route => {
@@ -218,6 +218,48 @@ test.describe('Product logs page: products and templates', () => {
     await expect(cell).toHaveText('\u2014');
     await expect(importer.locator('.pl-errors-cell')).toHaveText('\u2014');
     await expect(importer.locator('.pl-last-cell')).toHaveText('\u2014');
+  });
+
+  // A saved template reads the grid again quietly; that answer may come after the one the Products tab asked for later.
+  test('Errors stay when an older answer for the grid comes late', async ({ adminPage: page }) => {
+    let hold = false;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let late = 0;
+    let asked = 0;
+    await page.route('**/ProductLogs/Grid', async route => {
+      const response = await route.fetch();
+      const wait = hold;
+      hold = false;
+      if (wait)
+        await held;
+      await route.fulfill({ response });
+      if (wait)
+        late++;
+    });
+    await page.route('**/ProductLogs/Activity*', route => {
+      asked++;
+      return route.fulfill({ json: { available: true, modules: [], products: [{ productId, errors: 7, errorsUrl: '/logs/x' }] } });
+    });
+
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Edit template' }).click();
+    await page.locator('#plTree [data-pl-tree-source="importer/requests"]').click();
+    hold = true;
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => hold).toBe(false);
+
+    const before = asked;
+    await page.locator('#plTabProducts').click();
+    await expect.poll(() => asked).toBe(before + 1); // the rows of the tab's own answer are drawn
+    const count = productRow(page).locator('.pl-errors');
+    await expect(count).toHaveText('7');
+    await count.evaluate(node => node.setAttribute('data-first', 'yes'));
+
+    release();
+    await expect.poll(() => late).toBe(1);
+    await page.waitForTimeout(300);
+    await expect(count).toHaveAttribute('data-first', 'yes');
   });
 
   test('The products grid keeps the product name and the actions in a narrow window', async ({ adminPage: page }) => {

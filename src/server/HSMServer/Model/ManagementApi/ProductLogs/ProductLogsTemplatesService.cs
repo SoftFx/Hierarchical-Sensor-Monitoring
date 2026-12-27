@@ -40,6 +40,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // The address LogProductDetailsDto.LogsUrl gives; null when there is none.
         public string LogsUrl { get; init; }
+
+        // The product has errors to count: known, or not known while the store is away.
+        public bool LogsInUse { get; init; }
     }
 
 
@@ -214,6 +217,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     State = state,
                     Tone = tone,
                     LogsUrl = LogsUrlOf(p.ProductId),
+                    LogsInUse = view?.Model.HasLogs == true,
                 };
             }).ToList();
 
@@ -391,6 +395,14 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             var rows = ModulesOf(view, states, productHosts);
 
             return rows.Count > 0 && (states?.Hosts.Count ?? 0) == 0 && productHosts.Count == 0 ? ("No host ships its logs yet", None) : Summary(rows);
+        }
+
+        private IReadOnlyList<LogProductModuleDto> ModulesOf(ProductLogsView view)
+        {
+            var states = hosts?.GetStates(view.ProductId);
+            var type = model.GetProductType(view.Model.ProductType).Value;
+
+            return ModulesOf(view, states, states is null ? [] : hosts.GetProductHosts(states, ProductLogsService.WithTemplateFolders(view.Model, type).ModuleFolders));
         }
 
         // One row per module: its container, or each folder it is read in with the files there.

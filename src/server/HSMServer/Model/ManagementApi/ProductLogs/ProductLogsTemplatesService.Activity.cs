@@ -54,7 +54,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (!access.CanRead)
                 return ManagementReadResult<LogActivityDto>.Fail(ManagementReadOutcome.Forbidden);
 
-            if (productId is { } asked && !model.GetProduct(asked).Success)
+            var view = productId is { } asked ? model.GetProduct(asked).Value : null;
+
+            if (productId is not null && view is null)
                 return ManagementReadResult<LogActivityDto>.Fail(ManagementReadOutcome.NotFound);
 
             var unknown = ManagementReadResult<LogActivityDto>.Ok(new LogActivityDto());
@@ -67,7 +69,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
             try
             {
-                var answer = productId is { } id ? await ProductActivityAsync(id, limited.Token) : await GridActivityAsync(limited.Token);
+                var answer = view is not null ? await ProductActivityAsync(view, limited.Token) : await GridActivityAsync(limited.Token);
 
                 return answer is null ? unknown : ManagementReadResult<LogActivityDto>.Ok(answer);
             }
@@ -99,10 +101,12 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             return !answered ? null : new LogActivityDto { Available = true, Products = [.. counts.Select(c => ErrorsOf(c.Key, c.Value))] };
         }
 
-        private async Task<LogActivityDto> ProductActivityAsync(Guid productId, CancellationToken token)
+        private async Task<LogActivityDto> ProductActivityAsync(ProductLogsView view, CancellationToken token)
         {
-            var type = model.GetProductType(model.GetProduct(productId).Value.Model.ProductType).Value;
-            var expected = ProductLogsService.TemplateModules(type).Select(m => m.Name).ToList();
+            var productId = view.ProductId;
+
+            // The modules Details lists: the template's, and the ones only this product has.
+            var expected = ModulesOf(view).Select(m => m.Module).Distinct(StringComparer.Ordinal).ToList();
             var total = new ErrorCount();
             var modules = new Dictionary<string, ModuleActivity>(StringComparer.Ordinal);
 

@@ -13,6 +13,7 @@ interface ProductRow {
     state: string;
     tone: string;
     logsUrl: string | null;
+    logsInUse: boolean;
 }
 
 interface Grid {
@@ -173,21 +174,38 @@ export function initTemplatesPage(data: PageData): void {
 
             if (cell && known)
                 fillErrors(cell, known.errors, known.errorsUrl, row.productName);
-            else if (cell && !activity.available && row.logsUrl)
+            else if (cell && !activity.available && row.logsInUse)
                 fillUnknown(cell);
         }
     }
 
-    async function loadGrid(): Promise<void> {
+    // The grid is read by the tab and, quietly, after a template is saved: an answer asked for before the one shown is dropped.
+    let gridReads = 0;
+    let gridShown = 0;
+
+    async function readGrid(): Promise<ApiFail | null> {
+        const read = ++gridReads;
         const result = await get<Grid>('Grid');
 
         if (failed(result))
-            return report(result);
+            return result;
 
-        grid = result.data;
-        renderGrid();
-        renderTemplateChooser();
-        void loadGridErrors();
+        if (read > gridShown) {
+            gridShown = read;
+            grid = result.data;
+            renderGrid();
+            renderTemplateChooser();
+            void loadGridErrors(); // the cells are new and empty
+        }
+
+        return null;
+    }
+
+    async function loadGrid(): Promise<void> {
+        const failure = await readGrid();
+
+        if (failure)
+            report(failure);
     }
 
     // The templates a product may use: every template made, and its own when it is not made yet.
@@ -662,13 +680,7 @@ export function initTemplatesPage(data: PageData): void {
     }
 
     async function refreshGridQuietly(): Promise<void> {
-        const result = await get<Grid>('Grid');
-
-        if (!failed(result)) {
-            grid = result.data;
-            renderGrid();
-            renderTemplateChooser();
-        }
+        await readGrid();
     }
 
 
