@@ -172,6 +172,96 @@ test.describe('Product logs page: products and templates', () => {
     }
   });
 
+  // The errors of the last 24 hours and the last lines (#2034): the page is shown first, then filled with what the store says.
+  test('Errors and last lines: linked numbers, a plain zero, and a dash when the store does not answer', async ({ adminPage: page }) => {
+    const address = '/logs/short/select/vmui/#/?query=errors';
+    let available = true;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/ProductLogs/Grid', async route => {
+      const response = await route.fetch();
+      const grid = await response.json();
+      for (const p of grid.products)
+        p.logsInUse = p.productName === productName;
+      await route.fulfill({ response, json: grid });
+    });
+    await page.route('**/ProductLogs/Activity*', async route => {
+      await held;
+      const asked = new URL(route.request().url()).searchParams.get('productId');
+      await route.fulfill({ json: !available ? { available, products: [], modules: [] } : {
+        available,
+        products: [{ productId, errors: 1234, errorsUrl: address }],
+        modules: asked ? [{ module: 'importer', errors: 0, errorsUrl: null, lastLine: new Date(Date.now() - 5.5 * 60000).toISOString() }] : [],
+      } });
+    });
+
+    await page.goto('/ProductLogs');
+    const cell = productRow(page).locator('[data-pl-errors-of]');
+    await expect(productRow(page)).toBeVisible();
+    await expect(cell).toBeEmpty();
+    release();
+
+    const count = cell.getByRole('link');
+    await expect(count).toHaveText('1,234');
+    await expect(count).toHaveAttribute('href', address);
+    await expect(count).toHaveAttribute('target', '_blank');
+    await expect(page.locator('#plProductRows .pl-errors')).toHaveCount(1);
+
+    await openDetails(page);
+    const importer = detailsRow(page, 'importer');
+    await expect(importer.locator('.pl-errors-cell')).toHaveText('0');
+    await expect(importer.locator('.pl-errors-cell').getByRole('link')).toHaveCount(0);
+    await expect(importer.locator('.pl-last-cell')).toHaveText('5 min ago');
+
+    available = false;
+    await openDetails(page);
+    await expect(cell).toHaveText('\u2014');
+    await expect(importer.locator('.pl-errors-cell')).toHaveText('\u2014');
+    await expect(importer.locator('.pl-last-cell')).toHaveText('\u2014');
+  });
+
+  // A saved template reads the grid again quietly; that answer may come after the one the Products tab asked for later.
+  test('Errors stay when an older answer for the grid comes late', async ({ adminPage: page }) => {
+    let hold = false;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let late = 0;
+    let asked = 0;
+    await page.route('**/ProductLogs/Grid', async route => {
+      const response = await route.fetch();
+      const wait = hold;
+      hold = false;
+      if (wait)
+        await held;
+      await route.fulfill({ response });
+      if (wait)
+        late++;
+    });
+    await page.route('**/ProductLogs/Activity*', route => {
+      asked++;
+      return route.fulfill({ json: { available: true, modules: [], products: [{ productId, errors: 7, errorsUrl: '/logs/x' }] } });
+    });
+
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Edit template' }).click();
+    await page.locator('#plTree [data-pl-tree-source="importer/requests"]').click();
+    hold = true;
+    await page.locator('#plCard').getByRole('button', { name: 'Save' }).click();
+    await expect.poll(() => hold).toBe(false);
+
+    const before = asked;
+    await page.locator('#plTabProducts').click();
+    await expect.poll(() => asked).toBe(before + 1); // the rows of the tab's own answer are drawn
+    const count = productRow(page).locator('.pl-errors');
+    await expect(count).toHaveText('7');
+    await count.evaluate(node => node.setAttribute('data-first', 'yes'));
+
+    release();
+    await expect.poll(() => late).toBe(1);
+    await page.waitForTimeout(300);
+    await expect(count).toHaveAttribute('data-first', 'yes');
+  });
+
   test('The products grid keeps the product name and the actions in a narrow window', async ({ adminPage: page }) => {
     await page.setViewportSize({ width: 790, height: 900 });
     await page.goto('/ProductLogs');

@@ -13,6 +13,7 @@ interface ProductRow {
     state: string;
     tone: string;
     logsUrl: string | null;
+    logsInUse: boolean;
 }
 
 interface Grid {
@@ -28,6 +29,13 @@ interface Details {
         allow: { host: string; where: string; command: string }[] }[];
     hosts: { name: string; state: string; tone: string }[];
     logsUrl: string | null;
+}
+
+// What the log store says, asked for after the page is shown: errors of the last 24 hours, and a product's modules' last lines.
+interface Activity {
+    available: boolean;
+    products: { productId: string; errors: number; errorsUrl: string | null }[];
+    modules: { module: string; errors: number; errorsUrl: string | null; lastLine: string | null }[];
 }
 
 interface Source {
@@ -68,6 +76,26 @@ interface Selection {
     source: number;
 }
 
+// How long ago a time was, in one short word.
+function ago(time: string): string {
+    const minutes = Math.floor((Date.now() - new Date(time).getTime()) / 60000);
+
+    if (minutes < 1)
+        return 'just now';
+
+    if (minutes < 60)
+        return `${minutes} min ago`;
+
+    const hours = Math.floor(minutes / 60);
+
+    if (hours < 24)
+        return `${hours} h ago`;
+
+    const days = Math.floor(hours / 24);
+
+    return days === 1 ? '1 day ago' : `${days} days ago`;
+}
+
 export function initTemplatesPage(data: PageData): void {
     const error = byId('plError');
     let grid: Grid = { templates: [], products: [] };
@@ -100,15 +128,84 @@ export function initTemplatesPage(data: PageData): void {
 
     // === Products ===
 
-    async function loadGrid(): Promise<void> {
+    // The cell of a number of errors: a link to exactly these lines when HSM shows them.
+    function fillErrors(cell: HTMLElement, errors: number, url: string | null, of: string): void {
+        clear(cell);
+
+        if (errors === 0) {
+            cell.append(el('span', { className: 'muted', text: '0' }));
+            return;
+        }
+
+        const count = el('a', { className: 'pl-errors', text: errors.toLocaleString('en-US'),
+            attrs: { target: '_blank', rel: 'noopener', title: `Open the errors of ${of} of the last 24 hours` } });
+
+        if (setLogsAddress(count, url))
+            cell.append(count);
+        else
+            cell.append(el('span', { className: 'pl-errors', text: count.textContent ?? '' }));
+    }
+
+    // The store did not answer: not known, never shown as zero.
+    function fillUnknown(cell: HTMLElement): void {
+        clear(cell);
+        cell.append(el('span', { className: 'muted', text: '\u2014', attrs: { title: 'The log store did not answer' } }));
+    }
+
+    async function activityOf(productId?: string): Promise<Activity> {
+        const result = await get<Activity>('Activity', productId ? { productId } : {});
+
+        return failed(result) ? { available: false, products: [], modules: [] } : result.data;
+    }
+
+    // Each load is numbered, as the templates' below: a late answer never fills the rows of a later one.
+    let gridLoads = 0;
+
+    async function loadGridErrors(): Promise<void> {
+        const load = ++gridLoads;
+        const activity = await activityOf();
+
+        if (load !== gridLoads)
+            return;
+
+        for (const row of grid.products) {
+            const cell = byId('plProductRows').querySelector<HTMLElement>(`[data-pl-errors-of="${row.productId}"]`);
+            const known = activity.products.find(p => p.productId === row.productId);
+
+            if (cell && known)
+                fillErrors(cell, known.errors, known.errorsUrl, row.productName);
+            else if (cell && !activity.available && row.logsInUse)
+                fillUnknown(cell);
+        }
+    }
+
+    // The grid is read by the tab and, quietly, after a template is saved: an answer asked for before the one shown is dropped.
+    let gridReads = 0;
+    let gridShown = 0;
+
+    async function readGrid(): Promise<ApiFail | null> {
+        const read = ++gridReads;
         const result = await get<Grid>('Grid');
 
         if (failed(result))
-            return report(result);
+            return result;
 
-        grid = result.data;
-        renderGrid();
-        renderTemplateChooser();
+        if (read > gridShown) {
+            gridShown = read;
+            grid = result.data;
+            renderGrid();
+            renderTemplateChooser();
+            void loadGridErrors(); // the cells are new and empty
+        }
+
+        return null;
+    }
+
+    async function loadGrid(): Promise<void> {
+        const failure = await readGrid();
+
+        if (failure)
+            report(failure);
     }
 
     // The templates a product may use: every template made, and its own when it is not made yet.
@@ -141,6 +238,7 @@ export function initTemplatesPage(data: PageData): void {
                 el('td', { text: row.productName }),
                 el('td', {}, select),
                 el('td', { className: `pl-tone-${row.tone}`, text: row.state }),
+                el('td', { attrs: { 'data-pl-errors-of': row.productId } }),
                 el('td', { className: 'text-end' }, logs, details, edit)));
         }
     }
@@ -159,7 +257,10 @@ export function initTemplatesPage(data: PageData): void {
 
     const dialog = byId('plDetails');
 
+    let detailsLoads = 0;
+
     function closeDetails(): void {
+        detailsLoads++;
         show(dialog, false);
     }
 
@@ -171,6 +272,33 @@ export function initTemplatesPage(data: PageData): void {
         const at = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
 
         return el('span', { className: 'path mono' }, el('span', { className: 'root', text: path.slice(0, at + 1) }), el('span', { className: 'mask', text: path.slice(at + 1) }));
+    }
+
+    async function loadModuleActivity(details: Details): Promise<void> {
+        const load = ++detailsLoads;
+        const activity = await activityOf(details.productId);
+
+        if (load !== detailsLoads)
+            return;
+
+        for (const row of Array.from(byId('plDetailsRows').querySelectorAll<HTMLElement>('tr[data-pl-module]'))) {
+            const [errors, last] = [row.querySelector<HTMLElement>('.pl-errors-cell'), row.querySelector<HTMLElement>('.pl-last-cell')];
+            const known = activity.modules.find(m => m.module === row.getAttribute('data-pl-module'));
+
+            if (!errors || !last)
+                continue;
+
+            if (!activity.available) {
+                fillUnknown(errors);
+                fillUnknown(last);
+            } else {
+                fillErrors(errors, known?.errors ?? 0, known?.errorsUrl ?? null, known?.module ?? '');
+                clear(last);
+                last.append(known?.lastLine
+                    ? el('span', { text: ago(known.lastLine), attrs: { title: new Date(known.lastLine).toLocaleString() } })
+                    : el('span', { className: 'muted', text: 'No lines', attrs: { title: 'The log store holds no line of this module' } }));
+            }
+        }
     }
 
     async function openDetails(productId: string): Promise<void> {
@@ -202,13 +330,15 @@ export function initTemplatesPage(data: PageData): void {
                     ...m.allow.map(a => el('div', { className: 'small12 mt-2', attrs: { 'data-pl-allow': a.host } },
                         el('div', { text: `To allow it, run this once on ${a.host}, ${a.where}:` }),
                         el('code', { className: 'user-select-all', text: a.command })))),
+                el('td', { className: 'pl-errors-cell' }),
+                el('td', { className: 'pl-last-cell' }),
                 el('td', { className: `pl-tone-${m.tone}`, attrs: m.detail ? { title: m.detail } : {} },
                     el('div', { text: m.state }),
                     m.note ? el('div', { className: 'small12', text: m.note }) : null)));
         }
 
         if (details.modules.length === 0)
-            rows.append(el('tr', {}, el('td', { className: 'muted', text: 'Its template has no modules yet.', attrs: { colspan: '3' } })));
+            rows.append(el('tr', {}, el('td', { className: 'muted', text: 'Its template has no modules yet.', attrs: { colspan: '5' } })));
 
         setText(byId('plDetailsHosts'), 'Hosts: ' + (details.hosts.length === 0 ? 'none yet' : details.hosts.map(h => `${h.name} ${h.state}`).join(', ')));
 
@@ -227,6 +357,7 @@ export function initTemplatesPage(data: PageData): void {
         }
 
         show(dialog, true);
+        void loadModuleActivity(details);
     }
 
 
@@ -549,13 +680,7 @@ export function initTemplatesPage(data: PageData): void {
     }
 
     async function refreshGridQuietly(): Promise<void> {
-        const result = await get<Grid>('Grid');
-
-        if (!failed(result)) {
-            grid = result.data;
-            renderGrid();
-            renderTemplateChooser();
-        }
+        await readGrid();
     }
 
 

@@ -15,6 +15,13 @@ namespace HSMServer.Core.ProductLogs.LogsQl
     /// </summary>
     public static partial class LogsQlFilter
     {
+        /// <summary>
+        /// The lines that are errors: the level <c>error</c>, <c>critical</c> or <c>fatal</c>, in any case (a parsing rule of
+        /// a template may keep the application's own spelling). A warning is none.
+        /// </summary>
+        public const string Errors = "level:~\"(?i)^(error|critical|fatal)$\"";
+
+
         // A field name LogsQL takes unquoted inside a stream filter: no '.', '-' or leading digit.
         [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
         private static partial Regex PlainIdentifierRegex();
