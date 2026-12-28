@@ -401,7 +401,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             var rows = ModulesOf(view, states, productHosts);
 
             if (rows.Count == 0 && view.Model.ProductType is null)
-                return ("Not set up", None);
+                return (view.Model.CollectsLogs ? "Set up without a template" : "Not set up", None);
 
             return rows.Count > 0 && (states?.Hosts.Count ?? 0) == 0 && productHosts.Count == 0 ? ("No host ships its logs yet", None) : Summary(rows);
         }

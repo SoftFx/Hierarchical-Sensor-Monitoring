@@ -197,6 +197,7 @@ export function initTemplatesPage(data: PageData): void {
             grid = result.data;
             renderGrid();
             renderTemplateChooser();
+            dropStaleDraft();
             void loadGridErrors(); // the cells are new and empty
         }
 
@@ -376,6 +377,14 @@ export function initTemplatesPage(data: PageData): void {
         clear(chooser);
         chooser.append(...names.map(t => el('option', { text: t, attrs: { value: t } })));
         chooser.value = names.includes(current) ? current : names[0] ?? '';
+    }
+
+    // A template opened to be created cannot be made any more once its product has another one: that one is shown instead.
+    function dropStaleDraft(): void {
+        const owner = template?.notMade ? grid.products.find(p => p.productId === template!.productId) : undefined;
+
+        if (template?.notMade && !(owner?.templateNotMade && owner.template === template.name))
+            void loadTemplate(owner?.template ?? grid.templates[0] ?? '', undefined, owner?.productId);
     }
 
     chooser.addEventListener('change', () => void loadTemplate(chooser.value));

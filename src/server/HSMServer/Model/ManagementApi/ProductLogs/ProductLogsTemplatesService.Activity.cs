@@ -123,9 +123,11 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             {
                 Available = true,
                 Products = [ErrorsOf(productId, total)],
-                Modules = [.. expected.Union(modules.Keys, StringComparer.Ordinal).Select(name => modules.TryGetValue(name, out var m)
-                    ? new LogModuleActivityDto(name, m.Errors.Total, ErrorsUrlOf(productId, m.Errors, name), m.LastLine)
-                    : new LogModuleActivityDto(name, 0, null, null, silentKnown))],
+                Modules = [.. expected.Union(modules.Keys, StringComparer.Ordinal).Select(name =>
+                    // Answered in part (one class of two), a line found may not be the last one.
+                    !silentKnown && silent.Contains(name) ? new LogModuleActivityDto(name, 0, null, null, false)
+                    : modules.TryGetValue(name, out var m) ? new LogModuleActivityDto(name, m.Errors.Total, ErrorsUrlOf(productId, m.Errors, name), m.LastLine)
+                    : new LogModuleActivityDto(name, 0, null, null))],
             };
 
             // The errors are counted by now: a store that fails or is too slow here leaves only the last lines unknown.

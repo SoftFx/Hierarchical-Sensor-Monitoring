@@ -114,6 +114,20 @@ test.describe('Product logs page: products and templates', () => {
 
     await page.locator('#plTabProducts').click();
     await expect(productRow(page).getByRole('combobox')).toHaveValue('');
+
+    // Opened again, but the product is given another template: that one is shown, the one never made is gone.
+    await productRow(page).getByRole('button', { name: 'Create template' }).click();
+    await expect(chooser).toHaveValue(ownTemplate);
+    await page.locator('#plTabProducts').click();
+    await productRow(page).getByRole('combobox').selectOption('HSM Agent template');
+    await expect(productRow(page).getByRole('button', { name: 'Edit template' })).toBeVisible();
+    await page.locator('#plTabTemplates').click();
+    await expect(chooser).toHaveValue('HSM Agent template');
+    await expect(chooser.locator(`option[value="${ownTemplate}"]`)).toHaveCount(0);
+
+    const headers = { RequestVerificationToken: await token(page) };
+    await page.request.post(`/ProductLogs/SetProductType?productId=${productId}`, { headers, data: { productType: '' } });
+    expect((await gridRow(page)).templateNotMade).toBe(true);
   });
 
   test('A Folder module: its folder is inside the reported one, and a refused first write makes no template', async ({ adminPage: page }) => {

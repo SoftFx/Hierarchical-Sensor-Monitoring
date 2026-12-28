@@ -227,6 +227,9 @@ namespace HSMServer.Core.Tests.LogStore
 
             Assert.Equal((name, true, "Not set up"), (InGrid().Template, InGrid().TemplateNotMade, InGrid().State));
             Assert.True(page.GetDetails(product.Id, access).Value.TemplateNotMade);
+
+            Assert.True(service.AddLogName(product.Id, $"legacy_{Guid.NewGuid():N}", null, Admin).Success);
+            Assert.Equal("Set up without a template", InGrid().State);
             Assert.DoesNotContain(name, page.GetGrid(access).Value.Templates);
 
             Assert.True(service.TakeOwnTemplate(product.Id, Admin).Success);

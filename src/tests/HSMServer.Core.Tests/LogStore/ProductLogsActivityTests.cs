@@ -140,6 +140,7 @@ namespace HSMServer.Core.Tests.LogStore
             var (product, _) = await WithLogsAsync("api", "worker");
             _store.Answer = (target, query) => query.StartsWith("_time:24h")
                 ? target.ClassName == "short" ? Rows(Row(("module", "api"), ("errors", "5"), ("last", "2026-12-27T16:40:57Z"))) : Rows()
+                : target.ClassName == "short" ? Rows(Row(("module", "worker"), ("last", "2026-12-01T02:03:04Z"))) // one class of two
                 : tooSlow ? throw new OperationCanceledException() : LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Unreachable, "away");
 
             var answer = (await Page().GetActivityAsync(product.Id, Reader, default)).Value;
