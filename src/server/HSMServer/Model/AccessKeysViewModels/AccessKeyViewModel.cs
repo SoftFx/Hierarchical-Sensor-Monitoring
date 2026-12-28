@@ -7,7 +7,14 @@ namespace HSMServer.Model.AccessKeysViewModels
 {
     public sealed class AccessKeyViewModel
     {
+        // A master key ("All products", #2213) is stored and listed, but the server refuses it in
+        // every request (TreeValuesCache.TryGetKey): the list and the edit dialog say so.
+        internal const string UnusableMessage =
+            "Unusable: the server refuses a key for all products in every request. Use a key of the product, and remove this one.";
+
         public Guid Id { get; }
+
+        public bool IsMaster { get; }
 
         public ProductNodeViewModel ParentProduct { get; }
         
@@ -35,6 +42,7 @@ namespace HSMServer.Model.AccessKeysViewModels
         internal AccessKeyViewModel(AccessKeyModel accessKey, ProductNodeViewModel parent, Guid? authorId)
         {
             Id = accessKey.Id;
+            IsMaster = accessKey.IsMaster;
             ParentProduct = parent;
             AuthorId = authorId;
             LastIP = accessKey.LastIP;

@@ -19,6 +19,8 @@ namespace HSMServer.Controllers
     [Authorize]
     public class AccessKeysController : BaseController
     {
+        private const string ProductNotSelected = "Product is required.";
+
         private readonly TreeViewModel _treeViewModel;
 
         internal ITreeValuesCache TreeValuesCache { get; }
@@ -85,6 +87,13 @@ namespace HSMServer.Controllers
         [ProductRoleFilterByKey(nameof(key), ProductRoleEnum.ProductManager)]
         public IActionResult NewAccessKey(EditAccessKeyViewModel key)
         {
+            // A key is issued for one product (#2213). "All products" is gone from the form, and a
+            // new master key posted all the same is not made: it would be stored and listed as
+            // active, and refused by the server in every request. The master keys made before
+            // stay where they are: listed for admins with the unusable mark, and removable.
+            if (key.IsMaster)
+                ModelState.AddModelError(nameof(key.SelectedProductId), ProductNotSelected);
+
             if (!ModelState.IsValid)
             {
                 if (key.ReturnType is not AccessKeyReturnType.Table)
