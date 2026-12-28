@@ -13,7 +13,8 @@ access from Grafana to `https://<HSM_DOMAIN>`.
    **Enable Grafana**. Only these can be read. The ready-made sensors of the agent and the collectors
    have it on from the start.
 2. **Create an access key** for Grafana in that product, with the permission to read sensor data,
-   see [Access Keys](Access-Keys#make-a-key). One key serves one product; add one data source per product.
+   see [Access Keys](Access-Keys#make-a-key). One key serves one product: the data source lists and reads
+   the sensors of that product only. Add one data source per product.
 3. **In Grafana add a data source** of the type **JSON**:
    - **URL:** `https://<HSM_DOMAIN>/grafana/JsonDatasource`
    - **Custom HTTP headers:** name `Key`, value `<ACCESS_KEY>`
@@ -52,6 +53,8 @@ Files and [table sensors](Table-Sensors). Statuses and alerts stay in HSM: use H
 | Symptom | What to do |
 |---|---|
 | The test fails with "Key is invalid" | The header must be called `Key`, and the key must exist and not be blocked. |
+| The test fails with "AccessKey doesn't have CanReadSensorData" | [Give the key the permission to read](Access-Keys#block-change-or-remove-a-key). |
+| "The chosen product is not the product of the key", "The chosen sensor is not in the product of the key" | The key belongs to another product. Choose the metric and the sensor again, or use a key of that product. |
 | A certificate error | Add the server's certificate in the data source's TLS settings. |
 | The sensor is not in the list | Choose **Enable Grafana** on it. |
 | "No data" | There are no values in the range, or the type does not fit the sensor. Try `Table`. |

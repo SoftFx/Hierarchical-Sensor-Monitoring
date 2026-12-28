@@ -3,6 +3,7 @@
 ## Read before upgrading
 * "Keep sensor history", "Remove sensor after inactivity" and TTL set on a folder to 1, 3 or 6 months or 1 year now apply to the products that inherit them (before, they were never applied): on the first cleanup after the upgrade those products lose history older than the folder's period, and sensors idle for longer are removed. Each affected product is logged once (#1864).
 * The Sensor API's CSV export (`historyFile`) now doubles a quote inside a value (`"a""b"`); 3.45 wrote the value as it was. Correct CSV, but a change for a script that parsed the old output.
+* The Grafana data source now needs the `CanReadSensorData` permission on its key, and reads the sensors of the key's own product only. A data source whose key lacks the permission answers `406`, `AccessKey doesn't have CanReadSensorData.`, on every request, the connection test included: add the permission to the key (#2211).
 * Take the new `docker-compose.yml`: Caddy image `2.11.4-9`, the `LargeFiles` folder (`HSM_LARGE_FILES`), `HSM_DOMAIN` passed to the server.
 
 ## Large file values (new, #1882, ADR-0022)

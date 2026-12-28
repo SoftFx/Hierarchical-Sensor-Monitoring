@@ -1,15 +1,17 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using HSMServer.Core;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Model;
 using HSMServer.Model.TreeViewModel;
 using HSMServer.Extensions;
+using HSMServer.Middleware;
 using HSMCommon.Model;
+using NLog;
 
 
 namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
@@ -19,6 +21,12 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
     [Route("grafana/[controller]/[action]")]
     public class JsonDatasourceController : ControllerBase
     {
+        private const string KeyRequired = "An access key is required";
+        private const string ForeignProduct = "The chosen product is not the product of the key.";
+        private const string ForeignSensor = "The chosen sensor is not in the product of the key.";
+
+        private readonly Logger _logger = LogManager.GetCurrentClassLogger();
+
         private readonly JsonSerializerOptions _options = new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -40,7 +48,7 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
         /// </summary>
         [HttpGet]
         [ActionName("")]
-        public ActionResult<bool> TestConnection() => TryGetKey(out _, out var message) ? true : BadRequest(message);
+        public ActionResult<bool> TestConnection() => TryGetReader(out _, out var message) ? true : Refuse(message);
 
 
         /// <summary>
@@ -50,16 +58,10 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
         [ActionName("metrics")]
         public ActionResult<string> GetMetrics(MetricsRequest _)
         {
-            if (!TryGetKey(out var key, out var message))
-                return BadRequest(message);
+            if (!TryGetReader(out var reader, out var message))
+                return Refuse(message);
 
-            var products = new List<ProductModel>();
-            if (key.IsMaster)
-                products = _cache.GetProducts();
-            else if (_cache.TryGetProduct(key.ProductId, out var product))
-                products.Add(product);
-            
-            var metrics = products.OrderBy(p => p.DisplayName).Select(u => new Metric(u.DisplayName, u.Id));
+            var metrics = new List<Metric>(1) { new(reader.Product.DisplayName, reader.Product.Id) };
 
             return JsonSerializer.Serialize(metrics, _options);
         }
@@ -72,15 +74,31 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
         [ActionName("metric-payload-options")]
         public ActionResult<string> GetOptions(MetricPayloadOptionsRequest request)
         {
-            if (!TryGetKey(out _, out var message))
-                return BadRequest(message);
+            if (!TryGetReader(out var reader, out var message))
+                return Refuse(message);
 
-            var options = request.Name switch
+            List<PayloadOption> options;
+
+            switch (request.Name)
             {
-                Metric.SensorsPayloadName => GetSensorsOptions(request.Metric.ToGuid()),
-                Metric.TypePayloadName => GetDataTypeOptions(request.Payload.Sensor),
-                _ => throw new Exception($"Usupported option {request.Name}")
-            };
+                case Metric.SensorsPayloadName:
+                    // The product of the key only: the metric is one of the ids `metrics` named for this key.
+                    if (!Guid.TryParse(request.Metric, out var productId) || productId != reader.Product.Id)
+                        return Refuse(ForeignProduct);
+
+                    options = GetSensorsOptions(productId);
+                    break;
+
+                case Metric.TypePayloadName:
+                    if (TryGetSensor(request.Payload.Sensor, out var sensor) && !IsOfKey(sensor, reader))
+                        return Refuse(ForeignSensor);
+
+                    options = GetDataTypeOptions(request.Payload.Sensor);
+                    break;
+
+                default:
+                    throw new Exception($"Usupported option {request.Name}");
+            }
 
             return JsonSerializer.Serialize(options, _options);
         }
@@ -93,8 +111,14 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
         [ActionName("query")]
         public async Task<ActionResult<string>> ReadHistory(QueryHistoryRequest request)
         {
-            if (!TryGetKey(out _, out var message))
-                return BadRequest(message);
+            if (!TryGetReader(out var reader, out var message))
+                return Refuse(message);
+
+            // Every target is checked before any history is read: a sensor of another product
+            // refuses the whole request, as the Sensor API refuses a path outside the product of the key.
+            foreach (var target in request.Targets)
+                if (target.Payload.IsFull && TryGetSensor(target.Payload.Sensor, out var named) && !IsOfKey(named, reader))
+                    return Refuse(ForeignSensor);
 
             var historyResponse = new List<object>(1 << 2);
 
@@ -171,17 +195,34 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
             return Guid.TryParse(rawId, out var sensorId) && _tree.Sensors.TryGetValue(sensorId, out sensor);
         }
 
-        private bool TryGetKey(out AccessKeyModel key, out string message)
+        // Who is asking (#2211): the key of the Key header with its product, resolved by the telemetry
+        // middleware, which answers an unknown, blocked, expired or master key with 406 before an action
+        // runs. The data source only reads, so the key must be allowed to read sensor data.
+        private bool TryGetReader(out PublicApiRequestInfo reader, out string message)
         {
-            key = null;
+            reader = null;
             message = null;
 
-            if (Request.Headers.TryGetValue(nameof(HSMSensorDataObjects.BaseRequest.Key), out var keyStr) && Guid.TryParse(keyStr, out var keyId))
-                key = _cache.GetAccessKey(keyId);
-            else
-                message = "Invalid key";
+            if (!HttpContext.TryGetPublicApiInfo(out reader))
+            {
+                message = KeyRequired;
+                return false;
+            }
 
-            return key != null;
+            return reader.Key.IsValid(KeyPermissions.CanReadSensorData, out message);
+        }
+
+        // A key is issued for one product: a sensor below another root product is not the key's to see,
+        // however its id became known.
+        private static bool IsOfKey(SensorNodeViewModel sensor, PublicApiRequestInfo reader) => sensor.RootProduct.Id == reader.Product.Id;
+
+        // The Sensor API's access error: 406 with the reason as the body. Logged like every other refused key
+        // (TelemetryCollector, KeyPermissionFilterBase): one WARN with the reason, no stack trace.
+        private ActionResult Refuse(string message)
+        {
+            _logger.Warn($"Rejected {Request.Method} {Request.Path} request: {message}");
+
+            return StatusCode(StatusCodes.Status406NotAcceptable, message);
         }
 
         private async Task<List<BaseValue>> GetSensorValues(QueryHistoryRequest request, SensorNodeViewModel sensor)
