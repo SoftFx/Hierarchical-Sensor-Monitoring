@@ -213,6 +213,29 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Null(InGrid(new ProductLogsTemplatesService(_services[^1], null, new LogsUiLinks(LogStoreOptions.Off, _services[^1])), product.Id));
         }
 
+        // A template that is not made is not listed (owner, 2026-12-28: its made-up name read as a real one).
+        [Fact]
+        public async Task AProductWithoutATemplate_SaysSo_AndItsOwnIsListedOnceItIsMade()
+        {
+            var service = CreateService();
+            var product = await _valuesCache.AddProductAsync($"shop_{Guid.NewGuid():N}"[..20], Guid.Empty);
+            var access = Mock.Of<IProductLogsAccess>(a => a.CanRead == true);
+            var page = new ProductLogsTemplatesService(service, null, null);
+            var name = $"{product.DisplayName} template";
+
+            LogProductRowDto InGrid() => page.GetGrid(access).Value.Products.Single(p => p.ProductId == product.Id);
+
+            Assert.Equal((name, true, "Not set up"), (InGrid().Template, InGrid().TemplateNotMade, InGrid().State));
+            Assert.True(page.GetDetails(product.Id, access).Value.TemplateNotMade);
+            Assert.DoesNotContain(name, page.GetGrid(access).Value.Templates);
+
+            Assert.True(service.TakeOwnTemplate(product.Id, Admin).Success);
+
+            Assert.Equal((name, false, "Its template has no modules yet"), (InGrid().Template, InGrid().TemplateNotMade, InGrid().State));
+            Assert.False(page.GetDetails(product.Id, access).Value.TemplateNotMade);
+            Assert.Contains(name, page.GetGrid(access).Value.Templates);
+        }
+
 
         private async Task<(LogsUiLinks Links, HSMServer.Core.Model.ProductModel Product, string Legacy)> WithLogsAsync()
         {

@@ -1,6 +1,5 @@
 // The product logs page (#2118, mockup v4, owner 2026-12-17): the Products grid and the Templates tab. Every name and
-// path is written as text. A product without a template is shown with the one it gets on first need, made when it is
-// chosen or written to.
+// path is written as text. A product without a template says so; its own one is made with the first module written to it.
 
 import { ApiFail, ApiResult, failed, get, PageData, post } from './api';
 import { byId, clear, el, setLogsAddress, setText, show } from './dom';
@@ -25,7 +24,8 @@ interface Details {
     productId: string;
     productName: string;
     template: string;
-    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; detail: string | null; tone: string; note: string | null;
+    templateNotMade: boolean;
+    modules: { module: string; source: string; place: string | null; files: { name: string; path: string }[]; state: string; detail: string | null; tone: string; note: string | null; storedElsewhere: boolean;
         allow: { host: string; where: string; command: string }[] }[];
     hosts: { name: string; state: string; tone: string }[];
     logsUrl: string | null;
@@ -35,7 +35,7 @@ interface Details {
 interface Activity {
     available: boolean;
     products: { productId: string; errors: number; errorsUrl: string | null }[];
-    modules: { module: string; errors: number; errorsUrl: string | null; lastLine: string | null }[];
+    modules: { module: string; errors: number; errorsUrl: string | null; lastLine: string | null; lastLineKnown: boolean }[];
 }
 
 interface Source {
@@ -64,10 +64,12 @@ interface Template {
 }
 
 const Suffix = ' template';
+const NoTemplate = 'No template';
 const DockerHint = 'Docker is read on Linux hosts only.';
 const FolderHint = 'A folder inside the one the module reports; empty: that folder itself. Each source below reads its files there.';
 
 const SystemHint = "The computer's own log. Linux: the system journal. Windows: Event Log, System and Application.";
+const Elsewhere = 'Its lines are stored in another product';
 const PlaceTags: Record<string, string> = { folder: 'Folder', docker: 'Docker', system: 'System log' };
 
 // What the card shows: a module (index into the template's modules; -1 a new one) and one of its sources (-1 a new one).
@@ -146,10 +148,10 @@ export function initTemplatesPage(data: PageData): void {
             cell.append(el('span', { className: 'pl-errors', text: count.textContent ?? '' }));
     }
 
-    // The store did not answer: not known, never shown as zero.
-    function fillUnknown(cell: HTMLElement): void {
+    // A dash with its reason: a number that is not known, or not this product's, is never shown as zero.
+    function fillUnknown(cell: HTMLElement, reason = 'The log store did not answer'): void {
         clear(cell);
-        cell.append(el('span', { className: 'muted', text: '\u2014', attrs: { title: 'The log store did not answer' } }));
+        cell.append(el('span', { className: 'muted', text: '\u2014', attrs: { title: reason } }));
     }
 
     async function activityOf(productId?: string): Promise<Activity> {
@@ -208,21 +210,15 @@ export function initTemplatesPage(data: PageData): void {
             report(failure);
     }
 
-    // The templates a product may use: every template made, and its own when it is not made yet.
-    function choicesOf(row: ProductRow): string[] {
-        const notMade = new Set(grid.products.filter(p => p.templateNotMade).map(p => p.template));
-
-        return grid.templates.filter(t => !notMade.has(t) || (row.templateNotMade && t === row.template));
-    }
-
     function renderGrid(): void {
         const body = byId('plProductRows');
         clear(body);
 
         for (const row of grid.products) {
             const select = el('select', { className: 'form-select form-select-sm h28', attrs: { 'aria-label': `Template of ${row.productName}` } },
-                ...choicesOf(row).map(t => el('option', { text: t, attrs: { value: t } })));
-            select.value = row.template;
+                row.templateNotMade && el('option', { text: NoTemplate, attrs: { value: '' } }),
+                ...grid.templates.map(t => el('option', { text: t, attrs: { value: t } })));
+            select.value = row.templateNotMade ? '' : row.template;
             select.addEventListener('change', () => void setTemplate(row, select.value));
 
             const open = el('a', { className: 'small12 me-3', text: 'Open logs', attrs: { target: '_blank', rel: 'noopener' } });
@@ -231,7 +227,7 @@ export function initTemplatesPage(data: PageData): void {
             const details = el('a', { className: 'small12', text: 'Details', attrs: { role: 'button', tabindex: '0' } });
             details.addEventListener('click', event => { event.preventDefault(); void openDetails(row.productId); });
 
-            const edit = el('a', { className: 'btn btn-sm btn-outline-primary ms-2 py-0', text: 'Edit template', attrs: { role: 'button', tabindex: '0' } });
+            const edit = el('a', { className: 'btn btn-sm btn-outline-primary ms-2 py-0', text: row.templateNotMade ? 'Create template' : 'Edit template', attrs: { role: 'button', tabindex: '0' } });
             edit.addEventListener('click', event => { event.preventDefault(); void editTemplate(row.template, row.templateNotMade ? row.productId : undefined); });
 
             body.append(el('tr', { attrs: { 'data-pl-product': row.productName } },
@@ -291,8 +287,17 @@ export function initTemplatesPage(data: PageData): void {
             if (!activity.available) {
                 fillUnknown(errors);
                 fillUnknown(last);
+            } else if (row.hasAttribute('data-pl-elsewhere') && !known?.errors && !known?.lastLine) {
+                fillUnknown(errors, Elsewhere);
+                fillUnknown(last, Elsewhere);
             } else {
                 fillErrors(errors, known?.errors ?? 0, known?.errorsUrl ?? null, known?.module ?? '');
+
+                if (known && !known.lastLineKnown) {
+                    fillUnknown(last);
+                    continue;
+                }
+
                 clear(last);
                 last.append(known?.lastLine
                     ? el('span', { text: ago(known.lastLine), attrs: { title: new Date(known.lastLine).toLocaleString() } })
@@ -309,7 +314,7 @@ export function initTemplatesPage(data: PageData): void {
 
         const details = result.data;
         setText(byId('plDetailsTitle'), details.productName);
-        setText(byId('plDetailsTemplate'), details.template);
+        setText(byId('plDetailsTemplate'), details.templateNotMade ? NoTemplate : details.template);
 
         const rows = byId('plDetailsRows');
         clear(rows);
@@ -320,7 +325,7 @@ export function initTemplatesPage(data: PageData): void {
                 ? el('div', { className: 'reads' }, ...m.files.flatMap(f => [el('span', { className: 'cat', text: f.name }), el('span', {}, pathOf(f.path))]))
                 : null;
 
-            rows.append(el('tr', { attrs: { 'data-pl-module': m.module } },
+            rows.append(el('tr', { attrs: { 'data-pl-module': m.module, ...(m.storedElsewhere ? { 'data-pl-elsewhere': '' } : {}) } },
                 el('td', { text: m.module }),
                 el('td', {},
                     el('div', { className: 'd-flex align-items-center gap-2' },
@@ -338,12 +343,12 @@ export function initTemplatesPage(data: PageData): void {
         }
 
         if (details.modules.length === 0)
-            rows.append(el('tr', {}, el('td', { className: 'muted', text: 'Its template has no modules yet.', attrs: { colspan: '5' } })));
+            rows.append(el('tr', {}, el('td', { className: 'muted', text: details.templateNotMade ? 'It has no template yet.' : 'Its template has no modules yet.', attrs: { colspan: '5' } })));
 
         setText(byId('plDetailsHosts'), 'Hosts: ' + (details.hosts.length === 0 ? 'none yet' : details.hosts.map(h => `${h.name} ${h.state}`).join(', ')));
 
         const edit = byId<HTMLAnchorElement>('plDetailsEdit');
-        setText(edit, `Edit ${details.template}`);
+        setText(edit, details.templateNotMade ? 'Create template' : `Edit ${details.template}`);
         edit.onclick = event => { event.preventDefault(); closeDetails(); void editTemplate(details.template, details.productId); };
 
         const logs = byId<HTMLAnchorElement>('plDetailsLogs');
@@ -365,11 +370,12 @@ export function initTemplatesPage(data: PageData): void {
 
     const chooser = byId<HTMLSelectElement>('plTemplate');
 
-    function renderTemplateChooser(): void {
-        const current = chooser.value || template?.name || grid.templates[0] || '';
+    // The templates that are made, and the one open when it is not made yet: only while it is open.
+    function renderTemplateChooser(current = chooser.value): void {
+        const names = template && !grid.templates.includes(template.name) ? [...grid.templates, template.name] : grid.templates;
         clear(chooser);
-        chooser.append(...grid.templates.map(t => el('option', { text: t, attrs: { value: t } })));
-        chooser.value = grid.templates.includes(current) ? current : grid.templates[0] ?? '';
+        chooser.append(...names.map(t => el('option', { text: t, attrs: { value: t } })));
+        chooser.value = names.includes(current) ? current : names[0] ?? '';
     }
 
     chooser.addEventListener('change', () => void loadTemplate(chooser.value));
@@ -377,7 +383,6 @@ export function initTemplatesPage(data: PageData): void {
     // productId: the product whose own template, not made yet, this is (two products may get the same name).
     async function editTemplate(name: string, productId?: string): Promise<void> {
         showTab(true);
-        chooser.value = name;
         await loadTemplate(name, undefined, productId);
         window.scrollTo(0, 0);
     }
@@ -403,6 +408,7 @@ export function initTemplatesPage(data: PageData): void {
 
     function applyTemplate(next: Template, keep?: { module: string; source: string | null }): void {
         template = next;
+        renderTemplateChooser(next.name);
 
         const module = keep ? template.modules.findIndex(m => m.name === keep.module) : -1;
         const source = module < 0 || !keep?.source ? 0 : Math.max(0, template.modules[module].sources.findIndex(s => s.name === keep.source));
@@ -641,7 +647,6 @@ export function initTemplatesPage(data: PageData): void {
             await refreshGridQuietly();
             ++loads; // a load asked for before this write is not shown over it
             applyTemplate(result.data, { module: written.name, source: docker || systemLog || removing ? null : edited.name });
-            chooser.value = result.data.name;
         }
 
         function showWrong(result: ApiFail): void {
@@ -715,7 +720,6 @@ export function initTemplatesPage(data: PageData): void {
 
         show(byId('plNameForm'), false);
         await refreshGridQuietly();
-        chooser.value = result.data.name;
         ++loads; // a load asked for before this write is not shown over it
         applyTemplate(result.data);
     }

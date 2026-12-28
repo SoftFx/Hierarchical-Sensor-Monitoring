@@ -131,6 +131,25 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.False((await new ProductLogsTemplatesService(_model, null, null).GetActivityAsync(null, Reader, default)).Value.Available);
         }
 
+        // The errors are counted before the silent modules are asked for: a store that fails there keeps them.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task TheErrorsStay_WhenTheLastLinesOfSilentModulesAreNotAnswered(bool tooSlow)
+        {
+            var (product, _) = await WithLogsAsync("api", "worker");
+            _store.Answer = (target, query) => query.StartsWith("_time:24h")
+                ? target.ClassName == "short" ? Rows(Row(("module", "api"), ("errors", "5"), ("last", "2026-12-27T16:40:57Z"))) : Rows()
+                : tooSlow ? throw new OperationCanceledException() : LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.Unreachable, "away");
+
+            var answer = (await Page().GetActivityAsync(product.Id, Reader, default)).Value;
+
+            Assert.True(answer.Available);
+            Assert.Equal(5, Assert.Single(answer.Products).Errors);
+            Assert.Equal([("api", 5L, true), ("worker", 0L, false)], answer.Modules.Select(m => (m.Module, m.Errors, m.LastLineKnown)));
+            Assert.Null(answer.Modules[1].LastLine);
+        }
+
         [Fact]
         public async Task OnlyAReaderOfThePage_AndAnExistingProduct_IsAnswered()
         {

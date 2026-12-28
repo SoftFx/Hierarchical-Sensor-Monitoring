@@ -15,7 +15,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed record LogProductsGridDto
     {
-        // Every template, and the own template of each product that has none yet (made on first need).
+        // The templates that are made. A product without one has TemplateNotMade.
         public IReadOnlyList<string> Templates { get; init; } = [];
 
         public IReadOnlyList<LogProductRowDto> Products { get; init; } = [];
@@ -30,7 +30,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         public string Template { get; init; }
 
-        // The product has no template yet: Template is the one it gets on first need.
+        // The product has no template: Template is the name of the one "Create template" makes.
         public bool TemplateNotMade { get; init; }
 
         public string State { get; init; }
@@ -53,6 +53,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public string ProductName { get; init; }
 
         public string Template { get; init; }
+
+        // As in the grid's row.
+        public bool TemplateNotMade { get; init; }
 
         public IReadOnlyList<LogProductModuleDto> Modules { get; init; } = [];
 
@@ -85,6 +88,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
         // A short line under the state, for a reason that is not left to the hover.
         public string Note { get; init; }
+
+        // The computer's log is stored in the product of the computer's agent, so this product has no lines of it.
+        public bool StoredElsewhere { get; init; }
 
         // The computers whose administrator has to allow it there, and how (the system log only).
         public IReadOnlyList<LogProductAllowDto> Allow { get; init; } = [];
@@ -188,8 +194,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     /// <summary>
     /// The reads and writes of the product logs page (#2118, mockup v4): the products and their templates, administrators
-    /// only. A product without a template is shown with the own template it gets on first need ("&lt;product&gt; template"),
-    /// which is made when it is chosen or written to.
+    /// only. A product without a template is shown as such; its own one ("&lt;product&gt; template") is made when the first
+    /// module is written to it.
     /// </summary>
     public sealed partial class ProductLogsTemplatesService(ProductLogsService model, HostLogConfigurationService hosts, LogsUiLinks links,
         LogStoreOptions options = null, ILogStoreClient store = null)
@@ -223,8 +229,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
             return ManagementReadResult<LogProductsGridDto>.Ok(new LogProductsGridDto
             {
-                Templates = [.. model.GetProductTypes().Select(t => t.Name).Concat(rows.Where(r => r.TemplateNotMade).Select(r => r.Template))
-                    .Distinct(StringComparer.Ordinal).Order(StringComparer.OrdinalIgnoreCase)],
+                Templates = [.. model.GetProductTypes().Select(t => t.Name).Order(StringComparer.OrdinalIgnoreCase)],
                 Products = rows,
             });
         }
@@ -247,6 +252,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                 ProductId = productId,
                 ProductName = view.ProductName,
                 Template = view.Model.ProductType ?? model.FreeOwnTemplateName(view.ProductName),
+                TemplateNotMade = view.Model.ProductType is null,
                 Modules = ModulesOf(view, states, productHosts),
                 Hosts = [.. productHosts.SelectMany(h => h.Others.Prepend(h)).Select(h => new LogProductHostDto(
                     string.IsNullOrEmpty(h.Host) ? "A host" : h.Host,
@@ -394,6 +400,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             var productHosts = states is null ? [] : hosts.GetProductHosts(states, ProductLogsService.WithTemplateFolders(view.Model, type).ModuleFolders);
             var rows = ModulesOf(view, states, productHosts);
 
+            if (rows.Count == 0 && view.Model.ProductType is null)
+                return ("Not set up", None);
+
             return rows.Count > 0 && (states?.Hosts.Count ?? 0) == 0 && productHosts.Count == 0 ? ("No host ships its logs yet", None) : Summary(rows);
         }
 
@@ -457,6 +466,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                         ModuleLogState.NotAllowed => Waiting,
                         _ => ToneOf(system.State),
                     },
+                    StoredElsewhere = system.State == ModuleLogState.OtherProduct,
                     // Read on some hosts, left out on others: the reason under the state.
                     Note = system.State is ModuleLogState.OtherProduct or ModuleLogState.Skipped or ModuleLogState.Read ? system.Text : null,
                     Allow = [.. system.Hosts.Where(h => h.State == ModuleLogState.NotAllowed)

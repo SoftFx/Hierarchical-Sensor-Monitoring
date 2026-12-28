@@ -66,7 +66,7 @@ test.describe('Product logs page: products and templates', () => {
     }
   });
 
-  test('A product without a template shows its own, not made yet', async ({ adminPage: page }) => {
+  test('A product without a template says so, and offers to create one', async ({ adminPage: page }) => {
     await page.getByRole('link', { name: 'Products' }).click();
     await page.getByRole('link', { name: 'Add product' }).click();
     await page.getByRole('textbox', { name: 'New product name' }).fill(productName);
@@ -81,23 +81,44 @@ test.describe('Product logs page: products and templates', () => {
 
     await page.goto('/ProductLogs');
     await expect(page.locator('#plTabProducts')).toHaveClass(/active/);
-    await expect(productRow(page).getByRole('combobox', { name: `Template of ${productName}` })).toHaveValue(ownTemplate);
-    await expect(productRow(page)).toContainText('Its template has no modules yet');
+    await expect(productRow(page).getByRole('combobox', { name: `Template of ${productName}` })).toHaveValue('');
+    await expect(productRow(page)).toContainText('Not set up');
+    await expect(productRow(page).getByRole('button', { name: 'Create template' })).toBeVisible();
 
     const row = await gridRow(page);
     expect(row.templateNotMade).toBe(true);
 
-    // The row offers the templates that are made and its own, never another product's that is not made yet.
-    const grid = await (await page.request.get('/ProductLogs/Grid')).json() as { templates: string[]; products: { template: string; templateNotMade: boolean }[] };
-    const notMade = grid.products.filter(p => p.templateNotMade).map(p => p.template);
-    expect(notMade.filter(t => t !== ownTemplate).length).toBeGreaterThan(0);
-    await expect(productRow(page).locator('select option')).toHaveText(grid.templates.filter(t => t === ownTemplate || !notMade.includes(t)));
+    // Neither the row nor the Templates tab names a template that is not made.
+    const grid = await (await page.request.get('/ProductLogs/Grid')).json() as { templates: string[] };
+    expect(grid.templates).not.toContain(ownTemplate);
+    await expect(productRow(page).locator('select option')).toHaveText(['No template', ...grid.templates]);
+    await expect(page.locator('#plTemplate option')).toHaveText(grid.templates);
     productId = (await (await page.request.get('/ProductLogs/Grid')).json()).products.find((p: { productName: string }) => p.productName === productName).productId;
+
+    await productRow(page).getByRole('button', { name: 'Details' }).click();
+    await expect(page.locator('#plDetailsTemplate')).toHaveText('No template');
+    await expect(page.locator('#plDetailsRows')).toHaveText('It has no template yet.');
+    await expect(page.locator('#plDetailsEdit')).toHaveText('Create template');
+  });
+
+  test('A template that is only opened to be created leaves the list when another one is chosen', async ({ adminPage: page }) => {
+    await page.goto('/ProductLogs');
+    await productRow(page).getByRole('button', { name: 'Create template' }).click();
+    const chooser = page.locator('#plTemplate');
+    await expect(chooser).toHaveValue(ownTemplate);
+    await expect(page.locator('#plUsedBy')).toHaveText(`Used by: ${productName}`);
+
+    await chooser.selectOption('HSM Agent template');
+    await expect(chooser.locator(`option[value="${ownTemplate}"]`)).toHaveCount(0);
+    await expect(chooser).toHaveValue('HSM Agent template');
+
+    await page.locator('#plTabProducts').click();
+    await expect(productRow(page).getByRole('combobox')).toHaveValue('');
   });
 
   test('A Folder module: its folder is inside the reported one, and a refused first write makes no template', async ({ adminPage: page }) => {
     await page.goto('/ProductLogs');
-    await productRow(page).getByRole('button', { name: 'Edit template' }).click();
+    await productRow(page).getByRole('button', { name: 'Create template' }).click();
     await expect(page.locator('#plTabTemplates')).toHaveClass(/active/);
     await expect(page.locator('#plTemplate')).toHaveValue(ownTemplate);
 
@@ -120,6 +141,11 @@ test.describe('Product logs page: products and templates', () => {
     const row = await gridRow(page);
     expect(row.templateNotMade).toBe(false);
     expect(row.template).toBe(ownTemplate);
+    await expect(page.locator('#plTemplate')).toHaveValue(ownTemplate);
+    await expect(page.locator(`#plTemplate option[value="${ownTemplate}"]`)).toHaveCount(1);
+    await page.locator('#plTabProducts').click();
+    await expect(productRow(page).getByRole('combobox')).toHaveValue(ownTemplate);
+    await expect(productRow(page).locator('select option').filter({ hasText: 'No template' })).toHaveCount(0);
   });
 
   test('Details: a module that has not reported its folder waits, and is read inside it once it has', async ({ adminPage: page }) => {
@@ -176,6 +202,7 @@ test.describe('Product logs page: products and templates', () => {
   test('Errors and last lines: linked numbers, a plain zero, and a dash when the store does not answer', async ({ adminPage: page }) => {
     const address = '/logs/short/select/vmui/#/?query=errors';
     let available = true;
+    let known = true;
     let release = () => {};
     const held = new Promise<void>(resolve => { release = resolve; });
     await page.route('**/ProductLogs/Grid', async route => {
@@ -191,7 +218,7 @@ test.describe('Product logs page: products and templates', () => {
       await route.fulfill({ json: !available ? { available, products: [], modules: [] } : {
         available,
         products: [{ productId, errors: 1234, errorsUrl: address }],
-        modules: asked ? [{ module: 'importer', errors: 0, errorsUrl: null, lastLine: new Date(Date.now() - 5.5 * 60000).toISOString() }] : [],
+        modules: asked ? [{ module: 'importer', errors: 0, errorsUrl: null, lastLine: known ? new Date(Date.now() - 5.5 * 60000).toISOString() : null, lastLineKnown: known }] : [],
       } });
     });
 
@@ -213,11 +240,34 @@ test.describe('Product logs page: products and templates', () => {
     await expect(importer.locator('.pl-errors-cell').getByRole('link')).toHaveCount(0);
     await expect(importer.locator('.pl-last-cell')).toHaveText('5 min ago');
 
+    // The errors were counted, the last lines were not answered.
+    known = false;
+    await openDetails(page);
+    await expect(importer.locator('.pl-last-cell')).toHaveText('\u2014');
+    await expect(importer.locator('.pl-errors-cell')).toHaveText('0');
+
     available = false;
     await openDetails(page);
     await expect(cell).toHaveText('\u2014');
     await expect(importer.locator('.pl-errors-cell')).toHaveText('\u2014');
     await expect(importer.locator('.pl-last-cell')).toHaveText('\u2014');
+  });
+
+  test('A module whose lines are stored in another product has a dash, not a zero', async ({ adminPage: page }) => {
+    await page.route('**/ProductLogs/Details*', async route => {
+      const response = await route.fetch();
+      const details = await response.json();
+      details.modules[0].storedElsewhere = true;
+      await route.fulfill({ response, json: details });
+    });
+    await page.route('**/ProductLogs/Activity*', route => route.fulfill({ json: { available: true, products: [],
+      modules: [{ module: 'importer', errors: 0, errorsUrl: null, lastLine: null, lastLineKnown: true }] } }));
+
+    await openDetails(page);
+    for (const cell of ['.pl-errors-cell', '.pl-last-cell']) {
+      await expect(detailsRow(page, 'importer').locator(cell)).toHaveText('\u2014');
+      await expect(detailsRow(page, 'importer').locator(`${cell} span`)).toHaveAttribute('title', 'Its lines are stored in another product');
+    }
   });
 
   // A saved template reads the grid again quietly; that answer may come after the one the Products tab asked for later.
