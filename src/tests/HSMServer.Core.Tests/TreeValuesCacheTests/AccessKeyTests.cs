@@ -161,6 +161,25 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
 
+        // #2213: a master key (no product) is stored — the form offered "All products" until it was
+        // taken out — and the server refuses it in every request, active and unexpired as it is.
+        // That is why the key list marks such a key unusable instead of showing it as active.
+        [Fact]
+        [Trait("Category", "Get access key")]
+        public void TryGetKeyTest_MasterKeyIsRefused()
+        {
+            var master = new AccessKeyModel(EntitiesFactory.BuildAccessKeyEntity(name: "master", productId: Guid.Empty.ToString()));
+
+            _valuesCache.AddAccessKey(master);
+
+            var resolved = _valuesCache.TryGetKey(master.Id, out var key, out var message);
+
+            Assert.False(resolved);
+            Assert.Same(master, key);
+            Assert.Equal("Master key is invalid for this request because product is not specified.", message);
+        }
+
+
         public void Dispose()
         {
             _valuesCache.ChangeAccessKeyEvent -= EventHandler;

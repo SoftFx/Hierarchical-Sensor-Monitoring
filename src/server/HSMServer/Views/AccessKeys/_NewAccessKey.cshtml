@@ -21,20 +21,26 @@
     <input style='display: none' asp-for="IsModify" value="@Model.IsModify"/>
     <input style='display: none' asp-for="ExpirationTime" value="@Model.ExpirationTime"/>
     <input style='display: none' asp-for="ProductsItems" value="@Model.ProductsItems"/>
+    @* One product: the dialog was opened from that product, the choice is made. Several: the admin's
+       list of every product, and nothing is chosen until they choose one. "All products" is not
+       offered: the server refuses such a key in every request (#2213). *@
     <div class="row">
         <div class="form-group col-4">
             <label asp-for="SelectedProductId" class="col-form-label"></label>
             @if (Model.ProductsItems.Count == 1)
             {
-                <select asp-for="SelectedProductId" asp-items="@Model.ProductsItems" disabled class="form-control form-select">
-                    <option value="@Guid.Empty">All products</option>
-                </select>
+                <select asp-for="SelectedProductId" asp-items="@Model.ProductsItems" disabled class="form-control form-select"></select>
             }
             else
             {
                 <select asp-for="SelectedProductId" asp-items="@Model.ProductsItems" class="form-control form-select">
-                    <option value="@Guid.Empty">All products</option>
+                    <option value="@Guid.Empty" disabled>Choose a product</option>
                 </select>
+            }
+            <span asp-validation-for="SelectedProductId"></span>
+            @if (Model.IsModify && Model.IsMaster)
+            {
+                <div class="form-text">@AccessKeyViewModel.UnusableMessage</div>
             }
         </div>
     </div>

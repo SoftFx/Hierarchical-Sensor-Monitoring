@@ -84,7 +84,12 @@
                             }
                         </td>
                         <td class="text-center">
-                            @if (key.State == KeyState.Expired)
+                            @* A master key is refused by the server whatever its state (#2213) *@
+                            @if (key.IsMaster)
+                            {
+                                <span class="text-danger" title="@AccessKeyViewModel.UnusableMessage"><i class="fa-solid fa-ban"></i> Unusable</span>
+                            }
+                            else if (key.State == KeyState.Expired)
                             {
                                 <span title="@key.StatusTitle">
                                     <img class="mb-1" src="~/dist/warning.svg" id="svg_exclamation" alt="warning icon"/>

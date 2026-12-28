@@ -38,6 +38,9 @@ path is refused with `406` and the name of the missing permission.
 Through the management API it is `POST /api/v1/products/<PRODUCT_ID>/accessKeys`, in MCP the tool
 `create_access_key`.
 
+An administrator can also start in **Configuration → Access keys** with **Add key**, and choose the product
+there.
+
 ## Block, change or remove a key
 
 In the menu at the end of the key's row:
@@ -51,10 +54,11 @@ In the menu at the end of the key's row:
 **When a key has leaked:** make a new key, put it into the source, check that the source sends with it, then
 block the old one. Remove it when nothing is missing.
 
-## Do not use "All products"
+## Keys for "All products" do not work
 
-The form under **Configuration → Access keys → Add key** offers **All products** as the product. The server
-refuses such a key everywhere today: for sending, for reading and for Grafana. Choose the product.
+The server refuses a key made for **All products** everywhere: for sending, for reading and for Grafana.
+**Configuration → Access keys → Add key** no longer offers it. A key of this kind made earlier stays in
+that list as **Unusable**; only administrators see it. Remove it and use a key of the product.
 
 ## If it fails
 

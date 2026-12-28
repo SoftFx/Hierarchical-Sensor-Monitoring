@@ -133,6 +133,20 @@ TypeScript 5.3 + Webpack 5:
   (`FoldersControllerUpdateChatsTests`). It validates no antiforgery token: the page replaces the
   form's content with the saved partial, which drops the token the form was rendered with.
 - Access keys authenticate DataCollector instances (no user session needed)
+- A key is issued for ONE product (#2213). The access key form does not offer "All products": a
+  master key (empty `ProductId`) is refused by the server in every request it is presented in
+  (`TreeValuesCache.TryGetKey`, `ErrorMasterKey`; the telemetry middleware runs that check before
+  any controller, so the `key.IsMaster` branch of Grafana's `GetMetrics` is never reached), and a
+  key that can be made but not used is a trap. `AccessKeysController.NewAccessKey` (POST) answers
+  a new key without a product with the dialog again, `Product is required.` under the field, and
+  adds nothing; the admin's dialog (`NewServerAccessKey`, every product to choose from) opens on
+  a disabled "Choose a product" and no longer preselects anything. The master keys made before
+  stay stored and remain the admins' alone: `Configuration → Access keys` shows them with
+  `Unusable` in the State column whatever their state (`AccessKeyViewModel.IsMaster`), their edit
+  dialog says the same, and rename, block and remove work as before (`ModifyAccessKey` is
+  unchanged). The management API and MCP never made one: there the product is the route's.
+  (`AccessKeysControllerCreateTests`, `AccessKeyViewsTests`,
+  `AccessKeyTests.TryGetKeyTest_MasterKeyIsRefused`.)
 - A role is checked on the entity that is written, not on an id the form carries next to it. The
   access key dialog posts the key's id and a product id; `AccessKeysController.ModifyAccessKey`
   (POST) looks the STORED key up by its id and requires admin or Manager of the root product of the
