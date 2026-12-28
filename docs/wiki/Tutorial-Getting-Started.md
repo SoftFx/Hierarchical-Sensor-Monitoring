@@ -63,14 +63,14 @@ You should see: the values on the **Graph** tab, and each value with its time on
 
 The graph shows one sensor. A dashboard puts the charts of several sensors on one page.
 
-1. Choose the arrow next to **Dashboards**, then **Add dashboard**. Name it `Tutorial`.
+1. Open **Dashboards** and choose **Add dashboard**. Name it `Tutorial`.
 2. Choose **Add panel**, then **Save**.
 3. In the panel's corner choose the three dots, then **Edit**.
 4. In the tree on the left open `tutorial` and `room`, and drag `temperature` onto the chart. Choose
    **Save**.
 
-You should see: the panel with the line of your temperatures. Every signed-in user sees all dashboards.
-More in [Dashboards](Dashboards).
+You should see: the panel with the line of your temperatures. Other users see the dashboard when they
+have a role for `tutorial`; an account without a role sees no dashboard. More in [Dashboards](Dashboards).
 
 ## 6. Connect a real source (optional)
 

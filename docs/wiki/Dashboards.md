@@ -3,13 +3,17 @@
 A dashboard shows charts of several sensors on one page. Each chart is a panel. You can add sensors to
 a panel one by one, or by a path pattern that also picks up sensors created later.
 
-**Every signed-in user sees all dashboards and can change them**, whatever their roles are. Do not put
-sensors there that only some people may see.
+## Who sees what
+
+- **Administrators** create, change and delete dashboards, and see every dashboard whole.
+- **Everyone else** can open the dashboards that have at least one sensor of a product they have a
+  role for. Each panel shows only those sensors, and a panel without any of them is not shown to them.
+- **An account without a role** sees no dashboard.
 
 ## Create a dashboard
 
-1. As an administrator open **Dashboards → List → Add dashboard**. Give it a name, and choose the period it shows: 30
-   minutes to 30 days.
+1. As an administrator open **Dashboards** and choose **Add dashboard**. Give it a name, and choose the
+   period it shows: 30 minutes to 30 days.
 2. Choose **Add panel**.
 3. Open the panel's settings. Drag sensors from the tree on the left onto the chart.
 4. Name the panel, then **Save**.

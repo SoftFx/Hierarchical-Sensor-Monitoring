@@ -1,6 +1,6 @@
 # Feature: Web UI access to the tree by id, and text shown in pages
 
-> Owner: server | Last reviewed: 2026-11-25 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-28 | Canonical: yes
 > Scope: which sensors, nodes and folders a signed-in web user can address by id in the tree page and the history routes, which of them the user may change, what a self-registered user holds, and how text that comes from collectors and users is put into pages.
 
 ---
@@ -119,5 +119,5 @@ A refused id looks like a missing one: the node panel shows "No Data", tables an
 - A folder's journal is loaded when the folder is selected, for the products visible then. Records of a product that stops being visible are left out from the next page on; a product that becomes visible later shows its records after the folder is selected again.
 - The per-node journal pages the records of the sensors and nodes that are in the tree now. When a sensor or a node below the selected one is removed while its journal is open, its records (the removal record among them) leave the open table with it; before, they stayed until the next selection. The global Journal page still lists them.
 - Comments are stored sanitized (HTML with the text already encoded). Where one is written through a text-only path (the recent files list, a journal record of a manual status change), `<` and `&` typed in the comment show as entities.
-- Dashboards, the alert template and alert schedule pages, and the write actions of the product, folder and access key administration pages have their own controllers and are outside this feature.
+- Dashboards apply both rules of this feature through their own helper (`dashboard-access/feature.md`, #2212): a source is visible by the rule of the root product (`UserTreeAccess.IsRootProductVisibleTo`), the list, the page, the feeds and the top menu are built for the viewer, and every mutation of a dashboard carries `[AuthorizeIsAdmin]`. The alert template and alert schedule pages, and the write actions of the product, folder and access key administration pages have their own controllers and are outside this feature.
 - `LargeFilesController` (the web download of a large file archive) and `DumpPasswordController` (the dump password section of the product settings) are outside this feature too and apply the same rule, through `UserTreeAccess.IsRootProductVisibleTo` and `CanManageRootProduct` on the file's or the product's root product (`features/server/large-file-download/feature.md`, `features/server/dump-password/feature.md`).

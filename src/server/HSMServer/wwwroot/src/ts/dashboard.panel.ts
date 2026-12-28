@@ -87,12 +87,20 @@ export class Panel {
         }.bind(this));
     }
 
+    // The panel's menu is rendered for admins only (_Panel.cshtml), and its settings and place are the admins' to change.
+    private get canEdit(): boolean {
+        return document.getElementById(this.id).querySelector('.action-button') !== null;
+    }
+
     addEventListeners() {
         if (this.id === 'multichart')
             return;
         
         if (this.settings.isSingleMode)
             this.addOrderableTable();
+
+        if (!this.canEdit)
+            return;
 
         let panel = document.getElementById(this.id);
         let actionButton = panel.querySelector('.action-button') as HTMLButtonElement
@@ -179,6 +187,9 @@ export class Panel {
     }
 
     async manualCordinatesUpdate() {
+        if (!this.canEdit)
+            return;
+
         let currPanelDiv = $('#dashboardPanels').find(`#${this.id}`).first();
         let width = $('#dashboardPanels').width();
         let height = currPanelDiv.height();

@@ -110,6 +110,7 @@ TypeScript 5.3 + Webpack 5:
   `HomeController.RemoveNode`) requires Manager of the node's ROOT product or admin — the removal is
   recursive and irreversible (#1512; `ProductControllerTests`).
 - The tree page and the history routes resolve every sensor, node or folder id from the client through `UserTreeAccess`: an entity of a product the user has no role on is answered like an unknown id. Names, paths and file content from collectors and users are output as text. Both rules: `web-ui-access/feature.md`.
+- Dashboards hold sources of every product and are read through the same rule (#2212): a user sees of a dashboard the lines of the products they have a role on, an account with no role sees none, and an admin sees everything; changing a dashboard is the admins' alone (`[AuthorizeIsAdmin]` on every mutation). `dashboard-access/feature.md`.
 - Product roles are held per ROOT product (`User.ProductsRoles`); a node below the root has no roles
   of its own. Six writes of `ProductController` go through one gate (`DenyUnlessManager`): the
   caller must be an admin or a Manager of the root product of the posted id; an id that is not in
@@ -181,6 +182,7 @@ TypeScript 5.3 + Webpack 5:
 - `alerts/` - alert conditions, templates, schedules, notification triggers. See `alerts/feature.md` for the canonical model: global alerts via `AlertTemplate` plus per-sensor editor; node-level alerting on Folders/Products was removed in #1142.
 - `notifications/` - Telegram/email delivery, retries, failure handling.
 - `dashboards/` - server-owned dashboard behavior and data shaping; today it documents the panel subscriptions: how a path template adds sources by a scan and for a new or moved sensor, and when the dashboard is stored.
+- `dashboard-access/` - who may read a dashboard and who may change one (#2212): the visibility rule by the products the user has a role on (`DashboardAccess`), the list, the page, the feeds and the top menu built for the viewer, every mutation behind `[AuthorizeIsAdmin]`.
 - `bar-stddev/` - per-bar standard deviation (#1509): storage (MemoryPack, appended field), exact compression of σ, Sensor API / Grafana / CSV output, the sensor page's Candlestick / Mean ± σ view and the dashboard `StdDev (σ)` property; also why the server builds against the in-repo DTO (`src/Directory.Build.targets`).
 - `authentication/` - authentication surfaces: the persisted Data Protection key ring behind cookie sessions and antiforgery tokens (#1633); bearer tokens live in `api-tokens/`.
 - `sso-login/` - the optional OpenID Connect sign-in of the web UI (#1782): `Oidc` settings with an environment-only client secret, provider username = HSM login, auto-created users without roles, `IsAdmin` from an optional provider group, absolute cookie lifetime, local logout.

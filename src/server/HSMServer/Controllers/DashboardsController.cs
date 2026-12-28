@@ -1,3 +1,4 @@
+using HSMServer.Attributes;
 using HSMServer.Authentication;
 using HSMServer.Dashboards;
 using HSMServer.Folders;
@@ -14,6 +15,14 @@ using NLog.Targets;
 
 namespace HSMServer.Controllers
 {
+    // #2212: a dashboard is a process-wide object with sources of every product, so an id found in
+    // the storage says nothing about the caller. Two rules, as everywhere in the web UI:
+    // - CHANGE is the admins' alone: every mutating action carries [AuthorizeIsAdmin], which the
+    //   page's controls always assumed.
+    // - READ is open to every signed-in user, but only through the Visible lookups below and the
+    //   view models built for the viewer: a dashboard, a panel or a source of a product the user has
+    //   no role on is answered exactly like an unknown one, and the feeds carry the visible sources
+    //   only. The rule itself is DashboardAccess.
     public class DashboardsController : BaseController
     {
         public static readonly JsonSerializerOptions SerializerOptions = new ()
@@ -34,12 +43,19 @@ namespace HSMServer.Controllers
 
 
         [HttpGet("Dashboards")]
-        public IActionResult Index() => View(_dashboards.GetValues().Select(d => new DashboardViewModel(d, GetAvailableFolders()).AttachUser(_userManager)).ToList());
+        public IActionResult Index()
+        {
+            var viewer = CurrentUser;
+
+            return View(_dashboards.GetValues().Where(d => d.IsVisibleTo(viewer))
+                .Select(d => new DashboardViewModel(d, GetAvailableFolders(), viewer).AttachUser(_userManager)).ToList());
+        }
 
 
         #region Dashboards
 
         [HttpGet]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> CreateDashboard()
         {
             await _dashboards.TryAdd(DashboardViewModel.ToDashboardAdd(CurrentUser), out var dashboard);
@@ -50,17 +66,21 @@ namespace HSMServer.Controllers
         [HttpGet("Dashboards/{dashboardId:guid}")]
         public async Task<IActionResult> EditDashboard(Guid dashboardId, bool isModify = false)
         {
-            if (TryGetBoard(dashboardId, out var dashboard))
+            if (TryGetVisibleBoard(dashboardId, out var dashboard))
             {
-                var vm = new DashboardViewModel(dashboard, GetAvailableFolders(), isModify);
+                // The edit mode is the admins': for anyone else the link that carries isModify=true opens the page for reading.
+                var vm = new DashboardViewModel(dashboard, GetAvailableFolders(), CurrentUser, isModify && CurrentUser.IsAdmin);
 
                 return View(nameof(EditDashboard), await vm.InitDashboardData());
             }
 
-            return Redirect("Dashboards");
+            // To the list, as for an unknown id. By action, not by a relative "Dashboards": from
+            // /Dashboards/{id} the browser would resolve that to /Dashboards/Dashboards, which is no route.
+            return RedirectToAction(nameof(Index));
         }
 
         [HttpPost("Dashboards/{dashboardId:guid?}")]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> EditDashboard([FromBody] EditDashBoardViewModel editDashboard, Guid dashboardId)
         {
             if (editDashboard is null)
@@ -99,6 +119,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpDelete("Dashboards/{dashboardId:guid}")]
+        [AuthorizeIsAdmin]
         public Task RemoveDashboard(Guid dashboardId) => _dashboards.TryRemove(new(dashboardId, CurrentInitiator));
 
         #endregion
@@ -106,6 +127,7 @@ namespace HSMServer.Controllers
         #region Panels
 
         [HttpGet]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> GetPanel(Guid dashboardId)
         {
             if (TryGetBoard(dashboardId, out var dashboard))
@@ -114,7 +136,7 @@ namespace HSMServer.Controllers
 
                 if (dashboard.TryAddPanel(newPanel))
                 {
-                    var vm = new PanelViewModel(newPanel, dashboard.Id, GetAvailableFolders());
+                    var vm = new PanelViewModel(newPanel, dashboard.Id, GetAvailableFolders(), CurrentUser);
 
                     return PartialView("_Panel", await vm.InitPanelData());
                 }
@@ -126,9 +148,9 @@ namespace HSMServer.Controllers
         [HttpGet("Dashboards/{dashboardId:guid}/{panelId:guid}/Switch")]
         public async Task<IActionResult> GetPanel(Guid dashboardId, Guid panelId)
         {
-            if (TryGetPanel(dashboardId, panelId, out var panel) && TryGetBoard(dashboardId, out var board))
+            if (TryGetVisiblePanel(dashboardId, panelId, out var panel) && TryGetBoard(dashboardId, out var board))
             {
-                var vm = new PanelViewModel(panel, dashboardId, GetAvailableFolders());
+                var vm = new PanelViewModel(panel, dashboardId, GetAvailableFolders(), CurrentUser);
                 
                 return PartialView("_Panel", await vm.InitPanelData(DateTime.UtcNow - board.DataPeriod));
             }
@@ -138,19 +160,21 @@ namespace HSMServer.Controllers
         
         [ApiExplorerSettings(IgnoreApi = true)]
         [Route("Dashboards/{dashboardId:guid}/{panelId:guid}")]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> AddDashboardPanel(Guid dashboardId, Guid panelId)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel))
             {
-                var vm = new PanelViewModel(panel, dashboardId, GetAvailableFolders());
+                var vm = new PanelViewModel(panel, dashboardId, GetAvailableFolders(), CurrentUser);
 
                 return View("AddDashboardPanel", await vm.InitPanelData());
             }
 
-            return Redirect("Dashboards");
+            return RedirectToAction(nameof(Index));
         }
         
         [HttpPut("Dashboards/{dashboardId:guid}/{panelId:guid}/DeleteSources")]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> DeleteSources(Guid dashboardId, Guid panelId, [FromBody] DeleteSourcesDto deleteSourcesDto)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel))
@@ -161,12 +185,14 @@ namespace HSMServer.Controllers
         }
 
         [HttpDelete("Dashboards/{dashboardId:guid}/{panelId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult RemovePanel(Guid dashboardId, Guid panelId)
         {
             return TryGetBoard(dashboardId, out var dashboard) && dashboard.TryRemovePanel(panelId) ? Ok() : NotFound();
         }
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult SaveDashboardPanel(Guid dashboardId, Guid panelId, PanelViewModel model)
         {
             if (string.IsNullOrEmpty(model.Name) || string.IsNullOrWhiteSpace(model.Name))
@@ -196,6 +222,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpPut("Dashboards/{dashboardId:guid}/Relayout")]
+        [AuthorizeIsAdmin]
         public IActionResult Relayout(Guid dashboardId, [FromQuery] int width)
         {
             return TryGetBoard(dashboardId, out var dashboard) && dashboard.AutofitPanels(width) ? Ok("Successfully relayout") : BadRequest("Couldn't relayout");
@@ -204,13 +231,14 @@ namespace HSMServer.Controllers
         [HttpGet("Dashboards/{dashboardId:guid}/PanelUpdate/{panelId:guid}")]
         public ActionResult<object> GetPanelUpdates(Guid dashboardId, Guid panelId)
         {
-            if (TryGetPanel(dashboardId, panelId, out var panel))
+            if (TryGetVisiblePanel(dashboardId, panelId, out var panel))
             {
-                var updates = panel.Sources.Select(x => new
-                {
-                    id = x.Key,
-                    update = x.Value.Source.GetSourceUpdates()
-                });
+                var updates = panel.VisibleSources(CurrentUser)
+                    .Select(source => new
+                    {
+                        id = source.Id,
+                        update = source.Source.GetSourceUpdates()
+                    });
 
                 return updates.ToList();
             }
@@ -219,6 +247,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpPut("Dashboards/{dashboardId:guid}/{panelId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult UpdatePanelSettings([FromBody] PanelUpdateDto panelUpdate, Guid dashboardId, Guid panelId)
         {
             if (panelUpdate is not null && TryGetPanel(dashboardId, panelId, out var panel))
@@ -238,10 +267,11 @@ namespace HSMServer.Controllers
         [HttpGet("Dashboards/{dashboardId:guid}/SourceUpdate/{panelId:guid}/{sourceId:guid}")]
         public IActionResult Source(Guid dashboardId, Guid panelId, Guid sourceId)
         {
-            return TryGetSource(dashboardId, panelId, sourceId, out var source) ? Json(source.Source.GetSourceUpdates()) : _emptyResult;
+            return TryGetVisibleSource(dashboardId, panelId, sourceId, out var source) ? Json(source.Source.GetSourceUpdates()) : _emptyResult;
         }
 
         [HttpGet("Dashboards/{dashboardId:guid}/{panelId:guid}/{sensorId:guid}")]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> GetSource(Guid sensorId, Guid dashboardId, Guid panelId, bool showProduct)
         {
             var error = string.Empty;
@@ -259,6 +289,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpPut("Dashboards/{dashboardId:guid}/{panelId:guid}/{sourceId:guid}")]
+        [AuthorizeIsAdmin]
         public async Task<IActionResult> UpdateSource([FromBody] PanelSourceUpdate update, Guid dashboardId, Guid panelId, Guid sourceId)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel) && panel.Sources.TryGetValue(sourceId, out var source))
@@ -284,12 +315,16 @@ namespace HSMServer.Controllers
         }
 
         [HttpDelete("Dashboards/{dashboardId:guid}/{panelId:guid}/{sensorId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult DeleteSource(Guid dashboardId, Guid panelId, Guid sensorId)
         {
             return TryGetPanel(dashboardId, panelId, out var panel) && panel.TryRemoveSource(sensorId) ? Ok() : NotFound("No source found to delete");
         }
 
+        // The form of a source in the panel's editor, which is the admins'. It renders what the client
+        // posts, and one thing more: the name of the folder whose id the client posts.
         [HttpPost]
+        [AuthorizeIsAdmin]
         public IActionResult GetSourceSettings([FromBody] DatasourceViewModel datasource) => PartialView("_SourceSettings", datasource);
 
         #endregion
@@ -297,6 +332,7 @@ namespace HSMServer.Controllers
         #region Templates
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/AddTemplate")]
+        [AuthorizeIsAdmin]
         public IActionResult AddTemplate(Guid dashboardId, Guid panelId)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel))
@@ -310,6 +346,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/UpdateTemplate")]
+        [AuthorizeIsAdmin]
         public IActionResult UpdateTemplate(Guid dashboardId, Guid panelId, TemplateViewModel template)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel) && panel.Subscriptions.TryGetValue(template.Id, out var subscription))
@@ -323,6 +360,7 @@ namespace HSMServer.Controllers
         }
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/DeleteTemplate/{templateId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult DeleteTemplate(Guid dashboardId, Guid panelId, Guid templateId)
         {
             if (TryGetPanel(dashboardId, panelId, out var panel))
@@ -333,18 +371,21 @@ namespace HSMServer.Controllers
 
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/ApplyTemplate/{templateId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult ApplyTemplate(Guid dashboardId, Guid panelId, Guid templateId) =>
             TryGetPanel(dashboardId, panelId, out var panel) && panel.TryStartScan(templateId)
                 ? Ok()
                 : NotFound("No such template to apply");
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/GetResultOfApplying/{templateId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult GetResultOfApplying(Guid dashboardId, Guid panelId, Guid templateId) =>
             TryGetSubscription(dashboardId, panelId, templateId, out var sub)
                 ? new JsonResult(sub.ScannedTask?.GetResult())
                 : NotFound("No such panel or tempalte");
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/CancelApplying/{templateId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult CancelApplying(Guid dashboardId, Guid panelId, Guid templateId)
         {
             if (TryGetSubscription(dashboardId, panelId, templateId, out var sub))
@@ -357,12 +398,27 @@ namespace HSMServer.Controllers
         }
 
         [HttpPost("Dashboards/{dashboardId:guid}/{panelId:guid}/ApplySources/{templateId:guid}")]
+        [AuthorizeIsAdmin]
         public IActionResult ApplySources(Guid dashboardId, Guid panelId, Guid templateId) =>
             TryGetPanel(dashboardId, panelId, out var panel) && panel.TryApplyScanResults(templateId, out var error)
                 ? Ok(error)
                 : NotFound("No such panel");
 
         #endregion
+
+        // ---- what the user may see: the lookups of the reading actions. An entity of a product the
+        // user has no role on is "not found" here, exactly like an unknown id.
+
+        private bool TryGetVisibleBoard(Guid id, out Dashboard board) =>
+            TryGetBoard(id, out board) && board.IsVisibleTo(CurrentUser);
+
+        private bool TryGetVisiblePanel(Guid boardId, Guid id, out Panel panel) =>
+            TryGetPanel(boardId, id, out panel) && panel.IsVisibleTo(CurrentUser);
+
+        private bool TryGetVisibleSource(Guid boardId, Guid panelId, Guid sourceId, out PanelDatasource source) =>
+            TryGetSource(boardId, panelId, sourceId, out source) && source.IsVisibleTo(CurrentUser);
+
+        // ---- the storage as it is: for the admins' actions only, which see every product.
 
         private bool TryGetBoard(Guid id, out Dashboard board) => _dashboards.TryGetValue(id, out board);
 

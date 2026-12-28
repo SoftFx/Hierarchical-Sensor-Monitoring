@@ -54,7 +54,8 @@ namespace HSMServer.Model.Dashboards
 
         public DashboardViewModel() { }
 
-        public DashboardViewModel(Dashboard dashboard, Dictionary<Guid, string> availableFolders, bool isModify = true)
+        /// <param name="viewer">The signed-in user the model is built for: it carries the panels that have a source they may see, with those sources only (#2212).</param>
+        public DashboardViewModel(Dashboard dashboard, Dictionary<Guid, string> availableFolders, User viewer, bool isModify = true)
         {
             _dashboard = dashboard;
 
@@ -63,7 +64,7 @@ namespace HSMServer.Model.Dashboards
             AuthorId = dashboard.AuthorId;
             Description = dashboard.Description;
             FromPeriod = dashboard.DataPeriod;
-            Panels = dashboard.Panels.Select(x => new PanelViewModel(x.Value, Id.Value, availableFolders)).ToList();
+            Panels = dashboard.VisiblePanels(viewer).Select(panel => new PanelViewModel(panel, Id.Value, availableFolders, viewer)).ToList();
 
             IsModify = isModify;
         }

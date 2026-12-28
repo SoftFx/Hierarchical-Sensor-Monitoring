@@ -1274,6 +1274,33 @@
             </summary>
             <param name="request">The changes: botName, botToken, isEnabled — every field optional.</param>
         </member>
+        <member name="T:HSMServer.Dashboards.DashboardAccess">
+            <summary>
+            The dashboards as one web user may read them (#2212).
+            <para>
+            A dashboard is a process-wide object, like the tree: it holds sources of every product, so an
+            id found in the dashboard storage says nothing about the caller. The pages, the partials and
+            the feeds of a dashboard are built from what this class hands out for the user, and the reading
+            actions of <see cref="T:HSMServer.Controllers.DashboardsController"/> answer "not found" for a dashboard, a
+            panel or a source the user cannot see.
+            </para>
+            <para>
+            The rule is the one the tree is built by (<see cref="M:HSMServer.Model.TreeViewModel.UserTreeAccess.IsRootProductVisibleTo(HSMServer.Model.Authentication.User,System.Guid)"/>):
+            a source is visible to a user who is an admin or holds any role on the root product of its
+            sensor. A panel is visible to a user who is not an admin with its first visible source, and a
+            dashboard with its first visible panel; one that has nothing to show them is not shown to them
+            at all. An admin sees every dashboard and panel as it is, an empty one too: it is theirs to
+            fill. Whether the user may CHANGE a dashboard is the second rule and not this class's: that is
+            the admins' alone (<c>[AuthorizeIsAdmin]</c> on every mutating action).
+            </para>
+            </summary>
+        </member>
+        <member name="M:HSMServer.Dashboards.DashboardAccess.VisibleSources(HSMServer.Dashboards.Panel,HSMServer.Model.Authentication.User)">
+            <summary>The sources of the panel the user may see. Nothing on the panel changes.</summary>
+        </member>
+        <member name="M:HSMServer.Dashboards.DashboardAccess.VisiblePanels(HSMServer.Dashboards.Dashboard,HSMServer.Model.Authentication.User)">
+            <summary>The panels of the dashboard the user may see. Nothing on the dashboard changes.</summary>
+        </member>
         <member name="P:HSMServer.DTOs.AddOrUpdateSensorRequestDto.TtlAlert">
             <summary>Backward compat: maps single TtlAlert to TtlAlerts list.</summary>
         </member>
@@ -2398,6 +2425,12 @@
         </member>
         <member name="M:HSMServer.Model.TimeIntervalViewModel.KeepsStoredFromParent(HSMServer.Model.TimeIntervalViewModel)">
             <summary>True when <paramref name="posted"/> keeps the item this view shows for a stored FromParent.</summary>
+        </member>
+        <member name="M:HSMServer.Model.Dashboards.DashboardViewModel.#ctor(HSMServer.Dashboards.Dashboard,System.Collections.Generic.Dictionary{System.Guid,System.String},HSMServer.Model.Authentication.User,System.Boolean)">
+            <param name="viewer">The signed-in user the model is built for: it carries the panels that have a source they may see, with those sources only (#2212).</param>
+        </member>
+        <member name="M:HSMServer.Model.Dashboards.PanelViewModel.#ctor(HSMServer.Dashboards.Panel,System.Guid,System.Collections.Generic.Dictionary{System.Guid,System.String},HSMServer.Model.Authentication.User)">
+            <param name="viewer">The signed-in user the model is built for: it carries the sources of the products they may see, and nothing else (#2212).</param>
         </member>
         <member name="T:HSMServer.Model.FileSensors.FileInfoDto">
             <summary>
