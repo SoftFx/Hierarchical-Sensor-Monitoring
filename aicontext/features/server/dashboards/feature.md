@@ -1,6 +1,6 @@
 # Feature: Dashboard panel subscriptions
 
-> Owner: server | Last reviewed: 2026-11-25 | Canonical: yes
+> Owner: server | Last reviewed: 2026-12-28 | Canonical: yes
 > Scope: how a dashboard panel gets its sources from a subscription (a path template), by a scan and by itself when a sensor appears or moves, and when the dashboard is stored.
 
 ---
@@ -14,7 +14,7 @@ A subscription adds sources in two ways:
 - **Scan and apply.** The user starts a scan, sees which sensors match, and applies it. Apply adds a source for every matched sensor the panel accepts and turns the subscription on (`IsSubscribed`).
 - **By itself, while it is on.** A sensor that is created, or moved (#1719), under a path the template covers is added without a user action. So is every sensor of a root product that was renamed or put into another folder: both change what the template and its folder filter cover for all the sensors of the product at once (`sensor-move/feature.md`).
 
-This document covers the subscriptions only. Panel layout, chart data and the dashboard UI are not described here.
+This document covers the subscriptions only. Panel layout, chart data and the dashboard UI are not described here. Who may read a dashboard and who may change one is `../dashboard-access/feature.md`.
 
 ## Invariants
 

@@ -2,6 +2,7 @@ using HSMCommon.Collections;
 using HSMCommon.Model;
 using HSMServer.Core.Model;
 using HSMServer.Dashboards;
+using HSMServer.Model.Authentication;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -54,24 +55,31 @@ public sealed class PanelViewModel
 
     public PanelViewModel() { }
 
-    public PanelViewModel(Panel panel, Guid dashboardId, Dictionary<Guid, string> availableFolders)
-    {
-        MainSensorType = panel.MainSensorType;
-        Name = panel.Name ?? DefaultName;
-        Description = panel.Description;
-        ShowProduct = panel.ShowProduct;
-        ShowProperties = panel.ShowProperties;
-        AggregateValues = panel.AggregateValues;
-        Id = panel.Id;
-        DashboardId = dashboardId;
+        /// <param name="viewer">The signed-in user the model is built for: it carries the sources of the products they may see, and nothing else (#2212).</param>
+        public PanelViewModel(Panel panel, Guid dashboardId, Dictionary<Guid, string> availableFolders, User viewer)
+        {
+            MainSensorType = panel.MainSensorType;
+            Name = panel.Name ?? DefaultName;
+            Description = panel.Description;
+            ShowProduct = panel.ShowProduct;
+            ShowProperties = panel.ShowProperties;
+            AggregateValues = panel.AggregateValues;
+            Id = panel.Id;
+            DashboardId = dashboardId;
 
-        Settings = panel.Settings;
-        YRange = panel.YRange;
+            Settings = panel.Settings;
+            YRange = panel.YRange;
 
-        Sources = new CDict<DatasourceViewModel>(panel.Sources.ToDictionary(y => y.Value.Id, x => BuildSourceViewModel(x.Value)));
-        Templates = new CDict<TemplateViewModel>(panel.Subscriptions.ToDictionary(y => y.Value.Id, x => new TemplateViewModel(x.Value, availableFolders)));
+            Sources = new CDict<DatasourceViewModel>(panel.VisibleSources(viewer).ToDictionary(source => source.Id, BuildSourceViewModel));
 
-        DatasourceViewModel BuildSourceViewModel(PanelDatasource source)
+            // The templates belong to the panel's editor, which is the admins' alone: a model built for anyone else carries none.
+            var isAdmin = viewer?.IsAdmin == true;
+
+            Templates = new CDict<TemplateViewModel>(isAdmin
+                ? panel.Subscriptions.ToDictionary(y => y.Value.Id, x => new TemplateViewModel(x.Value, availableFolders))
+                : new Dictionary<Guid, TemplateViewModel>());
+
+            DatasourceViewModel BuildSourceViewModel(PanelDatasource source)
         {
             if (source.Sensor.LastUpdate > LastUpdate)
                 LastUpdate = source.Sensor.LastUpdate;

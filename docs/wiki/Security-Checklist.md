@@ -28,8 +28,8 @@ Keep the number of administrators small. For single sign-on see
 [Users, Roles and SSO](Users-Roles-and-SSO).
 
 **Keep the web UI inside your network or behind single sign-on.** While single sign-on is off, anyone who
-can open the web UI can register an account. It has no roles and sees no products, but every signed-in
-account can open and change the [dashboards](Dashboards).
+can open the web UI can register an account. It has no roles: it sees no products and no
+[dashboards](Dashboards).
 
 ## 3. Hand out access keys per source
 

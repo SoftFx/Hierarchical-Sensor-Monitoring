@@ -1,0 +1,28 @@
+@using HSMServer.Constants
+@using HSMServer.Controllers
+@using HSMServer.Dashboards
+@using HSMServer.Model.Authentication
+
+@inject IDashboardManager Dashboards
+
+@{
+    // #2212: the dashboards the signed-in user may read, by the rule of the list page (DashboardAccess).
+    var dashboards = Dashboards.GetValues().Where(d => d.IsVisibleTo(Context.User as User)).ToList();
+}
+
+@if (dashboards.Count > 0)
+{
+    <a class="nav-link dropdown-toggle dropdown-toggle-split" role="button" data-bs-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
+        <span class="sr-only">List</span>
+    </a>
+    <ul class="dropdown-menu">
+        @foreach (var dashboard in dashboards)
+        {
+            <li>
+                <a class="dropdown-item" asp-controller="@ViewConstants.DashboardsController" asp-action="@nameof(DashboardsController.EditDashboard)" asp-route-dashboardId="@dashboard.Id">
+                    @dashboard.Name
+                </a>
+            </li>
+        }
+    </ul>
+}

@@ -13,7 +13,8 @@ password, or through your identity provider (single sign-on).
 | Manager | a folder | Also change the folder: its settings, chats, members |
 | Administrator | the user | Everything on the server: users, all products, settings, chats, schedules, updates |
 
-Dashboards are the exception: every signed-in user sees and can change all of them.
+On the [dashboards](Dashboards) a Viewer and a Manager see the sensors of their own products, and only
+an administrator creates and changes dashboards.
 
 A product or a sensor you have no role for is not shown, and its address answers as if it did not
 exist. A role on a product covers everything below it; there are no roles on single nodes or
@@ -38,8 +39,7 @@ A Manager of the product or folder can do this too; it does not need an administ
 ## People can register themselves
 
 While single sign-on is off, anyone who can open the web UI can create an account at
-`/Account/Registration`. Such an account has no roles and sees no products, but it can open and change
-the [dashboards](Dashboards), which have no roles. So:
+`/Account/Registration`. Such an account has no roles: it sees no products and no dashboards. Still:
 
 - keep the web UI inside your network, or turn on single sign-on, which switches registration off;
 - look through **Configuration → Users** from time to time and delete accounts you do not know, above all
