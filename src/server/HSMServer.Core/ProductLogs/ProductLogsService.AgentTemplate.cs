@@ -71,15 +71,16 @@ namespace HSMServer.Core.ProductLogs
                     return;
             }
 
-            _agentTemplateCreated = TryWrite(() => _database.PutLogSettings(LogSettings(_globalMasking, _globalMaskingRevision, true)),
+            _agentTemplateCreated = TryWrite(() => _database.PutLogSettings(LogSettings(_globalMasking, _globalMaskingRevision, true, _serverTemplateCreated)),
                 "The creation of the agent's template could not be recorded");
         }
 
-        private static LogSettingsEntity LogSettings(IReadOnlyList<LogMaskingRule> masking, long revision, bool agentTemplateCreated) => new()
+        private static LogSettingsEntity LogSettings(IReadOnlyList<LogMaskingRule> masking, long revision, bool agentTemplateCreated, bool serverTemplateCreated) => new()
         {
             MaskingRules = [.. masking.Select(ProductLogsEntityMapper.ToEntity)],
             Revision = revision,
             AgentTemplateCreated = agentTemplateCreated,
+            ServerTemplateCreated = serverTemplateCreated,
         };
 
         // Whether the first report of the product's agent gives the product the agent's template: it has none, and no other

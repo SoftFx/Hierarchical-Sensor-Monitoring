@@ -50,7 +50,7 @@
 # profile; without it this file starts exactly app and caddy. See .env.example.
 
 # Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
-# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs, not this output.
+# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs; this output repeats the general one.
 x-hsm-logging: &hsm-logging
   driver: json-file
   options:
@@ -110,6 +110,9 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
+      # HSM's general log in this container's output too, one JSON object a line. Product logs read it from there:
+      # the built-in "HSM Server template" names the container hsm-server.
+      Logs__Console: 'true'
       # Product logs, bundled store (#2036): the switch (LogStore.Mode = Bundled in Config/appsettings.json takes
       # effect only with HSM_LOGS_MODE=bundled), and the retention and disk cap of each class, the same values its
       # store runs with. HSM tells agents to keep an uploaded log file at least that long; the disk cap is only shown
