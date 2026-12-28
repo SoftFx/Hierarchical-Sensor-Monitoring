@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using HSMCommon.Constants;
@@ -46,13 +47,20 @@ namespace HSMServer.Core.ProductLogs
             del(.source_type)
             """;
 
+        private const string ServerTemplateDescription = "The HSM server's own log";
+
+        // The template was made and given (or the product had its own way): neither is done again.
         private bool _serverTemplateCreated;
 
 
         /// <summary>The template as a server first creates it: the module "server", read from the server's container.</summary>
-        public static LogProductType ServerTemplate() =>
-            WithModule(new LogProductType { Name = ServerTemplateName, Description = "The HSM server's own log" }, null,
+        public static LogProductType ServerTemplate()
+        {
+            var type = WithModule(new LogProductType { Name = ServerTemplateName, Description = ServerTemplateDescription }, null,
                 new LogTemplateModule(ServerModuleName, true, ServerContainerName, [new LogTemplateSource(null, null, null, null, ServerLogVrl)])).Value;
+
+            return type with { Modules = [.. type.Modules.Select(m => m with { DefaultContainer = m.DefaultContainer with { EnteredAt = DateTime.UtcNow } })] };
+        }
 
         // Once for a server, as the agents' template: what an administrator changes, deletes or chooses later stays.
         private void CreateServerTemplate()
@@ -60,29 +68,37 @@ namespace HSMServer.Core.ProductLogs
             if (_serverTemplateCreated || _unreadableRows.Contains(LogSettingsRowKey) || _unreadableRows.Contains(TypeRowKey(ServerTemplateName)))
                 return;
 
-            if (!_types.ContainsKey(ServerTemplateName)
-                && !SaveType(ServerTemplate(), InitiatorInfo.AsSystemInfo("built-in template"), [new("Product type", "", ServerTemplateName)]).Success)
+            if (_types.TryGetValue(ServerTemplateName, out var existing))
+            {
+                // An administrator's template that had the name before: not this one, so nobody is given it.
+                if (existing.Description != ServerTemplateDescription)
+                    return;
+            }
+            else if (!SaveType(ServerTemplate(), InitiatorInfo.AsSystemInfo("built-in template"), [new("Product type", "", ServerTemplateName)]).Success)
                 return;
 
-            if (_cache.GetProducts().FirstOrDefault(IsSelfMonitoring) is { } product)
-                GiveServerTemplate(product);
+            // Refused (the product's row cannot be read, say): tried again at the next start.
+            if (_cache.GetProducts().FirstOrDefault(IsSelfMonitoring) is { } product && !GiveServerTemplate(product))
+                return;
 
             _serverTemplateCreated = TryWrite(() => _database.PutLogSettings(LogSettings(_globalMasking, _globalMaskingRevision, _agentTemplateCreated, true)),
                 "The creation of the server's template could not be recorded");
         }
 
         // The self-monitoring product gets the template when nothing else says how its logs are read. A new server makes
-        // the product after this service has started: it gets the template then.
-        private void GiveServerTemplate(ProductModel product)
+        // the product after this service has started: it gets the template then. False when the write was refused.
+        private bool GiveServerTemplate(ProductModel product)
         {
             if (!_types.ContainsKey(ServerTemplateName) || ModelOf(product) is not { ProductType: null, Sources.Count: 0, ModuleFolders.Count: 0, ModuleContainers.Count: 0 })
-                return;
+                return true;
 
             var given = SetProductType(product.Id, ServerTemplateName, InitiatorInfo.AsSystemInfo("the server's own log"));
 
             if (!given.Success)
                 _logger.Warn($"The product '{product.DisplayName}' did not get the template '{ServerTemplateName}': " +
                              (given.Message ?? string.Join(" ", (given.Errors ?? new Dictionary<string, string[]>()).SelectMany(e => e.Value))));
+
+            return given.Success;
         }
 
         private static bool IsSelfMonitoring(ProductModel product) =>

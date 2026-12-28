@@ -1868,7 +1868,7 @@ namespace HSMServer.Core.ProductLogs
                         case ActionType.Add:
                             _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
 
-                            if (IsSelfMonitoring(product))
+                            if (_serverTemplateCreated && IsSelfMonitoring(product))
                                 GiveServerTemplate(product);
                             break;
 

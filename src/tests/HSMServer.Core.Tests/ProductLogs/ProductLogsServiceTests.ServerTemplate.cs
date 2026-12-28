@@ -2,9 +2,11 @@ using System;
 using System.Linq;
 using System.Threading.Tasks;
 using HSMCommon.Constants;
+using HSMServer.Core.DataLayer;
 using HSMDatabase.AccessManager.DatabaseEntities.ProductLogs;
 using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
+using Moq;
 using Xunit;
 
 namespace HSMServer.Core.Tests.ProductLogs
@@ -25,6 +27,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             var module = Assert.Single(ProductLogsService.TemplateModules(type));
             Assert.Equal((ProductLogsService.ServerModuleName, true, ProductLogsService.ServerContainerName), (module.Name, module.Docker, module.Place));
             Assert.NotNull(Assert.Single(module.Sources).Vrl);
+            Assert.InRange(Assert.Single(type.Modules).DefaultContainer.EnteredAt, DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow);
         }
 
         // A new server: the self-monitoring product is made after the service has started.
@@ -67,6 +70,41 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             Assert.Equal("Mine template", TemplateOf(service, self));
             Assert.True(service.GetProductType(ProductLogsService.ServerTemplateName).Success);
+        }
+
+
+        // A template an administrator made under the name (the own template of a product "HSM Server", say) reads something else.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnAdministratorsTemplateOfTheSameName_IsNotGiven(bool productFirst)
+        {
+            _databaseCoreManager.DatabaseCore.PutLogProductType(new LogProductTypeEntity { Name = ProductLogsService.ServerTemplateName });
+            var self = productFirst ? await SelfMonitoringAsync() : null;
+            var service = CreateService();
+            self ??= await SelfMonitoringAsync();
+
+            Assert.Null(TemplateOf(service, self));
+            Assert.Empty(service.GetProductType(ProductLogsService.ServerTemplateName).Value.Modules);
+        }
+
+        // The assignment is refused at one start: the next one makes it.
+        [Fact]
+        public async Task ARefusedAssignment_IsMadeAtTheNextStart()
+        {
+            var self = await SelfMonitoringAsync();
+            var database = new Mock<IDatabaseCore>();
+            database.Setup(d => d.GetAllLogProductTypes()).Returns(_databaseCoreManager.DatabaseCore.GetAllLogProductTypes());
+            database.Setup(d => d.GetAllProductLogs()).Returns(_databaseCoreManager.DatabaseCore.GetAllProductLogs());
+            database.Setup(d => d.GetAllFolderLogTenants()).Returns(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants());
+            database.Setup(d => d.PutLogProductType(It.IsAny<LogProductTypeEntity>())).Callback<LogProductTypeEntity>(_databaseCoreManager.DatabaseCore.PutLogProductType);
+            database.Setup(d => d.PutLogSettings(It.IsAny<LogSettingsEntity>())).Callback<LogSettingsEntity>(_databaseCoreManager.DatabaseCore.PutLogSettings);
+            database.Setup(d => d.PutProductLogs(It.IsAny<ProductLogsEntity>())).Throws(new InvalidOperationException("the disk is full"));
+
+            using (var refused = new ProductLogsService(database.Object, _valuesCache, _journal.Object, new UnconfiguredLogStore()))
+                Assert.Null(TemplateOf(refused, self));
+
+            Assert.Equal(ProductLogsService.ServerTemplateName, TemplateOf(CreateService(), self));
         }
 
 
