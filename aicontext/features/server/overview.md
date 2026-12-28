@@ -138,9 +138,13 @@ TypeScript 5.3 + Webpack 5:
   (`TreeValuesCache.TryGetKey`, `ErrorMasterKey`; the telemetry middleware runs that check before
   any controller, so the `key.IsMaster` branch of Grafana's `GetMetrics` is never reached), and a
   key that can be made but not used is a trap. `AccessKeysController.NewAccessKey` (POST) answers
-  a new key without a product with the dialog again, `Product is required.` under the field, and
-  adds nothing; the admin's dialog (`NewServerAccessKey`, every product to choose from) opens on
-  a disabled "Choose a product" and no longer preselects anything. The master keys made before
+  a new master key with the dialog again, `Product is required.` under the field, and adds
+  nothing; the admin's dialog (`NewServerAccessKey`, every product to choose from) opens on a
+  disabled "Choose a product" and no longer preselects anything — its select is never disabled,
+  with a single product on the server too (a disabled select posts nothing, and that dialog
+  carries no hidden product input; the select is disabled only where the product is decided
+  outside it and travels in the hidden input: a dialog opened from a product, or an edit). The
+  master keys made before
   stay stored and remain the admins' alone: `Configuration → Access keys` shows them with
   `Unusable` in the State column whatever their state (`AccessKeyViewModel.IsMaster`), their edit
   dialog says the same, and rename, block and remove work as before (`ModifyAccessKey` is

@@ -88,10 +88,10 @@ namespace HSMServer.Controllers
         public IActionResult NewAccessKey(EditAccessKeyViewModel key)
         {
             // A key is issued for one product (#2213). "All products" is gone from the form, and a
-            // new key posted without a product is not made: it would be stored and listed as
+            // new master key posted all the same is not made: it would be stored and listed as
             // active, and refused by the server in every request. The master keys made before
             // stay where they are: listed for admins with the unusable mark, and removable.
-            if (key.SelectedProductId == Guid.Empty)
+            if (key.IsMaster)
                 ModelState.AddModelError(nameof(key.SelectedProductId), ProductNotSelected);
 
             if (!ModelState.IsValid)

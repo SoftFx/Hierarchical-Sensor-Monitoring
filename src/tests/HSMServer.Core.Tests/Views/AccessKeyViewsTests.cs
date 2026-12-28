@@ -48,6 +48,20 @@ namespace HSMServer.Core.Tests.Views
         }
 
         [Fact]
+        public async Task AdminDialog_WithASingleProduct_KeepsItChoosable()
+        {
+            // A disabled select posts nothing, and this dialog carries no hidden product input: with
+            // one product on the server the admin would never get past "Product is required.".
+            var form = new EditAccessKeyViewModel { Products = [_product], ReturnType = AccessKeyReturnType.Table };
+
+            var html = await Render("~/Views/AccessKeys/_NewAccessKey.cshtml", form);
+
+            Assert.DoesNotContain("disabled", Select(html));
+            AssertSelected(html, "Choose a product");
+            AssertNotSelected(html, "payroll");
+        }
+
+        [Fact]
         public async Task AdminDialog_ShowsTheRefusalUnderTheProduct()
         {
             // The action answers a form without a product with the dialog and the error on the field.
@@ -63,11 +77,13 @@ namespace HSMServer.Core.Tests.Views
         [Fact]
         public async Task ProductDialog_OffersThatProductOnly()
         {
-            // The dialog opened from a product's settings: the product is the dialog's, already chosen.
+            // The dialog opened from a product's settings: the product is the dialog's, already chosen
+            // and carried by a hidden input, so the select is disabled and only shows it.
             var form = new EditAccessKeyViewModel { Products = [_product], SelectedProductId = _product.Id };
 
             var html = await Render("~/Views/AccessKeys/_NewAccessKey.cshtml", form);
 
+            Assert.Contains("disabled", Select(html));
             Assert.DoesNotContain("All products", html);
             Assert.DoesNotContain("Choose a product", html);
             AssertSelected(html, "payroll");
@@ -125,11 +141,18 @@ namespace HSMServer.Core.Tests.Views
         private Task<string> Render(string view, object model, Action<ViewDataDictionary> viewData = null) =>
             ViewRenderer.RenderAsync(view, model, _admin, services => services.AddSingleton(new Mock<IUserManager>().Object), viewData);
 
-        private static string Option(string html, string text)
-        {
-            var match = Regex.Match(html, $"<option[^>]*>{Regex.Escape(text)}</option>");
+        // The product select: the first one of the form (the second is the expiration).
+        private static string Select(string html) =>
+            Match(html, "<select[^>]*>", "select");
 
-            Assert.True(match.Success, $"no option '{text}' in the page");
+        private static string Option(string html, string text) =>
+            Match(html, $"<option[^>]*>{Regex.Escape(text)}</option>", $"option '{text}'");
+
+        private static string Match(string html, string pattern, string what)
+        {
+            var match = Regex.Match(html, pattern);
+
+            Assert.True(match.Success, $"no {what} in the page");
             return match.Value;
         }
 
