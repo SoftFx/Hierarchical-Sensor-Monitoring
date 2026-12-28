@@ -48,7 +48,7 @@ sensor values.
 | Term | Meaning |
 |---|---|
 | Tree | The **Home** page: your folders, products, nodes and sensors. Choose a sensor to see its graph, its table of values and its alerts. See [Web UI Tour](Web-UI-Tour). |
-| Dashboard | A page with charts of several sensors, from one product or many. It belongs to no product and has no roles: every signed-in user sees and can change all dashboards. See [Dashboards](Dashboards). |
+| Dashboard | A page with charts of several sensors, from one product or many. It belongs to no product. Only administrators create and change dashboards; everyone else sees only the dashboards that have a sensor of a product they have a role for. See [Dashboards](Dashboards). |
 | Panel | One chart on a dashboard. Sensors are added to it one by one, or by a path pattern. |
 | Grafana | A separate program for charts. It can read the sensors you enable for it. See [Grafana](Grafana). |
 

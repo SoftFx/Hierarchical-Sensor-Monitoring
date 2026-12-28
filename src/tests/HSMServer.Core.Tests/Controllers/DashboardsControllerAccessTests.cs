@@ -42,17 +42,21 @@ namespace HSMServer.Core.Tests.Controllers
         {
             using var tree = await Tree();
 
-            // The foreign board holds a source of a product the member has no role on: not listed.
-            var board = Assert.Single(Listed(tree.Controller(tree.Member)));
+            // A Viewer and a Manager of the product read the same.
+            foreach (var user in new[] { tree.Member, tree.Manager })
+            {
+                // The foreign board holds a source of a product they have no role on: not listed.
+                var board = Assert.Single(Listed(tree.Controller(user)));
 
-            Assert.Equal(tree.Board.Id, board.Id);
+                Assert.Equal(tree.Board.Id, board.Id);
 
-            // Of the board's three panels (mixed, theirs, empty) the member sees the one with own/cpu.
-            var mixed = Assert.Single(board.Panels);
+                // Of the board's three panels (mixed, theirs, empty) they see the one with own/cpu.
+                var mixed = Assert.Single(board.Panels);
 
-            Assert.Equal(tree.Mixed.Id, mixed.Id);
-            Assert.Equal(tree.OwnCpu.Id, Assert.Single(mixed.Sources.Values).SensorId);
-            Assert.Empty(mixed.Templates);
+                Assert.Equal(tree.Mixed.Id, mixed.Id);
+                Assert.Equal(tree.OwnCpu.Id, Assert.Single(mixed.Sources.Values).SensorId);
+                Assert.Empty(mixed.Templates);
+            }
         }
 
         [Fact]
@@ -156,16 +160,22 @@ namespace HSMServer.Core.Tests.Controllers
         {
             using var tree = await Tree();
 
-            // The member sees nothing of the foreign board; nobody sees nothing of either.
+            // The member sees nothing of the foreign board; nobody sees nothing of either. Both land
+            // on the list, by the action: a relative "Dashboards" sent from /Dashboards/{id} is
+            // resolved by the browser to /Dashboards/Dashboards, which is no route.
             foreach (var (user, board) in new[] { (tree.Member, tree.ForeignBoard), (tree.Nobody, tree.Board), (tree.Nobody, tree.ForeignBoard) })
             {
                 var controller = tree.Controller(user);
 
-                var refused = Assert.IsType<RedirectResult>(await controller.EditDashboard(board.Id));
-                var unknown = Assert.IsType<RedirectResult>(await controller.EditDashboard(Guid.NewGuid()));
+                var refused = Assert.IsType<RedirectToActionResult>(await controller.EditDashboard(board.Id));
+                var unknown = Assert.IsType<RedirectToActionResult>(await controller.EditDashboard(Guid.NewGuid()));
 
-                Assert.Equal(unknown.Url, refused.Url);
+                Assert.Equal(nameof(DashboardsController.Index), refused.ActionName);
+                Assert.Equal(unknown.ActionName, refused.ActionName);
+                Assert.Equal(unknown.ControllerName, refused.ControllerName);
                 Assert.Equal(unknown.Permanent, refused.Permanent);
+                Assert.Null(unknown.RouteValues);
+                Assert.Null(refused.RouteValues);
             }
         }
 
@@ -195,7 +205,7 @@ namespace HSMServer.Core.Tests.Controllers
 
             tree.Member.ProductsRoles.Clear();
 
-            Assert.Equal("Dashboards", Assert.IsType<RedirectResult>(await controller.EditDashboard(tree.Board.Id)).Url);
+            Assert.Equal(nameof(DashboardsController.Index), Assert.IsType<RedirectToActionResult>(await controller.EditDashboard(tree.Board.Id)).ActionName);
         }
 
 
@@ -284,9 +294,9 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
 
-        // ---- changing: the admins' alone
+        // ---- the admins' alone: every change, and the helper of the editor that names a folder
 
-        public static IEnumerable<object[]> Mutations() => new[]
+        public static IEnumerable<object[]> AdminOnly() => new[]
         {
             (nameof(DashboardsController.CreateDashboard), 0),            // makes a board
             (nameof(DashboardsController.EditDashboard), 2),              // POST: the board and its panels' places
@@ -299,6 +309,7 @@ namespace HSMServer.Core.Tests.Controllers
             (nameof(DashboardsController.Relayout), 2),
             (nameof(DashboardsController.DeleteSources), 3),
             (nameof(DashboardsController.GetSource), 4),                  // adds a source by a sensor id
+            (nameof(DashboardsController.GetSourceSettings), 1),          // the editor's form of a source: names the folder the client posts
             (nameof(DashboardsController.UpdateSource), 4),
             (nameof(DashboardsController.DeleteSource), 3),
             (nameof(DashboardsController.AddTemplate), 2),
@@ -311,9 +322,9 @@ namespace HSMServer.Core.Tests.Controllers
         }.Select(row => new object[] { row.Item1, row.Item2 });
 
         [Theory]
-        [MemberData(nameof(Mutations))]
+        [MemberData(nameof(AdminOnly))]
         [Trait("Category", "Dashboard access")]
-        public async Task Mutation_IsRefusedToEveryoneButAnAdmin(string action, int arguments)
+        public async Task AdminOnlyAction_IsRefusedToEveryoneButAnAdmin(string action, int arguments)
         {
             using var tree = await Tree();
 
@@ -327,7 +338,7 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         // Every action of the controller is one or the other: a reading action that filters by the
-        // user, or a mutation behind [AuthorizeIsAdmin]. A new action is neither until it is one.
+        // user, or one behind [AuthorizeIsAdmin]. A new action is neither until it is one.
         [Fact]
         [Trait("Category", "Dashboard access")]
         public void EveryAction_IsAReadingAction_OrTheAdmins()
@@ -338,7 +349,7 @@ namespace HSMServer.Core.Tests.Controllers
                 var isRead = Reads.Contains(signature);
 
                 Assert.True(isRead != action.IsDefined(typeof(AuthorizeIsAdminAttribute), inherit: false),
-                    $"{signature} is " + (isRead ? "a reading action and must stay open" : "a mutation and must carry [AuthorizeIsAdmin]"));
+                    $"{signature} is " + (isRead ? "a reading action and must stay open" : "the admins' and must carry [AuthorizeIsAdmin]"));
             }
         }
 
@@ -349,7 +360,6 @@ namespace HSMServer.Core.Tests.Controllers
             $"{nameof(DashboardsController.GetPanel)}(Guid, Guid)",
             $"{nameof(DashboardsController.GetPanelUpdates)}(Guid, Guid)",
             $"{nameof(DashboardsController.Source)}(Guid, Guid, Guid)",
-            $"{nameof(DashboardsController.GetSourceSettings)}(DatasourceViewModel)",
         ];
 
         [Fact]
@@ -401,9 +411,9 @@ namespace HSMServer.Core.Tests.Controllers
             return ids;
         }
 
-        // What a request of the mutation carries: a value for a value parameter, nothing for a model.
-        // The mutation is told from a reading overload of its name (EditDashboard, GetPanel) by the
-        // admin gate every mutation carries.
+        // What a request of the admins' action carries: a value for a value parameter, nothing for a
+        // model. The action is told from a reading overload of its name (EditDashboard, GetPanel) by
+        // the admin gate every one of them carries.
         private static object[] Request(string action, int arguments)
         {
             var method = typeof(DashboardsController).GetMethods(BindingFlags.Public | BindingFlags.Instance)

@@ -74,7 +74,9 @@ namespace HSMServer.Controllers
                 return View(nameof(EditDashboard), await vm.InitDashboardData());
             }
 
-            return Redirect("Dashboards");
+            // To the list, as for an unknown id. By action, not by a relative "Dashboards": from
+            // /Dashboards/{id} the browser would resolve that to /Dashboards/Dashboards, which is no route.
+            return RedirectToAction(nameof(Index));
         }
 
         [HttpPost("Dashboards/{dashboardId:guid?}")]
@@ -168,7 +170,7 @@ namespace HSMServer.Controllers
                 return View("AddDashboardPanel", await vm.InitPanelData());
             }
 
-            return Redirect("Dashboards");
+            return RedirectToAction(nameof(Index));
         }
         
         [HttpPut("Dashboards/{dashboardId:guid}/{panelId:guid}/DeleteSources")]
@@ -319,8 +321,10 @@ namespace HSMServer.Controllers
             return TryGetPanel(dashboardId, panelId, out var panel) && panel.TryRemoveSource(sensorId) ? Ok() : NotFound("No source found to delete");
         }
 
-        // Open to every signed-in user: it renders the source settings the client posts and reads nothing of the server.
+        // The form of a source in the panel's editor, which is the admins'. It renders what the client
+        // posts, and one thing more: the name of the folder whose id the client posts.
         [HttpPost]
+        [AuthorizeIsAdmin]
         public IActionResult GetSourceSettings([FromBody] DatasourceViewModel datasource) => PartialView("_SourceSettings", datasource);
 
         #endregion
