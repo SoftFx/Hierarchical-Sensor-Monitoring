@@ -2,6 +2,8 @@ using HSMServer.Core.Model;
 using HSMServer.Core.ProductLogs;
 using HSMServer.Core.ProductLogs.Host;
 using HSMServer.Core.TableOfChanges;
+using HSMServer.Model.ManagementApi.ProductLogs;
+using Moq;
 using System.Linq;
 using System.Threading.Tasks;
 using Xunit;
@@ -165,6 +167,10 @@ namespace HSMServer.Core.Tests.ProductLogs
 
             var system = SystemLog(logs, hosts, product);
             Assert.Equal((ModuleLogState.OtherProduct, ModuleLogStates.StoredInOtherProduct), (system.State, system.Text));
+
+            // The page knows it, so it shows no "0 errors, No lines" for lines that are elsewhere.
+            var details = new ProductLogsTemplatesService(logs, hosts, null).GetDetails(product.Id, Mock.Of<IProductLogsAccess>(a => a.CanRead == true)).Value;
+            Assert.Equal(["system"], details.Modules.Where(m => m.StoredElsewhere).Select(m => m.Module));
         }
     }
 }

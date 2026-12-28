@@ -33,8 +33,8 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
     public sealed record LogProductErrorsDto(Guid ProductId, long Errors, string ErrorsUrl);
 
 
-    // LastLine: null when the store holds no line of the module.
-    public sealed record LogModuleActivityDto(string Module, long Errors, string ErrorsUrl, DateTime? LastLine);
+    // LastLine: null when the store holds no line of the module, or, without LastLineKnown, did not say.
+    public sealed record LogModuleActivityDto(string Module, long Errors, string ErrorsUrl, DateTime? LastLine, bool LastLineKnown = true);
 
 
     public sealed partial class ProductLogsTemplatesService
@@ -69,7 +69,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
             try
             {
-                var answer = view is not null ? await ProductActivityAsync(view, limited.Token) : await GridActivityAsync(limited.Token);
+                var answer = view is not null ? await ProductActivityAsync(view, limited.Token, token) : await GridActivityAsync(limited.Token);
 
                 return answer is null ? unknown : ManagementReadResult<LogActivityDto>.Ok(answer);
             }
@@ -101,7 +101,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             return !answered ? null : new LogActivityDto { Available = true, Products = [.. counts.Select(c => ErrorsOf(c.Key, c.Value))] };
         }
 
-        private async Task<LogActivityDto> ProductActivityAsync(ProductLogsView view, CancellationToken token)
+        private async Task<LogActivityDto> ProductActivityAsync(ProductLogsView view, CancellationToken token, CancellationToken caller)
         {
             var productId = view.ProductId;
 
@@ -117,17 +117,31 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             // lines and not everything it keeps.
             var silent = expected.Where(m => !modules.ContainsKey(m)).ToList();
 
-            if (silent.Count > 0 && !await ReadAsync([productId], target => LogSensorQueries.LastOfModules(target.StreamFields, silent), Add, token))
-                return null;
+            var silentKnown = silent.Count == 0 || await ReadSilentAsync();
 
             return new LogActivityDto
             {
                 Available = true,
                 Products = [ErrorsOf(productId, total)],
-                Modules = [.. expected.Union(modules.Keys, StringComparer.Ordinal).Select(name => modules.TryGetValue(name, out var m)
-                    ? new LogModuleActivityDto(name, m.Errors.Total, ErrorsUrlOf(productId, m.Errors, name), m.LastLine)
+                Modules = [.. expected.Union(modules.Keys, StringComparer.Ordinal).Select(name =>
+                    // Answered in part (one class of two), a line found may not be the last one.
+                    !silentKnown && silent.Contains(name) ? new LogModuleActivityDto(name, 0, null, null, false)
+                    : modules.TryGetValue(name, out var m) ? new LogModuleActivityDto(name, m.Errors.Total, ErrorsUrlOf(productId, m.Errors, name), m.LastLine)
                     : new LogModuleActivityDto(name, 0, null, null))],
             };
+
+            // The errors are counted by now: a store that fails or is too slow here leaves only the last lines unknown.
+            async Task<bool> ReadSilentAsync()
+            {
+                try
+                {
+                    return await ReadAsync([productId], target => LogSensorQueries.LastOfModules(target.StreamFields, silent), Add, token);
+                }
+                catch (OperationCanceledException) when (!caller.IsCancellationRequested)
+                {
+                    return false;
+                }
+            }
 
             void Add(LogStoreTarget target, IReadOnlyDictionary<string, string> row)
             {
