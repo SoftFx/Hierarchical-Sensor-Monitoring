@@ -155,21 +155,27 @@ TypeScript 5.3 + Webpack 5:
 - The Grafana JSON data source reads under the key's product and permission (#2211).
   `JsonDatasourceController` takes the caller from what the telemetry middleware resolved
   (`HttpContext.TryGetPublicApiInfo`: the key of the `Key` header with its root product — an
-  unknown, blocked, expired or master key is already answered 406 there) and no longer looks the
-  key up itself. Every action requires `CanReadSensorData` (`AccessKeyModel.IsValid`), the
-  connection test included, so that "Save & test" in Grafana refuses a key the data source could
-  not use. Every id a request names must be the key's own: `metrics` returns the key's product
-  alone; `metric-payload-options` with `name: Sensor` answers for the key's product id only, and
-  with `name: Type` for a sensor under it only; `query` checks every target before any history is
-  read and is refused whole when one names a sensor of another root product
-  (`SensorNodeViewModel.RootProduct`). An unknown sensor id in a target is skipped as before. A
-  refusal is the Sensor API's access error — 406 with the reason as a plain-text body, and one WARN
-  without a stack trace in the log, as every refused key (`JsonDatasourceController.Refuse`):
-  `AccessKey doesn't have CanReadSensorData.`, `The chosen product is not the product of the
-  key.`, `The chosen sensor is not in the product of the key.`, `An access key is required`
-  (`GrafanaDatasourceTests`, on a real listener through the real middleware). Before, the actions
-  looked the key up and then trusted the product and sensor ids of the request: a sending-only key
-  of one product listed the Grafana-enabled sensors of another and read their history.
+  unknown, blocked, expired or master key, or one of a node below a root product, is already
+  answered 406 there) and no longer looks the key up itself. Every action requires
+  `CanReadSensorData` (`AccessKeyModel.IsValid`), the connection test included, so that "Save &
+  test" in Grafana refuses a key the data source could not use. Every id a request is answered by
+  must be the key's own: `metrics` returns the key's product alone; `metric-payload-options` with
+  `name: Sensor` answers for the key's product id only, and with `name: Type` for a sensor under
+  it only (the product id beside the sensor is not read); `query` checks every target that names a
+  type before any history is read and is refused whole when one names a sensor of another root
+  product (`SensorNodeViewModel.RootProduct`). An unknown sensor id — in a `query` target, or
+  named to `name: Type` — and a target without a type are skipped as before, an empty answer. A
+  refusal is the Sensor API's access error (`JsonDatasourceController.Refuse`): 406 with the
+  reason as a plain-text body whatever the client accepts (a `ContentResult`, as
+  `TableReadService.Refuse`), and for a refused key one WARN without a stack trace, as for every
+  other; a request without a key is answered and not logged, as the telemetry middleware leaves
+  it. The reasons: `AccessKey doesn't have CanReadSensorData.`, `The chosen product is not the
+  product of the key.`, `The chosen sensor is not in the product of the key.`, `An access key is
+  required`. (`GrafanaDatasourceTests`, on a real listener through the real middleware; the
+  middleware's own 406s — a master key, a key of a node — are asserted by status and reason,
+  they carry no content type.) Before, the actions looked the key up and then trusted the product
+  and sensor ids of the request: a sending-only key of one product listed the Grafana-enabled
+  sensors of another and read their history.
 - A role is checked on the entity that is written, not on an id the form carries next to it. The
   access key dialog posts the key's id and a product id; `AccessKeysController.ModifyAccessKey`
   (POST) looks the STORED key up by its id and requires admin or Manager of the root product of the

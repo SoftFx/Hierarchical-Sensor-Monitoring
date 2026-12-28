@@ -90,6 +90,7 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
                     break;
 
                 case Metric.TypePayloadName:
+                    // Only the sensor is looked at: the server reads nothing from the metric beside it.
                     if (TryGetSensor(request.Payload.Sensor, out var sensor) && !IsOfKey(sensor, reader))
                         return Refuse(ForeignSensor);
 
@@ -216,13 +217,16 @@ namespace HSMServer.Controllers.GrafanaDatasources.JsonSource
         // however its id became known.
         private static bool IsOfKey(SensorNodeViewModel sensor, PublicApiRequestInfo reader) => sensor.RootProduct.Id == reader.Product.Id;
 
-        // The Sensor API's access error: 406 with the reason as the body. Logged like every other refused key
-        // (TelemetryCollector, KeyPermissionFilterBase): one WARN with the reason, no stack trace.
+        // The Sensor API's access error (TableReadService.Refuse): 406 with the reason as the body, plain text
+        // whatever the client accepts. A refused key is logged like every other refused key (TelemetryCollector,
+        // KeyPermissionFilterBase): one WARN with the reason, no stack trace. A request without a key is not
+        // logged: nothing is known about its sender, and anything can send it.
         private ActionResult Refuse(string message)
         {
-            _logger.Warn($"Rejected {Request.Method} {Request.Path} request: {message}");
+            if (HttpContext.TryGetPublicApiInfo(out _))
+                _logger.Warn($"Rejected {Request.Method} {Request.Path} request: {message}");
 
-            return StatusCode(StatusCodes.Status406NotAcceptable, message);
+            return new ContentResult { StatusCode = StatusCodes.Status406NotAcceptable, Content = message, ContentType = "text/plain; charset=utf-8" };
         }
 
         private async Task<List<BaseValue>> GetSensorValues(QueryHistoryRequest request, SensorNodeViewModel sensor)

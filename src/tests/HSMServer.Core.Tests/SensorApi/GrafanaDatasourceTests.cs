@@ -106,10 +106,14 @@ namespace HSMServer.Core.Tests.SensorApi
 
 
     // #2211: a key of the Grafana JSON data source reads the sensors of its own product only, and only with
-    // CanReadSensorData. Two root products, `payroll` and `shop`, each with one sensor open for Grafana; the
-    // keys are a full one of each product, a reading-only key of `shop` and a sending-only key of `shop`.
-    // A request that names the other product or its sensor, or comes with the sending key, is refused with
-    // its reason, the way the Sensor API refuses; nothing of `payroll` is in an answer to a key of `shop`.
+    // CanReadSensorData. Two root products, `payroll` and `shop`, each with one sensor open for Grafana under
+    // a node of its own; the keys are a full one of each product, a reading-only key of `shop`, a sending-only
+    // key of `shop`, a key of one of payroll's nodes and a master key (no product). A request that names the
+    // other product or its sensor, or comes with a key that may not read here, is refused with its reason, the
+    // way the Sensor API refuses; nothing of `payroll` is in an answer to a key of `shop`.
+    // Every test makes its own products and its own host, and stops the host when it ends. The refusal of a
+    // key is also one WARN line in the log; it is not asserted here, the controller's logger being the
+    // process-wide one.
     // The texts of the refusals are written out on purpose: they are the contract.
     public class GrafanaDatasourceTests : MonitoringCoreTestsBase<GrafanaDatasourceFixture>
     {
@@ -117,12 +121,14 @@ namespace HSMServer.Core.Tests.SensorApi
         private const string ForeignProduct = "The chosen product is not the product of the key.";
         private const string ForeignSensor = "The chosen sensor is not in the product of the key.";
         private const string KeyRequired = "An access key is required";
+        private const string MasterKeyRefused = "Master key is invalid for this request because product is not specified.";
+        private const string NodeKeyRefused = "Product doesn't exist.";
+
+        private const string PlainText = "text/plain; charset=utf-8";
 
         private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
         private static readonly int[] Salaries = [100, 101, 102];
         private static readonly int[] Orders = [7, 8, 9];
-
-        private Seed _seed;
 
 
         public GrafanaDatasourceTests(GrafanaDatasourceFixture fixture, DatabaseRegisterFixture registerFixture)
@@ -134,45 +140,66 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task A_key_without_the_read_permission_cannot_test_the_connection()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Get, null, seed.ShopSender);
+            var answer = await SendAsync(ds.Host, HttpMethod.Get, null, ds.Seed.ShopSender);
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ReadPermissionMissing, answer.Body);
+            AssertRefused(answer, ReadPermissionMissing);
         }
 
         [Fact]
         public async Task A_key_without_the_read_permission_cannot_list_the_products()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metrics", seed.ShopSender, "{}");
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metrics", ds.Seed.ShopSender, "{}");
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ReadPermissionMissing, answer.Body);
+            AssertRefused(answer, ReadPermissionMissing);
         }
 
         [Fact]
         public async Task A_key_without_the_read_permission_cannot_list_the_sensors()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metric-payload-options", seed.ShopSender, SensorsOf(seed.Shop.Id));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopSender, SensorsOf(ds.Seed.Shop.Id));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ReadPermissionMissing, answer.Body);
+            AssertRefused(answer, ReadPermissionMissing);
         }
 
         [Fact]
         public async Task A_key_without_the_read_permission_cannot_read_the_history()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "query", seed.ShopSender, Query((seed.Orders.ToString(), "Datapoints")));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.ShopSender, Query((ds.Seed.Orders.ToString(), "Datapoints")));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ReadPermissionMissing, answer.Body);
+            AssertRefused(answer, ReadPermissionMissing);
+        }
+
+        // === A key the data source is not for ===
+
+        // The kind of key the access key form no longer makes (#2213), refused by the telemetry middleware.
+        [Fact]
+        public async Task A_master_key_is_refused()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metrics", ds.Seed.MasterKey, "{}");
+
+            AssertRefused(answer, MasterKeyRefused, contentType: null);
+        }
+
+        // A key is issued for a root product: one of a node below it is refused by the telemetry middleware,
+        // for the Sensor API as for Grafana.
+        [Fact]
+        public async Task A_key_of_a_node_is_refused()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metrics", ds.Seed.NodeKey, "{}");
+
+            AssertRefused(answer, NodeKeyRefused, contentType: null);
         }
 
         // === The reading key of the other product ===
@@ -180,9 +207,9 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task The_connection_test_passes_for_a_reading_key()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Get, null, seed.ShopReader);
+            var answer = await SendAsync(ds.Host, HttpMethod.Get, null, ds.Seed.ShopReader);
 
             Assert.Equal(HttpStatusCode.OK, answer.Status);
             Assert.Equal("true", answer.Body);
@@ -191,47 +218,45 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task The_products_listed_are_the_keys_own_only()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metrics", seed.ShopReader, "{}");
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metrics", ds.Seed.ShopReader, "{}");
 
             Assert.Equal(HttpStatusCode.OK, answer.Status);
 
             using var json = JsonDocument.Parse(answer.Body);
             var metric = Assert.Single(json.RootElement.EnumerateArray());
 
-            Assert.Equal("shop", metric.GetProperty("label").GetString());
-            Assert.Equal(seed.Shop.Id.ToString(), metric.GetProperty("value").GetString());
+            Assert.Equal(ds.Seed.Shop.DisplayName, metric.GetProperty("label").GetString());
+            Assert.Equal(ds.Seed.Shop.Id.ToString(), metric.GetProperty("value").GetString());
         }
 
         [Fact]
         public async Task Another_products_id_cannot_list_its_sensors()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metric-payload-options", seed.ShopReader, SensorsOf(seed.Payroll.Id));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, SensorsOf(ds.Seed.Payroll.Id));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ForeignProduct, answer.Body);
+            AssertRefused(answer, ForeignProduct);
         }
 
         [Fact]
         public async Task An_unknown_products_id_is_not_the_keys_either()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metric-payload-options", seed.ShopReader, SensorsOf(Guid.NewGuid()));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, SensorsOf(Guid.NewGuid()));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ForeignProduct, answer.Body);
+            AssertRefused(answer, ForeignProduct);
         }
 
         [Fact]
         public async Task The_own_products_sensors_are_listed_and_no_other()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metric-payload-options", seed.ShopReader, SensorsOf(seed.Shop.Id));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, SensorsOf(ds.Seed.Shop.Id));
 
             Assert.Equal(HttpStatusCode.OK, answer.Status);
 
@@ -239,42 +264,73 @@ namespace HSMServer.Core.Tests.SensorApi
             var option = Assert.Single(json.RootElement.EnumerateArray());
 
             Assert.Equal("orders/count", option.GetProperty("label").GetString());
-            Assert.Equal(seed.Orders.ToString(), option.GetProperty("value").GetString());
-            Assert.DoesNotContain(seed.Salaries.ToString(), answer.Body);
+            Assert.Equal(ds.Seed.Orders.ToString(), option.GetProperty("value").GetString());
+            Assert.DoesNotContain(ds.Seed.Salaries.ToString(), answer.Body);
+        }
+
+        [Fact]
+        public async Task The_own_sensors_formats_are_listed()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, TypesOf(ds.Seed.Orders));
+
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.Equal("""["Datapoints","Table"]""", Values(answer.Body));
         }
 
         [Fact]
         public async Task Another_products_sensor_has_no_formats_to_choose()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metric-payload-options", seed.ShopReader, TypesOf(seed.Salaries));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, TypesOf(ds.Seed.Salaries));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ForeignSensor, answer.Body);
+            AssertRefused(answer, ForeignSensor);
+        }
+
+        [Fact]
+        public async Task An_unknown_sensor_has_no_formats_as_before()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metric-payload-options", ds.Seed.ShopReader, TypesOf(Guid.NewGuid()));
+
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.Equal("[]", answer.Body);
         }
 
         [Fact]
         public async Task Another_products_sensor_history_is_not_read()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "query", seed.ShopReader, Query((seed.Salaries.ToString(), "Datapoints")));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.ShopReader, Query((ds.Seed.Salaries.ToString(), "Datapoints")));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ForeignSensor, answer.Body);
+            AssertRefused(answer, ForeignSensor);
         }
 
         [Fact]
         public async Task A_query_with_one_sensor_of_another_product_is_refused_whole()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "query", seed.ShopReader,
-                Query((seed.Orders.ToString(), "Datapoints"), (seed.Salaries.ToString(), "Datapoints")));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.ShopReader,
+                Query((ds.Seed.Orders.ToString(), "Datapoints"), (ds.Seed.Salaries.ToString(), "Datapoints")));
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(ForeignSensor, answer.Body);
+            AssertRefused(answer, ForeignSensor);
+        }
+
+        // A target without a type reads nothing, so it is skipped like an unknown one, whatever sensor it names.
+        [Fact]
+        public async Task A_target_without_a_type_is_skipped_even_for_another_products_sensor()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.ShopReader, Query((ds.Seed.Salaries.ToString(), "")));
+
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.Equal("[]", answer.Body);
         }
 
         // === The data source still works for a key of the product ===
@@ -285,16 +341,16 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task The_history_of_the_keys_own_sensor_is_read()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "query", seed.PayrollKey, Query((seed.Salaries.ToString(), "Datapoints")));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.PayrollKey, Query((ds.Seed.Salaries.ToString(), "Datapoints")));
 
             Assert.Equal(HttpStatusCode.OK, answer.Status);
 
             using var json = JsonDocument.Parse(answer.Body);
             var history = Assert.Single(json.RootElement.EnumerateArray());
 
-            Assert.Equal(seed.Salaries.ToString(), history.GetProperty("target").GetString());
+            Assert.Equal(ds.Seed.Salaries.ToString(), history.GetProperty("target").GetString());
 
             var points = history.GetProperty("datapoints").EnumerateArray().Select(point => point[0].GetInt32()).ToArray();
 
@@ -305,12 +361,26 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task An_unknown_sensor_in_a_query_is_skipped_as_before()
         {
-            var (host, seed) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "query", seed.PayrollKey, Query((Guid.NewGuid().ToString(), "Datapoints")));
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.PayrollKey, Query((Guid.NewGuid().ToString(), "Datapoints")));
 
             Assert.Equal(HttpStatusCode.OK, answer.Status);
             Assert.Equal("[]", answer.Body);
+        }
+
+        // === The shape of a refusal ===
+
+        // Grafana asks for JSON: the reason is plain text all the same, as every refused key is.
+        [Fact]
+        public async Task A_refusal_is_plain_text_whatever_the_client_accepts()
+        {
+            await using var ds = await StartAsync();
+
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "query", ds.Seed.ShopReader,
+                Query((ds.Seed.Salaries.ToString(), "Datapoints")), accept: "application/json");
+
+            AssertRefused(answer, ForeignSensor);
         }
 
         // === No key at all ===
@@ -318,30 +388,43 @@ namespace HSMServer.Core.Tests.SensorApi
         [Fact]
         public async Task A_request_without_a_key_is_refused()
         {
-            var (host, _) = await StartHostAsync();
+            await using var ds = await StartAsync();
 
-            var answer = await SendAsync(host, HttpMethod.Post, "metrics", null, "{}");
+            var answer = await SendAsync(ds.Host, HttpMethod.Post, "metrics", null, "{}");
 
-            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
-            Assert.Equal(KeyRequired, answer.Body);
+            AssertRefused(answer, KeyRequired);
         }
 
 
         // === Helpers ===
 
-        // A host over the two products, which are made once for the class.
-        private async Task<(GrafanaDatasourceTestHost Host, Seed Seed)> StartHostAsync()
+        // A refusal of the controller: 406 with the reason as plain text. The refusals of the telemetry
+        // middleware (a master key, a key of a node) are asserted by status and reason only: they are written
+        // without a content type.
+        private static void AssertRefused(Reply answer, string reason, string contentType = PlainText)
         {
-            var seed = _seed ??= await SeedAsync();
-            var tree = new TreeViewModel(_valuesCache, new Mock<IFolderManager>().Object, _userManager);
-
-            return (await GrafanaDatasourceTestHost.StartAsync(_valuesCache, _userManager, tree), seed);
+            Assert.Equal(HttpStatusCode.NotAcceptable, answer.Status);
+            Assert.Equal(reason, answer.Body);
+            Assert.Equal(contentType, answer.ContentType);
         }
 
+        // One test's data source: the host over the two products with their sensors and keys.
+        private async Task<Datasource> StartAsync()
+        {
+            var seed = await SeedAsync();
+            var tree = new TreeViewModel(_valuesCache, new Mock<IFolderManager>().Object, _userManager);
+
+            return new Datasource(await GrafanaDatasourceTestHost.StartAsync(_valuesCache, _userManager, tree), seed);
+        }
+
+        // The products are made new for every test, under names of their own: the folder of the database is
+        // the class's, and what the earlier tests made is still in it.
         private async Task<Seed> SeedAsync()
         {
-            var payroll = await _valuesCache.AddProductAsync("payroll", Guid.NewGuid());
-            var shop = await _valuesCache.AddProductAsync("shop", Guid.NewGuid());
+            var tag = Guid.NewGuid().ToString("N")[..6];
+
+            var payroll = await _valuesCache.AddProductAsync($"payroll-{tag}", Guid.NewGuid());
+            var shop = await _valuesCache.AddProductAsync($"shop-{tag}", Guid.NewGuid());
 
             var payrollKey = AddKey(payroll);
             var shopFullKey = AddKey(shop);
@@ -349,20 +432,27 @@ namespace HSMServer.Core.Tests.SensorApi
             var salaries = await AddSensorAsync(payroll, payrollKey, "salaries/total", Salaries);
             var orders = await AddSensorAsync(shop, shopFullKey, "orders/count", Orders);
 
+            Assert.True(_valuesCache.TryGetSensorByPath(payroll.Id, "salaries/total", out var payrollSensor));
+
             return new Seed(payroll, shop, salaries, orders, payrollKey,
                 ShopReader: AddKey(shop, KeyPermissions.CanReadSensorData),
-                ShopSender: AddKey(shop, KeyPermissions.CanSendSensorData));
+                ShopSender: AddKey(shop, KeyPermissions.CanSendSensorData),
+                NodeKey: AddKey(payrollSensor.Parent),
+                MasterKey: AddKey(product: null));
         }
 
         private Guid AddKey(ProductModel product, KeyPermissions? permissions = null)
         {
-            var entity = EntitiesFactory.BuildAccessKeyEntity(productId: product.Id.ToString(),
+            // No product: a master key.
+            var entity = EntitiesFactory.BuildAccessKeyEntity(productId: (product?.Id ?? Guid.Empty).ToString(),
                 permissions: permissions ?? AccessKeyModel.FullPermissions);
 
             return _valuesCache.AddAccessKey(new AccessKeyModel(entity)).Id;
         }
 
-        // An Integer sensor open for Grafana with the values, a second apart, sent just before now.
+        // An Integer sensor open for Grafana with the values, a second apart, sent just before now. The path
+        // puts a node between the root product and the sensor, as a real tree has: the sensor's root product is
+        // a parent up from it.
         private async Task<Guid> AddSensorAsync(ProductModel product, Guid key, string path, int[] values)
         {
             var registration = new SensorAddOrUpdateRequest(product.Id, path)
@@ -376,6 +466,8 @@ namespace HSMServer.Core.Tests.SensorApi
             Assert.True(result.IsOk, result.Error);
 
             Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
+            Assert.NotEqual(product.Id, sensor.Parent.Id);
+            Assert.Equal(product.Id, sensor.Parent.Root.Id);
 
             result = await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = sensor.Id, Integration = Integration.Grafana });
             Assert.True(result.IsOk, result.Error);
@@ -393,7 +485,7 @@ namespace HSMServer.Core.Tests.SensorApi
             return sensor.Id;
         }
 
-        private static async Task<Reply> SendAsync(GrafanaDatasourceTestHost host, HttpMethod method, string action, Guid? key, string body = null)
+        private static async Task<Reply> SendAsync(GrafanaDatasourceTestHost host, HttpMethod method, string action, Guid? key, string body = null, string accept = null)
         {
             using var deadline = new CancellationTokenSource(Patience);
 
@@ -406,9 +498,12 @@ namespace HSMServer.Core.Tests.SensorApi
             if (key is { } id)
                 request.Headers.Add("Key", id.ToString());
 
+            if (accept is not null)
+                request.Headers.Accept.ParseAdd(accept);
+
             using var response = await http.SendAsync(request, deadline.Token);
 
-            return new Reply(response.StatusCode, await response.Content.ReadAsStringAsync(deadline.Token));
+            return new Reply(response.StatusCode, response.Content.Headers.ContentType?.ToString(), await response.Content.ReadAsStringAsync(deadline.Token));
         }
 
         // The bodies as Grafana's plugin sends them.
@@ -427,9 +522,30 @@ namespace HSMServer.Core.Tests.SensorApi
                 maxDataPoints = 100,
             });
 
+        // The values of the `value` field of every option of an answer, as a JSON array.
+        private static string Values(string body)
+        {
+            using var json = JsonDocument.Parse(body);
 
-        private sealed record Seed(ProductModel Payroll, ProductModel Shop, Guid Salaries, Guid Orders, Guid PayrollKey, Guid ShopReader, Guid ShopSender);
+            return JsonSerializer.Serialize(json.RootElement.EnumerateArray().Select(option => option.GetProperty("value").GetString()));
+        }
 
-        private readonly record struct Reply(HttpStatusCode Status, string Body);
+
+        private sealed record Seed(ProductModel Payroll, ProductModel Shop, Guid Salaries, Guid Orders, Guid PayrollKey, Guid ShopReader, Guid ShopSender,
+            Guid NodeKey, Guid MasterKey);
+
+        private readonly record struct Reply(HttpStatusCode Status, string ContentType, string Body);
+
+
+        // Disposing it stops the host.
+        private sealed class Datasource(GrafanaDatasourceTestHost host, Seed seed) : IAsyncDisposable
+        {
+            internal GrafanaDatasourceTestHost Host { get; } = host;
+
+            internal Seed Seed { get; } = seed;
+
+
+            public ValueTask DisposeAsync() => Host.DisposeAsync();
+        }
     }
 }

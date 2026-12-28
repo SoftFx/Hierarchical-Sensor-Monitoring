@@ -54,7 +54,7 @@ Files and [table sensors](Table-Sensors). Statuses and alerts stay in HSM: use H
 |---|---|
 | The test fails with "Key is invalid" | The header must be called `Key`, and the key must exist and not be blocked. |
 | The test fails with "AccessKey doesn't have CanReadSensorData" | [Give the key the permission to read](Access-Keys#block-change-or-remove-a-key). |
-| "The chosen product is not the product of the key", "The chosen sensor is not in the product of the key" | The key belongs to another product. Choose the metric and the sensor again, or use a key of that product. |
+| "The chosen product is not the product of the key", "The chosen sensor is not in the product of the key" | The key belongs to another product. Choose the product and the sensor again, or use a key of that product. |
 | A certificate error | Add the server's certificate in the data source's TLS settings. |
 | The sensor is not in the list | Choose **Enable Grafana** on it. |
 | "No data" | There are no values in the range, or the type does not fit the sensor. Try `Table`. |
