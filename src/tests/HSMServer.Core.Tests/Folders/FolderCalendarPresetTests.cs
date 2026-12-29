@@ -228,6 +228,9 @@ namespace HSMServer.Core.Tests.Folders
             await SeedAsync(product, key, Old);
             await SeedAsync(product, key, Old);
 
+            // #2151: a sensor with nothing older than the preset loses no history, so the line does not count it.
+            await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
+
             await ChangeFolderAsync(folder, keepHistory: TimeInterval.Year, selfDestroy: TimeInterval.Month);
 
             var memory = new MemoryTarget { Layout = "${message}" };

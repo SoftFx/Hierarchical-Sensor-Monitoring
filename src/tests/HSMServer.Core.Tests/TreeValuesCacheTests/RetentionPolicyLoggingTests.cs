@@ -3,13 +3,16 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
+using ColPack.Batches;
 using HSMCommon.Model;
+using HSMTableBlocks;
 using HSMSensorDataObjects.SensorValueRequests;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Model;
 using HSMServer.Core.Model.Requests;
 using HSMServer.Core.TableOfChanges;
+using HSMServer.Core.TableSensors;
 using HSMServer.Core.Tests.Infrastructure;
 using HSMServer.Core.Tests.MonitoringCoreTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
@@ -27,19 +30,20 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
     }
 
 
-    // #2018: what the hourly retention pass (CheckSensorsHistoryAsync) logs for a sensor. The pass removes the history
-    // older than the cutoff of the "Keep sensor history" period, and that cannot be undone, so its line says the cutoff
-    // in a date format that cannot be misread. Both lines of the pass printed the sensor's From in its place: the start of
-    // the history as the cache tracks it, which is 01/01/0001 until a load finds rows or a clear moves it, and then the
-    // cutoff of an earlier pass. In the NLog-isolated collection (run alone), because the tests read what the pass logs
-    // through the process-wide NLog configuration.
+    // #2018, #2151: what the hourly retention pass (CheckSensorsHistoryAsync) does for a sensor and what it logs. The
+    // pass removes the history older than the cutoff of the "Keep sensor history" period, and that cannot be undone, so
+    // the line of a sensor it removes history from says the cutoff in a date format that cannot be misread. That is the
+    // only Info line per sensor: the other outcomes are Debug lines, and the product has one line per pass with every
+    // sensor in one of its counts. History is removed only when a row is stored below the cutoff, which the clear asks
+    // the database. In the NLog-isolated collection (run alone), because the tests read what the pass logs through the
+    // process-wide NLog configuration.
     [Collection("NLog isolated")]
     public class RetentionPolicyLoggingTests : MonitoringCoreTestsBase<RetentionPolicyLoggingFixture>, IDisposable
     {
         // A time as these lines print it: the round-trip format, as UTC (seven digits of the fraction, then Z).
         private const string UtcTimePattern = @"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z";
 
-        private readonly MemoryTarget _memory = new() { Layout = "${message}" };
+        private readonly MemoryTarget _memory = new() { Layout = "${level}|${message}" };
         private readonly LoggingConfiguration _previous = LogManager.Configuration;
 
 
@@ -51,6 +55,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
         public void Dispose() => LogManager.Configuration = _previous;
 
+
+        // === A sensor whose history the pass removes ===
 
         // A sensor that got its values in this process and was never cleared, the case of #2018: after the pass had
         // removed its old values, the line read "01/01/0001 00:00:00".
@@ -68,7 +74,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var (product, key) = await ProductAsync(period);
             var old = DateTime.UtcNow.AddYears(-1);
             var recent = DateTime.UtcNow.AddHours(-1);
-            var sensor = await SeedAsync(product, key, old, recent);
+            var (sensor, _) = await SeedAsync(product, key, old, recent);
 
             // The premise of #2018: From is not tracked until a load finds rows or a clear moves it.
             Assert.Equal(DateTime.MinValue, sensor.From);
@@ -76,7 +82,9 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var (before, after) = await RunPassAsync();
 
             var cutoff = ReadCleared(sensor, text);
-            Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Skipped [{sensor.Id}]"));
+
+            // One line for the sensor, and no skipped one beside it at any level.
+            Assert.Equal(LogLevel.Info, Assert.Single(PassLines(sensor)).Level);
 
             // The cutoff of this pass, from the pass's own clock.
             Assert.InRange(cutoff, cutoffOf(before), cutoffOf(after));
@@ -84,31 +92,103 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             // What the line says is what the pass removed: the old value, and nothing newer.
             Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
 
-            // The clear moves From to the cutoff, the date the next pass used to print.
+            // The recent value stays in the cache, so the history now starts at the cutoff.
             Assert.Equal(cutoff, sensor.From);
+
+            AssertProductLine(product, Removed(1, 1) + NothingOlder(0) + NeverRemoves(0) + Tables(0) + Failed(0));
         }
 
-        // A sensor cleared before in this process: its line read the cutoff of the previous pass, one hour back.
+        // #2151, the case of a full clear: the UI's "Clear history" sends To = MaxValue, and the clear used to stamp
+        // that into From. Nothing is ever older than 9999-12-31, so the period removed nothing more until a restart
+        // seeded From with the oldest row.
         [Fact]
-        public async Task SensorWithNothingOlderThanTheCutoff_TheLineSaysWhyNothingIsRemoved()
+        public Task FullClear_ThenThePeriodGoesOnRemoving_WithoutARestart_ByACalendarPreset() =>
+            CheckFullClearAsync(new TimeIntervalModel(CoreTimeInterval.Month), "Month", t => t.AddMonths(-1));
+
+        [Fact]
+        public Task FullClear_ThenThePeriodGoesOnRemoving_WithoutARestart_ByAPeriodOfTicks() =>
+            CheckFullClearAsync(new TimeIntervalModel(TimeSpan.FromDays(30).Ticks), $"Ticks({TimeSpan.FromDays(30)})", t => t.AddDays(-30));
+
+        private async Task CheckFullClearAsync(TimeIntervalModel period, string text, Func<DateTime, DateTime> cutoffOf)
+        {
+            var (product, key) = await ProductAsync(period);
+            var (sensor, path) = await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
+
+            // The UI shape: To defaults to MaxValue.
+            Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id))).IsOk);
+            Assert.Empty(await ReadAsync(sensor));
+
+            // The cache is empty: the next value is taken whatever its time, so From must stay below anything.
+            Assert.Equal(DateTime.MinValue, sensor.From);
+
+            // A value a year old, then the hourly pass.
+            var old = DateTime.UtcNow.AddYears(-1);
+            await SendAsync(product, key, path, old);
+            Assert.Equal(old, Assert.Single(await ReadAsync(sensor)).Time);
+
+            var (before, after) = await RunPassAsync();
+
+            var cutoff = ReadCleared(sensor, text);
+            Assert.InRange(cutoff, cutoffOf(before), cutoffOf(after));
+
+            // Removed by the period, with no restart.
+            Assert.Empty(await ReadAsync(sensor));
+
+            AssertProductLine(product, Removed(1, 1) + NothingOlder(0) + NeverRemoves(0) + Tables(0) + Failed(0));
+        }
+
+
+        // === A sensor whose history the pass leaves ===
+
+        // A sensor cleared before in this process: its line used to print the cutoff of the previous clear, one hour
+        // back. Nothing is removed, so its line is a Debug one (#2151).
+        [Fact]
+        public async Task SensorWithNothingOlderThanTheCutoff_ItsLineIsDebug_AndSaysWhyNothingIsRemoved()
         {
             var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
             var recent = DateTime.UtcNow.AddHours(-1);
-            var sensor = await SeedAsync(product, key, recent);
+            var (sensor, _) = await SeedAsync(product, key, recent);
 
             var historyStart = DateTime.UtcNow.AddDays(-1);
             await MoveHistoryStartToAsync(sensor, historyStart);
 
             var (before, after) = await RunPassAsync();
 
-            var (start, cutoff) = ReadSkipped(sensor, "Month");
-            Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Clearing history [{sensor.Id}]"));
+            var (start, cutoff) = ReadSkippedStart(sensor, "Month");
+            Assert.Equal(LogLevel.Debug, Assert.Single(PassLines(sensor)).Level);
 
             // The history starts where the clear left it, inside the period; the cutoff is this pass's.
             Assert.Equal(historyStart, start);
             Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
 
             Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
+
+            AssertProductLine(product, Removed(0, 1) + NothingOlder(1) + NeverRemoves(0) + Tables(0) + Failed(0));
+        }
+
+        // #2151, the "Not checked" of #2018: a sensor whose From was never moved (01/01/0001) lies before the cutoff
+        // on every pass, while nothing is stored below it. It used to be counted as cleared, and its empty range
+        // deleted, on every pass.
+        [Fact]
+        public async Task SensorWithNoValueBelowTheCutoff_IsNotCounted_AndItsLineIsDebug()
+        {
+            var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
+            var recent = DateTime.UtcNow.AddHours(-1);
+            var (sensor, _) = await SeedAsync(product, key, recent);
+
+            Assert.Equal(DateTime.MinValue, sensor.From);
+
+            var (before, after) = await RunPassAsync();
+
+            var line = Assert.Single(PassLines(sensor));
+            Assert.Equal(LogLevel.Debug, line.Level);
+
+            var cutoff = TimeOf(line.Message[$"Skipped [{sensor.Id}][{sensor.FullPath}] Month : nothing removed older than the cutoff ".Length..]);
+            Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
+
+            Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
+
+            AssertProductLine(product, Removed(0, 1) + NothingOlder(1) + NeverRemoves(0) + Tables(0) + Failed(0));
         }
 
         // The cutoff and the decision to clear come from one reading of the clock: a sensor whose history starts about
@@ -129,41 +209,48 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var about = DateTime.UtcNow - period;
             var steps = new[] { TimeSpan.Zero, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10) };
             var offsets = steps.Reverse().Select(step => -step).Concat(steps.Skip(1));
-            var seeded = new List<(BaseSensorModel Sensor, DateTime Start)>();
+            var recent = DateTime.UtcNow.AddMinutes(-30);
+            var seeded = new List<(BaseSensorModel Sensor, DateTime Start, DateTime Value)>();
 
             foreach (var offset in offsets)
             {
-                var sensor = await SeedAsync(product, key, DateTime.UtcNow.AddMinutes(-30));
+                // A value at the start of the history, and a recent one that keeps the cache from emptying.
+                var value = about + offset;
+                var (sensor, _) = await SeedAsync(product, key, value, recent);
 
-                var start = about + offset;
+                var start = value.AddTicks(-1);
                 await MoveHistoryStartToAsync(sensor, start);
 
-                seeded.Add((sensor, start));
+                seeded.Add((sensor, start, value));
             }
 
             await _valuesCache.CheckSensorsHistoryAsync();
 
             var cleared = 0;
-            foreach (var (sensor, start) in seeded)
+            foreach (var (sensor, start, value) in seeded)
             {
                 // One line, and no failure of the clear beside it.
                 var line = Assert.Single(PassLines(sensor));
 
-                if (line.StartsWith($"Clearing history [{sensor.Id}]", StringComparison.Ordinal))
+                if (line.Level == LogLevel.Info)
                 {
-                    // The history does start before the cutoff, and the clear reached the cutoff.
+                    // The history does start before the cutoff, the value at the start is gone, and the clear reached the cutoff.
                     var cutoff = ReadCleared(sensor, text);
                     Assert.True(start < cutoff, $"the history starts at {start:O}, not before the cutoff {cutoff:O}");
+                    Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
                     Assert.Equal(cutoff, sensor.From);
 
                     cleared++;
                 }
                 else
                 {
-                    // The history starts at or after the cutoff, and the line says so.
-                    var (loggedStart, cutoff) = ReadSkipped(sensor, text);
+                    // The history starts at or after the cutoff, the line says so, and both values are still there.
+                    Assert.Equal(LogLevel.Debug, line.Level);
+
+                    var (loggedStart, cutoff) = ReadSkippedStart(sensor, text);
                     Assert.Equal(start, loggedStart);
                     Assert.True(start >= cutoff, $"the history starts at {start:O}, before the cutoff {cutoff:O}");
+                    Assert.Equal(new[] { value, recent }.OrderBy(t => t).ToList(), (await ReadAsync(sensor)).Select(v => v.Time).OrderBy(t => t).ToList());
                 }
             }
 
@@ -172,18 +259,75 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
         [Fact]
-        public async Task SensorUnderAPeriodThatNeverRemoves_TheLineSaysSo()
+        public async Task SensorUnderAPeriodThatNeverRemoves_ItsLineIsDebug_AndSaysSo()
         {
             var (product, key) = await ProductAsync(TimeIntervalModel.None);
             var old = DateTime.UtcNow.AddYears(-1);
-            var sensor = await SeedAsync(product, key, old);
+            var (sensor, _) = await SeedAsync(product, key, old);
 
             await _valuesCache.CheckSensorsHistoryAsync();
 
-            Assert.Equal("None : the period never removes history", SingleLine($"Skipped [{sensor.Id}][{sensor.FullPath}] "));
-            Assert.DoesNotContain(_memory.Logs, l => l.StartsWith($"Clearing history [{sensor.Id}]"));
-
+            Assert.Equal("None : the period never removes history", SingleLine(LogLevel.Debug, $"Skipped [{sensor.Id}][{sensor.FullPath}] "));
             Assert.Equal(old, Assert.Single(await ReadAsync(sensor)).Time);
+
+            AssertProductLine(product, Removed(0, 1) + NothingOlder(0) + NeverRemoves(1) + Tables(0) + Failed(0));
+        }
+
+
+        // === The counts of the product ===
+
+        // #2151: "cleared N of M" counted the sensors whose period fired, not those that lost a row. Under a product
+        // with a month: (a) a sensor that never received a value, (b) one with a value an hour old, (c) one with a value
+        // a year old. Only (c) loses a row, in the first of two passes.
+        [Fact]
+        public async Task TheProductLine_CountsTheSensorsThatLostHistory_NotThoseWhosePeriodFired()
+        {
+            var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
+
+            var (neverReceived, _) = await NewSensorAsync(product);
+            var (nothingOlder, _) = await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
+            var (old, _) = await SeedAsync(product, key, DateTime.UtcNow.AddYears(-1));
+
+            await _valuesCache.CheckSensorsHistoryAsync();
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            var name = $"Clear history: [{product.Id}] {product.DisplayName} : ";
+
+            // One line per pass, with the count of the sensors that lost history: 1 of 3, then 0 of 3.
+            Assert.Equal(
+            [
+                name + Removed(1, 3) + NothingOlder(2) + NeverRemoves(0) + Tables(0) + Failed(0),
+                name + Removed(0, 3) + NothingOlder(3) + NeverRemoves(0) + Tables(0) + Failed(0),
+            ], Lines(LogLevel.Info, name));
+
+            // #2151: an Info line per sensor only when its history was removed: one in both passes, for the sensor that
+            // lost a row; the other two have a Debug line per pass.
+            ReadCleared(old, "Month");
+            Assert.Single(Lines(LogLevel.Info, "Clearing history ["));
+            Assert.Equal(2, Lines(LogLevel.Debug, $"Skipped [{neverReceived.Id}]").Count);
+            Assert.Equal(2, Lines(LogLevel.Debug, $"Skipped [{nothingOlder.Id}]").Count);
+            Assert.Single(Lines(LogLevel.Debug, $"Skipped [{old.Id}]"));
+
+            Assert.Empty(await ReadAsync(old));
+            Assert.Empty(await ReadAsync(neverReceived));
+        }
+
+        // The other two counts: a sensor under Forever and a table sensor are each in one count of the line, and the
+        // pass says no line at Info for either.
+        [Fact]
+        public async Task SensorUnderForever_AndATableSensor_AreEachInOneCount_OfTheProductLine()
+        {
+            var (product, key) = await ProductAsync(TimeIntervalModel.None);
+            var (forever, _) = await SeedAsync(product, key, DateTime.UtcNow.AddYears(-1));
+
+            var (table, _) = await NewTableSensorAsync(product);
+
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            Assert.Empty(Lines(LogLevel.Info, $"Clearing history [{forever.Id}]"));
+            Assert.Empty(Lines(LogLevel.Info, $"Clearing history [{table.Id}]"));
+
+            AssertProductLine(product, Removed(0, 2) + NothingOlder(0) + NeverRemoves(1) + Tables(1) + Failed(0));
         }
 
         // A clear that would end before the history starts removes nothing and says its two bounds in the same format.
@@ -191,7 +335,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         public async Task ClearEndingBeforeTheHistoryStart_SaysItsBoundsInTheSameFormat()
         {
             var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
-            var sensor = await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
+            var (sensor, _) = await SeedAsync(product, key, DateTime.UtcNow.AddHours(-1));
 
             var historyStart = DateTime.UtcNow.AddDays(-1);
             await MoveHistoryStartToAsync(sensor, historyStart);
@@ -199,7 +343,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var earlier = historyStart.AddHours(-1);
             Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, earlier))).IsOk);
 
-            Assert.Equal($"{historyStart:O} > {earlier:O}", SingleLine($"ClearSensorHistory {sensor.Id} failed: "));
+            Assert.Equal($"{historyStart:O} > {earlier:O}", SingleLine(LogLevel.Info, $"ClearSensorHistory {sensor.Id} failed: "));
         }
 
 
@@ -214,7 +358,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             return (before, DateTime.UtcNow);
         }
 
-        // A clear that removes nothing moves From to where it ended, as the clear of an earlier pass does.
+        // A clear that removes nothing moves From to where it ended.
         private async Task MoveHistoryStartToAsync(BaseSensorModel sensor, DateTime start) =>
             Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id, start))).IsOk);
 
@@ -234,51 +378,66 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             return (product, key.Id);
         }
 
-        private async Task<BaseSensorModel> SeedAsync(ProductModel product, Guid key, params DateTime[] times)
-        {
-            var path = $"s{Guid.NewGuid():N}"[..12] + "/value";
+        // A new sensor path under the product.
+        private static string NewPath() => $"s{Guid.NewGuid():N}"[..12] + "/value";
 
+        // A sensor that never received a value: registered with its type, no value sent.
+        private async Task<(BaseSensorModel Sensor, string Path)> NewSensorAsync(ProductModel product)
+        {
+            var path = NewPath();
+
+            var registration = await _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(product.Id, path)
+            {
+                Update = new SensorUpdate { Id = Guid.Empty },
+                Type = SensorType.Integer,
+                TypeIsExplicit = true,
+            });
+            Assert.True(registration.IsOk, registration.Error);
+
+            Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
+
+            return (sensor, path);
+        }
+
+        // A table sensor, which the pass skips (#1844).
+        private async Task<(BaseSensorModel Sensor, string Path)> NewTableSensorAsync(ProductModel product)
+        {
+            var path = $"t{Guid.NewGuid():N}"[..12] + "/quotes";
+
+            _valuesCache.TableBlockSequence = () => 1;
+            var registration = await _valuesCache.AddOrUpdateSensorAsync(new SensorAddOrUpdateRequest(product.Id, path)
+            {
+                Update = new SensorUpdate { Id = Guid.Empty },
+                Type = SensorType.Table,
+                TypeIsExplicit = true,
+                Schema = new TableSchema([new TableSchemaColumn("time", TableColumnType.Time), new TableSchemaColumn("bid", TableColumnType.Double)]),
+            });
+            Assert.True(registration.IsOk, registration.Error);
+
+            Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
+
+            return (sensor, path);
+        }
+
+        private async Task<(BaseSensorModel Sensor, string Path)> SeedAsync(ProductModel product, Guid key, params DateTime[] times)
+        {
+            var path = NewPath();
+
+            await SendAsync(product, key, path, times);
+
+            Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
+
+            return (sensor, path);
+        }
+
+        private async Task SendAsync(ProductModel product, Guid key, string path, params DateTime[] times)
+        {
             foreach (var time in times)
             {
                 var result = await _valuesCache.AddSensorValueAsync(key, product.Id,
                     new IntSensorValue { Path = path, Time = time, Value = 1, Status = HSMSensorDataObjects.SensorStatus.Ok });
                 Assert.True(result.IsOk, result.Error);
             }
-
-            Assert.True(_valuesCache.TryGetSensorByPath(product.Id, path, out var sensor));
-
-            return sensor;
-        }
-
-        // The lines of the pass about the sensor: its clearing or skipped line, and a failure of its clear if there is one.
-        private List<string> PassLines(BaseSensorModel sensor) =>
-            _memory.Logs.Where(l => l.StartsWith($"Clearing history [{sensor.Id}][", StringComparison.Ordinal)
-                                  || l.StartsWith($"Skipped [{sensor.Id}][", StringComparison.Ordinal)
-                                  || l.StartsWith($"ClearSensorHistory {sensor.Id} ", StringComparison.Ordinal)).ToList();
-
-        // The cutoff that the clearing line of the sensor names.
-        private DateTime ReadCleared(BaseSensorModel sensor, string text) =>
-            TimeOf(SingleLine($"Clearing history [{sensor.Id}][{sensor.FullPath}] {text} : values older than "));
-
-        // The skipped line of a sensor that has a cutoff: where its history starts, and the cutoff.
-        private (DateTime Start, DateTime Cutoff) ReadSkipped(BaseSensorModel sensor, string text)
-        {
-            const string separator = ", nothing older than the cutoff ";
-            var parts = SingleLine($"Skipped [{sensor.Id}][{sensor.FullPath}] {text} : history starts at ").Split(separator);
-            Assert.Equal(2, parts.Length);
-
-            return (TimeOf(parts[0]), TimeOf(parts[1]));
-        }
-
-        // The one line that starts with the prefix; what follows the prefix is the rest of the line.
-        private string SingleLine(string prefix) => Assert.Single(_memory.Logs, l => l.StartsWith(prefix, StringComparison.Ordinal))[prefix.Length..];
-
-        // The time a line ends with, read back. The whole text must be that time, in the one format of these lines.
-        private static DateTime TimeOf(string text)
-        {
-            Assert.Matches($"^{UtcTimePattern}$", text);
-
-            return DateTime.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
         }
 
         private async Task<List<BaseValue>> ReadAsync(BaseSensorModel sensor)
@@ -289,6 +448,66 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
                 stored.AddRange(page);
 
             return stored;
+        }
+
+
+        // === The lines ===
+
+        // The parts of the product's line, after "Clear history: [id] name : ".
+        private static string Removed(int count, int total) => $"history removed from {count} of {total} sensors, ";
+        private static string NothingOlder(int count) => $"nothing older than the cutoff {count}, ";
+        private static string NeverRemoves(int count) => $"the period never removes history {count}, ";
+        private static string Tables(int count) => $"table sensors {count}, ";
+        private static string Failed(int count) => $"failed {count}";
+
+        private void AssertProductLine(ProductModel product, string counts) =>
+            Assert.Equal($"{product.DisplayName} : {counts}", SingleLine(LogLevel.Info, $"Clear history: [{product.Id}] "));
+
+        // The lines of the pass about the sensor: its clearing or skipped line, and a failure of its clear if there is one.
+        private List<(LogLevel Level, string Message)> PassLines(BaseSensorModel sensor) =>
+            _memory.Logs.Select(Line).Where(l => l.Message.StartsWith($"Clearing history [{sensor.Id}][", StringComparison.Ordinal)
+                                              || l.Message.StartsWith($"Skipped [{sensor.Id}][", StringComparison.Ordinal)
+                                              || l.Message.StartsWith($"ClearSensorHistory {sensor.Id} ", StringComparison.Ordinal)).ToList();
+
+        // A logged line: its level and its message (the target's layout is "level|message").
+        private static (LogLevel Level, string Message) Line(string logged)
+        {
+            var separator = logged.IndexOf('|');
+
+            return (LogLevel.FromString(logged[..separator]), logged[(separator + 1)..]);
+        }
+
+        private List<string> Lines(LogLevel level, string prefix) =>
+            _memory.Logs.Where(l => l.StartsWith($"{level}|{prefix}", StringComparison.Ordinal)).Select(l => Line(l).Message).ToList();
+
+        // The one line of the level that starts with the prefix; what follows the prefix is the rest of the line.
+        private string SingleLine(LogLevel level, string prefix)
+        {
+            var message = Line(Assert.Single(_memory.Logs, l => l.StartsWith($"{level}|{prefix}", StringComparison.Ordinal))).Message;
+
+            return message[prefix.Length..];
+        }
+
+        // The cutoff that the clearing line of the sensor names.
+        private DateTime ReadCleared(BaseSensorModel sensor, string text) =>
+            TimeOf(SingleLine(LogLevel.Info, $"Clearing history [{sensor.Id}][{sensor.FullPath}] {text} : values older than "));
+
+        // The skipped line of a sensor whose history starts inside the period: where its history starts, and the cutoff.
+        private (DateTime Start, DateTime Cutoff) ReadSkippedStart(BaseSensorModel sensor, string text)
+        {
+            const string separator = ", nothing older than the cutoff ";
+            var parts = SingleLine(LogLevel.Debug, $"Skipped [{sensor.Id}][{sensor.FullPath}] {text} : history starts at ").Split(separator);
+            Assert.Equal(2, parts.Length);
+
+            return (TimeOf(parts[0]), TimeOf(parts[1]));
+        }
+
+        // The time a line ends with, read back. The whole text must be that time, in the one format of these lines.
+        private static DateTime TimeOf(string text)
+        {
+            Assert.Matches($"^{UtcTimePattern}$", text);
+
+            return DateTime.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
         }
     }
 }
