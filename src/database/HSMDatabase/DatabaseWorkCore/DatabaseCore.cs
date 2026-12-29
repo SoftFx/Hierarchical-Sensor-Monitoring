@@ -188,6 +188,35 @@ namespace HSMDatabase.DatabaseWorkCore
             return null;
         }
 
+        // #2151: GetLatestValue with the outcome of its reads. A week answers a failed read as "no value here" (logged there), and
+        // GetLatestValue goes on to an older week; a caller that decides on the answer must be told of the failure instead. An
+        // unreadable chunk of a sealed week, which GetLatestValue lets through as SealedChunkReadException, is reported like any
+        // other failure here.
+        public Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value)
+        {
+            value = null;
+
+            var maxKey = new DbKey(sensorId, to);
+
+            foreach (var database in _sensorValuesDatabases)
+                if (database.From <= to)
+                {
+                    try
+                    {
+                        value = database.GetLatestOrThrow(maxKey.ToBytes(), maxKey.ToPrefixBytes());
+                    }
+                    catch (Exception e)
+                    {
+                        return e;
+                    }
+
+                    if (value is not null)
+                        return null;
+                }
+
+            return null;
+        }
+
         public byte[] GetSensorValue(Guid sensorId, long ticks)
         {
             // The whole key as the prefix: the row at exactly this tick, never the next one.

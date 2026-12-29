@@ -1771,6 +1771,7 @@ namespace HSMServer.Core.Cache
 
             int removed = 0;
             int nothingOlder = 0;
+            int notCleared = 0;
             int neverRemoves = 0;
             int tableSensors = 0;
             int failed = 0;
@@ -1820,25 +1821,31 @@ namespace HSMServer.Core.Cache
 
                     // The history starts before the cutoff. Whether a row is stored below it is the clear's question
                     // (#2151): From is 01/01/0001 for every sensor whose start no load or removal moved, and for most
-                    // of them nothing lies below the cutoff. The pass counts a sensor, and says a line for it, when
-                    // its history was removed; the line is written right before the delete, of a removal that cannot
-                    // be undone (#2018).
-                    if (ClearSensorHistory(new(sensor.Id, cutoff), () => _logger.Info($"Clearing history [{sensor.Id}][{sensor.FullPath}] {policy} : values older than {FormatUtc(cutoff)}")))
+                    // of them nothing lies below the cutoff. The pass counts a sensor, and says a line for it, by how
+                    // the clear ended; its line is written right before the delete, of a removal that cannot be undone (#2018).
+                    switch (ClearSensorHistory(new(sensor.Id, cutoff), () => _logger.Info($"Clearing history [{sensor.Id}][{sensor.FullPath}] {policy} : values older than {FormatUtc(cutoff)}")))
                     {
-                        removed++;
+                        case HistoryClearResult.Deleted:
+                            removed++;
 
-                        if (policy.FolderPreset is not null)
-                        {
-                            removedByInheritedPreset++;
-                            inheritedPreset ??= policy;
-                        }
-                    }
-                    else
-                    {
-                        // Nothing was removed: no row lies in the range, or the clear kept a whole aggregated run that
-                        // straddles the cutoff (its own line says the bounds).
-                        _logger.Debug($"Skipped [{sensor.Id}][{sensor.FullPath}] {policy} : nothing removed older than the cutoff {FormatUtc(cutoff)}");
-                        nothingOlder++;
+                            if (policy.FolderPreset is not null)
+                            {
+                                removedByInheritedPreset++;
+                                inheritedPreset ??= policy;
+                            }
+
+                            break;
+
+                        case HistoryClearResult.NothingToDelete:
+                            _logger.Debug($"Skipped [{sensor.Id}][{sensor.FullPath}] {policy} : no value is stored older than the cutoff {FormatUtc(cutoff)}");
+                            nothingOlder++;
+                            break;
+
+                        // NotCleared: rows older than the cutoff may well be there (an aggregated run that straddles it is
+                        // kept whole); the clear said why in its own line.
+                        default:
+                            notCleared++;
+                            break;
                     }
                 }
                 catch (Exception ex)
@@ -1852,7 +1859,7 @@ namespace HSMServer.Core.Cache
             // Info line per sensor on every pass, most of them for a sensor nothing was removed from, and a count of
             // the sensors whose period fired, not of those that lost a row.
             _logger.Info($"Clear history: [{value.Product.Id}] {value.Product.DisplayName} : history removed from {removed} of {value.Sensors.Values.Count} sensors, " +
-                         $"nothing older than the cutoff {nothingOlder}, the period never removes history {neverRemoves}, table sensors {tableSensors}, failed {failed}");
+                         $"nothing older than the cutoff {nothingOlder}, not cleared {notCleared}, the period never removes history {neverRemoves}, table sensors {tableSensors}, failed {failed}");
 
             if (removedByInheritedPreset > 0)
                 InheritedPresetCleared(_inheritedPresetHistoryCleared, value.Product, $"history of {removedByInheritedPreset} sensor(s) cleared by 'Keep sensor history' {inheritedPreset}");
@@ -1888,22 +1895,35 @@ namespace HSMServer.Core.Cache
         private static string TableHistoryNotCleared(BaseSensorModel sensor) =>
             $"Sensor '{sensor.FullPath}' is a table sensor: clearing its history is not supported.";
 
-        // Removes the history of the sensor up to the request's bound, and says whether it removed any (#2151): false
-        // when nothing is stored in the range, and at every refusal, each of which says why in a line of its own.
-        // <paramref name="beforeDelete"/> runs once the range is known to hold a row and before anything is deleted: the
-        // retention pass writes the line of a sensor whose history it removes there.
-        private bool ClearSensorHistory(ClearHistoryRequest request, Action beforeDelete = null)
+        // How the clear of a sensor's history ended (#2151); the retention pass counts a sensor by it.
+        private enum HistoryClearResult
+        {
+            // The delete ran: rows were in the range, or the read that asks could not tell.
+            Deleted,
+
+            // Nothing to delete: every week that could hold a row was read, and none held one in the range.
+            NothingToDelete,
+
+            // The clear stopped before its delete and said why in a line of its own: the sensor is not found or is a
+            // table sensor, or its range was refused (an aggregated run that straddles the bound is kept whole).
+            NotCleared,
+        }
+
+        // Removes the history of the sensor up to the request's bound, and says how that ended (#2151).
+        // <paramref name="beforeDelete"/> runs once the range is known to hold a row, or the read that asks has failed,
+        // and before anything is deleted: the retention pass writes the line of a sensor whose history it removes there.
+        private HistoryClearResult ClearSensorHistory(ClearHistoryRequest request, Action beforeDelete = null)
         {
             if (!TryGetSensorById(request.Id, out var sensor))
             {
                 _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: sensor not found");
-                return false;
+                return HistoryClearResult.NotCleared;
             }
 
             if (sensor is TableSensorModel)
             {
                 _logger.Debug($"{nameof(ClearSensorHistory)} {request.Id} skipped: {TableHistoryNotCleared(sensor)}");
-                return false;
+                return HistoryClearResult.NotCleared;
             }
 
             sensor.Initialize();
@@ -1915,7 +1935,7 @@ namespace HSMServer.Core.Cache
             if (from > to)
             {
                 _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {FormatUtc(from)} > {FormatUtc(to)}");
-                return false;
+                return HistoryClearResult.NotCleared;
             }
 
             sensor.Clear(to);
@@ -1935,27 +1955,29 @@ namespace HSMServer.Core.Cache
                 if (from > to)
                 {
                     _logger.Info($"{nameof(ClearSensorHistory)} {request.Id} failed: {FormatUtc(from)} > {FormatUtc(to)}");
-                    return false;
+                    return HistoryClearResult.NotCleared;
                 }
             }
 
             // #2151: whether the range holds a stored row. The newest row at or below `to` answers it with one read, the
             // kind the border checks above make, through the read path of every week (a sealed one merged). Nothing is
             // deleted, and no file of a large value removed, for a range without a row: the retention pass sends one for
-            // every sensor whose From lies before the cutoff, and for most of them nothing lies below it. A read that
-            // cannot tell (an unreadable chunk of a sealed week) is taken for yes: the delete goes on as it did before
-            // the question was asked, and it is the way to remove that chunk.
-            var removes = true;
+            // every sensor whose From lies before the cutoff, and for most of them nothing lies below it.
+            //
+            // The read is the checked one (IDatabaseCore.GetLatestValueChecked): a week answers a read that fails as "no
+            // value here", and the plain GetLatestValue goes on to an older week, so a failed read would come back as an
+            // empty range. Taken for that, it spared the delete and still moved From up to the bound below, and the rows
+            // the failed week held were never covered again until a restart. A read that cannot tell, the failure of any
+            // kind (an unreadable chunk of a sealed week included), is taken for yes: the delete goes on as it did before
+            // the question was asked, and it is the way to remove that chunk. So NothingToDelete is reached only through
+            // a complete read, which is what lets From move to the bound below.
+            var failure = _database.GetLatestValueChecked(sensor.Id, to.Ticks, out var newest);
 
-            try
-            {
-                var newest = _database.GetLatestValue(sensor.Id, to.Ticks);
+            var result = failure is not null || (newest is not null && sensor.Convert(newest).Time >= from)
+                ? HistoryClearResult.Deleted
+                : HistoryClearResult.NothingToDelete;
 
-                removes = newest is not null && sensor.Convert(newest).Time >= from;
-            }
-            catch (SealedChunkReadException) { }
-
-            if (removes)
+            if (result is HistoryClearResult.Deleted)
             {
                 beforeDelete?.Invoke();
 
@@ -1994,9 +2016,10 @@ namespace HSMServer.Core.Cache
             // clear (the UI sends To = MaxValue) left 9999-12-31 there, nothing was ever older than that, and the period
             // removed nothing more until a restart seeded From with the oldest row. What can come next is what the cache
             // says. With values left in it, every later value is at or after the cached newest (a later one is refused by
-            // the floor above), and every row lies past the bound: the bound is where the history starts. With the cache
-            // empty (a full clear, or one that took the newest value) the next value is taken whatever its time, so From
-            // goes back to 01/01/0001, "no history", which the pass reaches.
+            // the floor above), and every row lies past the bound, since a clear that found nothing read every week that
+            // could hold one: the bound is where the history starts. With the cache empty (a full clear, or one that took
+            // the newest value) the next value is taken whatever its time, so From goes back to 01/01/0001, "no history",
+            // which the pass reaches.
             if (!sensor.HasData)
                 sensor.Cut(DateTime.MinValue);
             else
@@ -2004,7 +2027,7 @@ namespace HSMServer.Core.Cache
 
             SensorUpdateView(sensor);
 
-            return removes;
+            return result;
         }
 
         private bool IsBorderedValue(BaseSensorModel sensor, long pointTicks, out BaseValue latest)

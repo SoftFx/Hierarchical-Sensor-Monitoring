@@ -203,6 +203,14 @@ namespace HSMServer.Core.DataLayer
         byte[] GetLatestValue(Guid sensorId, long to);
 
         /// <summary>
+        /// <see cref="GetLatestValue"/> with the outcome of its reads (#2151): null when every week that could hold a row was read,
+        /// <paramref name="value"/> being then the row, or null when there is none; otherwise the failure of the first week whose read
+        /// failed (logged by the week). <see cref="GetLatestValue"/> answers such a week as "no row here" and goes on to an older one,
+        /// which a caller that decides on the answer (whether a range holds a row to delete) must not take for an empty range.
+        /// </summary>
+        Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value);
+
+        /// <summary>
         /// The stored row of a sensor at exactly <paramref name="ticks"/> (#1883): null when there is none, an empty array
         /// when it could not be read (a read error is logged by the store). Opens or creates no week database.
         /// </summary>

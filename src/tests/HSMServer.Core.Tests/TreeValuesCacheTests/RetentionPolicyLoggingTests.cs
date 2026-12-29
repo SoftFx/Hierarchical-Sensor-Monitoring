@@ -9,6 +9,7 @@ using HSMTableBlocks;
 using HSMSensorDataObjects.SensorValueRequests;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Cache.UpdateEntities;
+using HSMServer.Core.DataLayer;
 using HSMServer.Core.Model;
 using HSMServer.Core.Model.Requests;
 using HSMServer.Core.TableOfChanges;
@@ -46,6 +47,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         private readonly MemoryTarget _memory = new() { Layout = "${level}|${message}" };
         private readonly LoggingConfiguration _previous = LogManager.Configuration;
 
+        private FailingDatabaseCore _failing;
+
 
         public RetentionPolicyLoggingTests(RetentionPolicyLoggingFixture fixture, DatabaseRegisterFixture registerFixture)
             : base(fixture, registerFixture, addTestProduct: false)
@@ -54,6 +57,9 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
         public void Dispose() => LogManager.Configuration = _previous;
+
+        // A pass-through, so that a test can make the database report a failed read.
+        protected override IDatabaseCore WrapDatabase(IDatabaseCore inner) => _failing = new FailingDatabaseCore(inner, _ => false);
 
 
         // === A sensor whose history the pass removes ===
@@ -95,7 +101,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             // The recent value stays in the cache, so the history now starts at the cutoff.
             Assert.Equal(cutoff, sensor.From);
 
-            AssertProductLine(product, Removed(1, 1) + NothingOlder(0) + NeverRemoves(0) + Tables(0) + Failed(0));
+            AssertProductLine(product, Counts(removed: 1, total: 1));
         }
 
         // #2151, the case of a full clear: the UI's "Clear history" sends To = MaxValue, and the clear used to stamp
@@ -134,7 +140,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             // Removed by the period, with no restart.
             Assert.Empty(await ReadAsync(sensor));
 
-            AssertProductLine(product, Removed(1, 1) + NothingOlder(0) + NeverRemoves(0) + Tables(0) + Failed(0));
+            AssertProductLine(product, Counts(removed: 1, total: 1));
         }
 
 
@@ -163,7 +169,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
             Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
 
-            AssertProductLine(product, Removed(0, 1) + NothingOlder(1) + NeverRemoves(0) + Tables(0) + Failed(0));
+            AssertProductLine(product, Counts(removed: 0, total: 1, nothingOlder: 1));
         }
 
         // #2151, the "Not checked" of #2018: a sensor whose From was never moved (01/01/0001) lies before the cutoff
@@ -183,12 +189,86 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             var line = Assert.Single(PassLines(sensor));
             Assert.Equal(LogLevel.Debug, line.Level);
 
-            var cutoff = TimeOf(line.Message[$"Skipped [{sensor.Id}][{sensor.FullPath}] Month : nothing removed older than the cutoff ".Length..]);
+            var cutoff = TimeOf(line.Message[$"Skipped [{sensor.Id}][{sensor.FullPath}] Month : no value is stored older than the cutoff ".Length..]);
             Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
 
             Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
 
-            AssertProductLine(product, Removed(0, 1) + NothingOlder(1) + NeverRemoves(0) + Tables(0) + Failed(0));
+            AssertProductLine(product, Counts(removed: 0, total: 1, nothingOlder: 1));
+        }
+
+        // #2151, review: a read that fails is not "no row". A week answers a failed read as "no value here", and the plain
+        // GetLatestValue goes on to an older week, so the question would have come back as an empty range: no delete, the
+        // sensor counted as nothing older than the cutoff, and From moved up to the cutoff over rows that were still there,
+        // which no later pass covered again until a restart. The clear asks through the read that reports the failure, and
+        // takes a failure for yes: the delete goes on as it did before the question was asked.
+        [Fact]
+        public async Task AReadThatCannotBeAnswered_IsTakenForYes_TheRowsAreDeleted_AndFromDoesNotPassThem()
+        {
+            var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
+            var old = DateTime.UtcNow.AddYears(-1);
+            var recent = DateTime.UtcNow.AddHours(-1);
+            var (sensor, _) = await SeedAsync(product, key, old, recent);
+
+            // The recent value stays in the cache: the shape in which From moves to the cutoff, and must not do so over the old row.
+            _failing.LatestValueReadFails = id => id == sensor.Id;
+
+            var (before, after) = await RunPassAsync();
+
+            var cutoff = ReadCleared(sensor, "Month");
+            Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
+
+            // The old value is gone, so the cutoff is where the history starts now.
+            Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
+            Assert.Equal(cutoff, sensor.From);
+
+            AssertProductLine(product, Counts(removed: 1, total: 1));
+        }
+
+        // #2151, review: a clear that stops before its delete is an outcome of its own. An aggregated run that straddles
+        // the cutoff is kept whole (its row would be cut in two), so values older than the cutoff are there; the pass
+        // used to count such a sensor as "nothing older than the cutoff".
+        [Fact]
+        public async Task AnAggregatedRunStraddlingTheCutoff_IsKeptWhole_AndCountedAsNotCleared()
+        {
+            // The cutoff will fall inside the run. Mid-week, where equal values fold into one row (a run ends with its
+            // storage week), and in the past.
+            var now = DateTime.UtcNow;
+            var midWeek = StartOfStorageWeek(now).AddDays(2.5);
+
+            if (midWeek > now.AddHours(-2))
+                midWeek = midWeek.AddDays(-7);
+
+            var (product, key) = await ProductAsync(new TimeIntervalModel((now - midWeek).Ticks));
+            var (sensor, path) = await NewSensorAsync(product);
+            await _valuesCache.UpdateSensorAsync(new SensorUpdate { Id = sensor.Id, AggregateValues = true, Initiator = InitiatorInfo.System });
+
+            var start = midWeek.AddHours(-1);
+            await SendAsync(product, key, path, start, midWeek.AddHours(1));
+
+            // What a restart does: the history load cuts From to the oldest row, the first tick of the run.
+            sensor.Cut(start);
+
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            // The run is kept whole, and From with it.
+            Assert.Equal(start, Assert.Single(await ReadAsync(sensor)).Time);
+            Assert.Equal(start, sensor.From);
+
+            // The pass says no line of its own for the sensor; the clear's line names the range it refused.
+            var line = Assert.Single(PassLines(sensor));
+            Assert.Equal(LogLevel.Info, line.Level);
+            Assert.Equal($"ClearSensorHistory {sensor.Id} failed: {start:O} > {start.AddTicks(-1):O}", line.Message);
+
+            AssertProductLine(product, Counts(removed: 0, total: 1, notCleared: 1));
+        }
+
+        // Monday 00:00 UTC of the week the time falls in: the storage week, which ends a run of equal values.
+        private static DateTime StartOfStorageWeek(DateTime time)
+        {
+            var daysSinceMonday = ((int)time.DayOfWeek - 1 + 7) % 7;
+
+            return time.Date.AddDays(-daysSinceMonday);
         }
 
         // The cutoff and the decision to clear come from one reading of the clock: a sensor whose history starts about
@@ -270,7 +350,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Equal("None : the period never removes history", SingleLine(LogLevel.Debug, $"Skipped [{sensor.Id}][{sensor.FullPath}] "));
             Assert.Equal(old, Assert.Single(await ReadAsync(sensor)).Time);
 
-            AssertProductLine(product, Removed(0, 1) + NothingOlder(0) + NeverRemoves(1) + Tables(0) + Failed(0));
+            AssertProductLine(product, Counts(removed: 0, total: 1, neverRemoves: 1));
         }
 
 
@@ -296,8 +376,8 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             // One line per pass, with the count of the sensors that lost history: 1 of 3, then 0 of 3.
             Assert.Equal(
             [
-                name + Removed(1, 3) + NothingOlder(2) + NeverRemoves(0) + Tables(0) + Failed(0),
-                name + Removed(0, 3) + NothingOlder(3) + NeverRemoves(0) + Tables(0) + Failed(0),
+                name + Counts(removed: 1, total: 3, nothingOlder: 2),
+                name + Counts(removed: 0, total: 3, nothingOlder: 3),
             ], Lines(LogLevel.Info, name));
 
             // #2151: an Info line per sensor only when its history was removed: one in both passes, for the sensor that
@@ -327,7 +407,7 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Empty(Lines(LogLevel.Info, $"Clearing history [{forever.Id}]"));
             Assert.Empty(Lines(LogLevel.Info, $"Clearing history [{table.Id}]"));
 
-            AssertProductLine(product, Removed(0, 2) + NothingOlder(0) + NeverRemoves(1) + Tables(1) + Failed(0));
+            AssertProductLine(product, Counts(removed: 0, total: 2, neverRemoves: 1, tables: 1));
         }
 
         // A clear that would end before the history starts removes nothing and says its two bounds in the same format.
@@ -453,12 +533,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
         // === The lines ===
 
-        // The parts of the product's line, after "Clear history: [id] name : ".
-        private static string Removed(int count, int total) => $"history removed from {count} of {total} sensors, ";
-        private static string NothingOlder(int count) => $"nothing older than the cutoff {count}, ";
-        private static string NeverRemoves(int count) => $"the period never removes history {count}, ";
-        private static string Tables(int count) => $"table sensors {count}, ";
-        private static string Failed(int count) => $"failed {count}";
+        // The counts of the product's line, after "Clear history: [id] name : "; the zero ones are named as they are printed.
+        private static string Counts(int removed, int total, int nothingOlder = 0, int notCleared = 0, int neverRemoves = 0, int tables = 0, int failed = 0) =>
+            $"history removed from {removed} of {total} sensors, nothing older than the cutoff {nothingOlder}, not cleared {notCleared}, " +
+            $"the period never removes history {neverRemoves}, table sensors {tables}, failed {failed}";
 
         private void AssertProductLine(ProductModel product, string counts) =>
             Assert.Equal($"{product.DisplayName} : {counts}", SingleLine(LogLevel.Info, $"Clear history: [{product.Id}] "));

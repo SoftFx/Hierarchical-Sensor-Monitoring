@@ -176,6 +176,37 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
         _compare.Value(_plain.GetFirstValue(_sparse), _sealed.GetFirstValue(_sparse), "first of another sensor");
     }
 
+    // #2151: the checked read reports a failure instead of throwing, and never answers "no row" for it. A caller that
+    // decides on the answer (whether a range holds a row to delete) must not take a corrupt chunk for an empty range.
+    [Fact]
+    public void CorruptLastChunk_IsReportedByTheCheckedLatestValue_NotAsNoRow()
+    {
+        _plain = Open(_plainSettings);
+        _sealed = Open(_sealedSettings);
+        Fill(_dense, SensorType.Double, SealedWeekDay, 9_000, TimeSpan.FromSeconds(20));
+        Fill(_file, SensorType.File, SealedWeekDay, 3, TimeSpan.FromHours(1));
+        Fill(_sparse, SensorType.Integer, SealedWeekDay, 20, TimeSpan.FromMinutes(1));
+        Fill(_dense, SensorType.Double, OtherWeekDay, 20, TimeSpan.FromMinutes(1)); // an older week
+
+        SealTheWeek(beforeOpen: (chunkPath, seal) =>
+            CorruptChunk(chunkPath, seal.Chunks.Where(c => c.SensorId == _dense).OrderBy(c => c.FirstTick).ToList()[^1]));
+
+        // The newest value is in the corrupt last chunk: the failure comes back, with no value.
+        var failure = _sealed.GetLatestValueChecked(_dense, DateTime.MaxValue.Ticks, out var value);
+        Assert.IsAssignableFrom<SealedChunkReadException>(failure);
+        Assert.Null(value);
+
+        // Before the sealed week nothing is corrupt: the older week answers, as on the plain core.
+        Assert.Null(_sealed.GetLatestValueChecked(_dense, SealedWeekDay.Ticks - 1, out value));
+        _compare.Value(_plain.GetLatestValue(_dense, SealedWeekDay.Ticks - 1), value, "checked latest before the sealed week");
+
+        // A sensor without a corrupt chunk, and one without any row, read without a failure.
+        Assert.Null(_sealed.GetLatestValueChecked(_sparse, DateTime.MaxValue.Ticks, out var sparse));
+        _compare.Value(_plain.GetLatestValue(_sparse, DateTime.MaxValue.Ticks), sparse, "checked latest of another sensor");
+        Assert.Null(_sealed.GetLatestValueChecked(Guid.NewGuid(), DateTime.MaxValue.Ticks, out var none));
+        Assert.Null(none);
+    }
+
     [Fact]
     public void CorruptFirstChunk_FailsFirstValue_InsteadOfAnsweringFromALaterWeek()
     {
@@ -310,7 +341,15 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
             }
 
             foreach (var to in new[] { DateTime.MaxValue.Ticks, SealedWeekDay.AddHours(12).Ticks, OtherWeekDay.AddHours(12).Ticks })
+            {
                 _compare.Value(_plain.GetLatestValue(sensor, to), _sealed.GetLatestValue(sensor, to), $"{when}: latest of {sensor} at {to}");
+
+                // #2151: the checked read reports no failure where no chunk is corrupt, and answers as the plain latest value does.
+                Assert.Null(_plain.GetLatestValueChecked(sensor, to, out var plainChecked));
+                Assert.Null(_sealed.GetLatestValueChecked(sensor, to, out var sealedChecked));
+                _compare.Value(plainChecked, sealedChecked, $"{when}: checked latest of {sensor} at {to}");
+                _compare.Value(_plain.GetLatestValue(sensor, to), sealedChecked, $"{when}: checked latest of {sensor} at {to}, against the plain latest");
+            }
 
             _compare.Value(_plain.GetFirstValue(sensor), _sealed.GetFirstValue(sensor), $"{when}: first of {sensor}");
 

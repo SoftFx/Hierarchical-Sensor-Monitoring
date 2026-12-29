@@ -361,8 +361,27 @@ namespace HSMServer.Core.Tests.Infrastructure
         // Throws instead of reading when set and true for the sensor: a history read that cannot be answered.
         internal Func<Guid, Exception> FailGetLatestValue { get; set; }
 
+        // The checked read alone reports a failure when set and true for the sensor: a week's read that failed, which the
+        // real core reports rather than answers as "no row" (#2151).
+        internal Func<Guid, bool> LatestValueReadFails { get; set; }
+
         public byte[] GetLatestValue(Guid sensorId, long to) =>
             FailGetLatestValue?.Invoke(sensorId) is { } failure ? throw failure : _inner.GetLatestValue(sensorId, to);
+
+        // The same seam reaches the checked read: a chunk the border read cannot read is one the question's read cannot either.
+        public Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value)
+        {
+            var failure = FailGetLatestValue?.Invoke(sensorId);
+
+            if (failure is not null || LatestValueReadFails?.Invoke(sensorId) == true)
+            {
+                value = null;
+
+                return failure ?? new InvalidOperationException("a week's read that fails (test)");
+            }
+
+            return _inner.GetLatestValueChecked(sensorId, to, out value);
+        }
         public byte[] GetFirstValue(Guid sensorId) => _inner.GetFirstValue(sensorId);
         public Dictionary<Guid, (byte[], byte[])> GetLastAndFirstValues(IEnumerable<Guid> sensorIds) => _inner.GetLastAndFirstValues(sensorIds);
         public Dictionary<Guid, byte[]> GetLatestValuesFromTo(Dictionary<Guid, (long, long)> sensors) => _inner.GetLatestValuesFromTo(sensors);
