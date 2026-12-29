@@ -372,13 +372,13 @@ How it reaches the caller, per method:
 |---|---|
 | `GetValuesFrom`, `GetValuesTo`, `GetKeysValuesTo`, `GetAll` | Throw from the enumeration: a range read never ends early as if the data ended. |
 | `Get`, `GetLatest`, `GetFirst` | Throw. The row worker answers "no value" for a failed read, but `DatabaseCore.GetLatestValue` / `GetFirstValue` read null as "this week has none" and would answer with another week's value; a stale newest or oldest value must not be taken for the sensor's own. Any other failure keeps the row worker's fallback. |
-| `GetLatestOrThrow` | Throws for every failure, on the row worker too (#2151). `DatabaseCore.GetLatestValueChecked` catches it per week and reports the first failure instead of answering: a caller that decides on the answer must not take a failed week for one without a row. |
+| `GetLatestOrThrow` | Throws for every failure, on the row worker too (#2151). `DatabaseCore.GetNewestValueChecked` catches it per week and reports the first failure instead of answering: a caller that decides on the answer must not take a failed week for one without a row. |
 | `FillLatestValues`, `GetLastAndFirstValues` | Per sensor: the sensor whose chunk cannot be read gets nothing from this week (its entry stays as the caller had it), every other sensor is answered, and the dictionary the caller accumulated is always returned. Neither has a caller in the server today; `DatabaseCore` would fill such a sensor from another week. |
 | `CalculateHistorySize` | Never throws (it is informational: the history info of a node, the delete preview). An unreadable chunk adds its stored bytes; the count falls back to a lower bound (overlay rows, the readable chunks' rows no overlay row hides, and for an unreadable chunk wholly in the range with a readable header its row count less the overlay rows in its span). |
 | `RemoveSensorValues` | Rewrite path: refused when a border chunk cannot be rewritten (logged, counted in `ChunkRewriteFailures`); an unreadable chunk wholly inside the range is deleted with it (see above). Prefix path: an unreadable chunk at the cutoff is kept under the raised watermark, not refused. With an unreadable watermark: see "A prefix delete marks" (refused unless every chunk of the sensor goes; logged once per sensor, counted, the week reported). |
 | Any read of a sensor whose watermark cannot be read | Throws when the read needs a chunk row of that sensor, like an unreadable chunk. The reads of the sensor before it in key order that land on its rows are not affected (pinned by the test named in "Delete watermarks"). |
 
-What the server does with a throwing `GetLatestValue` / `GetFirstValue`, and with the failure `GetLatestValueChecked` reports (`HSMServer.Core`):
+What the server does with a throwing `GetLatestValue` / `GetFirstValue`, and with the failure `GetNewestValueChecked` reports (`HSMServer.Core`):
 
 | Caller | On the exception |
 |---|---|
@@ -386,7 +386,7 @@ What the server does with a throwing `GetLatestValue` / `GetFirstValue`, and wit
 | `RefreshAfterMerge` (after a sensor-move merge) | The queue logs the failed item; the survivor keeps the newest value it had. |
 | The previous-path move check (`HaveValuesInTheSamePeriod`) | The path is not applied, with its own warning: the overlap check cannot be made and a merge is for good. |
 | `IsBorderedValue` (clear history and retention of an aggregating sensor) | Treated as "no bordering value": logged, and the delete goes on with its range unadjusted, so a corrupt chunk never blocks the delete that removes it. |
-| The question of a clear before its delete (`ClearSensorHistory`, #2151: does the range hold a row?) | Asked through `GetLatestValueChecked`, never `GetLatestValue`. A reported failure, an unreadable chunk included, is taken for yes, with one Warn per clear saying so (the checked read logs nothing itself): the delete goes on as it did before the question was asked, and `From` is not moved over rows a failed read did not see. |
+| The question of a clear before its delete (`ClearSensorHistory`, #2151: does the range hold a row?) | Asked through `GetNewestValueChecked`, never `GetLatestValue`: the weeks of [from, to] alone, the ones the delete takes. A reported failure, an unreadable chunk included, is taken for yes, with one Warn per clear saying so (the checked read logs nothing itself): the delete goes on as it did before the question was asked, and `From` is not moved over rows a failed read did not see. |
 
 ### Sizes, export, the database list
 

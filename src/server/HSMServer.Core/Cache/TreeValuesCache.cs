@@ -1964,7 +1964,7 @@ namespace HSMServer.Core.Cache
             // deleted, and no file of a large value removed, for a range without a row: the retention pass sends one for
             // every sensor whose From lies before the cutoff, and for most of them nothing lies below it.
             //
-            // The read is the checked one (IDatabaseCore.GetLatestValueChecked): a week answers a read that fails as "no
+            // The read is the checked one (IDatabaseCore.GetNewestValueChecked): a week answers a read that fails as "no
             // value here", and the plain GetLatestValue goes on to an older week, so a failed read would come back as an
             // empty range. Taken for that, it spared the delete and still moved From up to the bound below, and the rows
             // the failed week held were never covered again until a restart. A read that cannot tell, the failure of any
@@ -1973,9 +1973,16 @@ namespace HSMServer.Core.Cache
             // question was asked, when a sensor without aggregation read no row here, and it is the way to remove that
             // chunk, that row. So NothingToDelete is reached only through a complete read of a readable row, which is
             // what lets From move to the bound below.
-            var failure = _database.GetLatestValueChecked(sensor.Id, to.Ticks, out var newest);
+            //
+            // The question takes the delete's range: its weeks are the ones overlapping [from, to], so a range with no row
+            // stops where the range does, and does not walk back to the oldest week; and its bounds are the delete's, the ticks
+            // of the times as UTC (ClearSensorValues converts them too), so the rows the read sees are the rows the delete takes.
+            var fromTicks = from.ToUniversalTime().Ticks;
+            var toTicks = to.ToUniversalTime().Ticks;
 
-            var inRange = NewestIsInRange(sensor, from, to, failure, newest);
+            var failure = _database.GetNewestValueChecked(sensor.Id, fromTicks, toTicks, out var newest);
+
+            var inRange = NewestIsInRange(sensor, fromTicks, to, failure, newest);
 
             var result = inRange == false ? HistoryClearResult.NothingToDelete : HistoryClearResult.Deleted;
 
@@ -2013,30 +2020,31 @@ namespace HSMServer.Core.Cache
             if (sensor.HistoryClearedTo is null || sensor.HistoryClearedTo < clearFloor)
                 sensor.HistoryClearedTo = clearFloor;
 
-            // Where the history starts after the clear (#2151). The retention pass deletes from From, so From must not
-            // lie above a row the sensor has or may get. The bound used to be stamped whatever the clear found: a full
-            // clear (the UI sends To = MaxValue) left 9999-12-31 there, nothing was ever older than that, and the period
-            // removed nothing more until a restart seeded From with the oldest row. What can come next is what the cache
-            // says. With values left in it, every later value is at or after the cached newest (a later one is refused by
-            // the floor above), and every row lies past the bound, since a clear that found nothing read every week that
-            // could hold one: the bound is where the history starts. With the cache empty (a full clear, or one that took
-            // the newest value) the next value is taken whatever its time, so From goes back to 01/01/0001, "no history",
-            // which the pass reaches.
-            if (!sensor.HasData)
-                sensor.Cut(DateTime.MinValue);
-            else
-                sensor.Cut(to);
+            // Where the history starts after the clear (#2151): at the bound, whatever the clear found. The retention pass
+            // deletes from From, so From must not lie above a row the sensor has or may get. The rows it has lie past the
+            // bound: those below it are deleted, or the question saw that there are none. What may come is another matter.
+            // A value entering a cache that still holds values lies at or after the cached newest, past the bound (a later
+            // one is refused by the floor above). A value entering an empty cache, a full clear or one that took the newest
+            // value, is taken whatever its time, so it lowers From to its own (ValuesStorage.AddValueBase, WidenFrom), as a
+            // direct late write and a timeout marker do. The bound used to be stamped with nothing lowering it again: a full
+            // clear left 9999-12-31 in From, nothing was ever older than that, and the period removed nothing more until a
+            // restart seeded From with the oldest row. And From must not go back to 01/01/0001 on an empty cache either (the
+            // first version of this change, found in the review of #2241): with no row to stop the question, every pass read
+            // every retained week of every sensor with an empty cache, for ever. With the bound, the next pass reads the
+            // weeks since it, and a replayed old value brings From down with it.
+            sensor.Cut(to);
 
             SensorUpdateView(sensor);
 
             return result;
         }
 
-        // Whether the newest stored row of the sensor at or below <paramref name="to"/> lies in [from, to], so that the range
-        // holds a row (#2151). False when there is no such row; null when that cannot be told, the read having failed
-        // (<paramref name="failure"/> comes from the checked read, which does not log it) or the row not reading as a value.
-        // Either is said here, once per clear: before #2151 the same read error went through GetLatestValue, which logs it.
-        private bool? NewestIsInRange(BaseSensorModel sensor, DateTime from, DateTime to, Exception failure, byte[] newest)
+        // Whether the newest stored row of the sensor in [from, to] lies at or above <paramref name="from"/>, so that the range
+        // holds a row (#2151); the bounds are the delete's, in ticks. False when there is no such row; null when that cannot be
+        // told, the read having failed (<paramref name="failure"/> comes from the checked read, which does not log it) or the row
+        // not reading as a value. Either is said here, once per clear: before #2151 the same read error went through
+        // GetLatestValue, which logs it.
+        private bool? NewestIsInRange(BaseSensorModel sensor, long from, DateTime to, Exception failure, byte[] newest)
         {
             const string takenForYes = "; whether the range holds a row is not known, and the delete goes on";
 
@@ -2072,7 +2080,7 @@ namespace HSMServer.Core.Cache
                 return null;
             }
 
-            return value.Time >= from;
+            return value.Time.Ticks >= from;
         }
 
         private bool IsBorderedValue(BaseSensorModel sensor, long pointTicks, out BaseValue latest)
@@ -5430,7 +5438,13 @@ namespace HSMServer.Core.Cache
 
                     if ((sensor.LastTimeout is null || sensor.LastTimeout.ReceivingTime < sensor.LastUpdate) &&
                         sensor.TryAddValue(value))
+                    {
                         SaveSensorValueToDb(value, sensor.Id);
+
+                        // The marker is a row the cache never holds, so the empty-cache rule of ValuesStorage.AddValueBase
+                        // does not reach it: it may be the first row after a clear left From above it (#2151).
+                        sensor.WidenFrom(value.Time);
+                    }
                 }
 
                 var ttlSnapshot = sensor.Policies.TTLPolicies;

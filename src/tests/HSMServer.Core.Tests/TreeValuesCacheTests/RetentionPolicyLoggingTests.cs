@@ -109,8 +109,9 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         }
 
         // #2151, the case of a full clear: the UI's "Clear history" sends To = MaxValue, and the clear used to stamp
-        // that into From. Nothing is ever older than 9999-12-31, so the period removed nothing more until a restart
-        // seeded From with the oldest row.
+        // that into From with nothing lowering it again. Nothing is ever older than 9999-12-31, so the period removed
+        // nothing more until a restart seeded From with the oldest row. From is still the bound after the clear, and a
+        // value entering the empty cache brings it down, whatever the value's time.
         [Fact]
         public Task FullClear_ThenThePeriodGoesOnRemoving_WithoutARestart_ByACalendarPreset() =>
             CheckFullClearAsync(new TimeIntervalModel(CoreTimeInterval.Month), "Month", t => t.AddMonths(-1));
@@ -128,13 +129,14 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id))).IsOk);
             Assert.Empty(await ReadAsync(sensor));
 
-            // The cache is empty: the next value is taken whatever its time, so From must stay below anything.
-            Assert.Equal(DateTime.MinValue, sensor.From);
+            // Where the bug was: From is the bound of the clear, MaxValue.
+            Assert.Equal(DateTime.MaxValue, sensor.From);
 
-            // A value a year old, then the hourly pass.
+            // A value a year old: taken into the empty cache whatever its time, and it brings From down with it.
             var old = DateTime.UtcNow.AddYears(-1);
             await SendAsync(product, key, path, old);
             Assert.Equal(old, Assert.Single(await ReadAsync(sensor)).Time);
+            Assert.Equal(old, sensor.From);
 
             var (before, after) = await RunPassAsync();
 
@@ -435,6 +437,32 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
             Assert.Empty(await ReadAsync(old));
             Assert.Empty(await ReadAsync(neverReceived));
+        }
+
+        // #2151, third review: a sensor with no row must not cost a walk through every retained week on every pass. The
+        // pass asks about [From, cutoff], the question reads the weeks of that range alone, and a clear that found nothing
+        // leaves From at its bound: the first pass asks from the start of time, the second only since the first cutoff. (The
+        // first version put From back to 01/01/0001 on an empty cache, and the question read every week up to the cutoff.)
+        [Fact]
+        public async Task APassOnASensorWithNoValues_AsksAboutTheWholeHistoryOnce_ThenOnlySinceThePreviousCutoff()
+        {
+            var (product, _) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
+            var (sensor, _) = await NewSensorAsync(product);
+
+            await _valuesCache.CheckSensorsHistoryAsync();
+            await _valuesCache.CheckSensorsHistoryAsync();
+
+            // One question per pass, for the one sensor of the product.
+            Assert.Equal(2, _failing.NewestValueReads.Count);
+            Assert.All(_failing.NewestValueReads, r => Assert.Equal(sensor.Id, r.SensorId));
+
+            var (firstRead, secondRead) = (_failing.NewestValueReads[0], _failing.NewestValueReads[1]);
+
+            // The first pass asked from the start of time up to its cutoff, and left From at that cutoff; the second asked
+            // only about the time since.
+            Assert.True(firstRead.To - firstRead.From > secondRead.To - secondRead.From, "the first pass asks about the wider range");
+            Assert.Equal(firstRead.To, secondRead.From);
+            Assert.True(secondRead.To > secondRead.From, "the second pass asks about the time since the first cutoff");
         }
 
         // The other two counts: a sensor under Forever and a table sensor are each in one count of the line, and the

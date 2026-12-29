@@ -125,6 +125,12 @@ namespace HSMServer.Core.Model
 
             if (_lastValue is null || value.Time >= _lastValue.Time)
             {
+                // A value entering an empty cache is taken whatever its time, so it may lie below From, where a clear left it:
+                // the retention pass deletes from From, and From goes down to the value with it (#2151), as it does for a
+                // direct late write (WidenFrom). The first value after a full clear is the case: From is its bound, MaxValue.
+                if (_lastValue is null)
+                    WidenFrom(value.Time);
+
                 _lastValue = value;
                 _to = value.Time;
 

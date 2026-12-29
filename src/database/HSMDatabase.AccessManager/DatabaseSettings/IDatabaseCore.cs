@@ -203,14 +203,16 @@ namespace HSMServer.Core.DataLayer
         byte[] GetLatestValue(Guid sensorId, long to);
 
         /// <summary>
-        /// <see cref="GetLatestValue"/> with the outcome of its reads (#2151): null when every week that could hold a row was read,
-        /// <paramref name="value"/> being then the row, or null when there is none; otherwise the failure of the first week whose read
-        /// failed. Unlike <see cref="GetLatestValue"/> the checked read does not log that failure (a sealed week logs an unreadable
-        /// chunk where it is found, as for any read): a caller that goes on with it says it. <see cref="GetLatestValue"/> answers such a
-        /// week as "no row here" and goes on to an older one, which a caller that decides on the answer (whether a range holds a row to
-        /// delete) must not take for an empty range.
+        /// The newest stored row of the sensor whose key lies in [<paramref name="from"/>, <paramref name="to"/>], both in ticks as
+        /// <see cref="ClearSensorValues"/> takes them, with the outcome of its reads (#2151). Only the weeks that overlap the range
+        /// are read, the ones that delete takes, so a range past the oldest row stops at its own weeks. Null when every such week was
+        /// read, <paramref name="value"/> being then the row, or null when there is none; otherwise the failure of the first week
+        /// whose read failed. Unlike <see cref="GetLatestValue"/> the checked read does not log that failure (a sealed week logs an
+        /// unreadable chunk where it is found, as for any read): a caller that goes on with it says it. <see cref="GetLatestValue"/>
+        /// answers such a week as "no row here" and goes on to an older one, which a caller that decides on the answer (whether a
+        /// range holds a row to delete) must not take for an empty range.
         /// </summary>
-        Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value);
+        Exception GetNewestValueChecked(Guid sensorId, long from, long to, out byte[] value);
 
         /// <summary>
         /// The stored row of a sensor at exactly <paramref name="ticks"/> (#1883): null when there is none, an empty array

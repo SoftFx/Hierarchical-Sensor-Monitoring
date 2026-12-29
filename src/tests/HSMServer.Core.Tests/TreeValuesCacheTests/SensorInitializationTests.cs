@@ -209,6 +209,34 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Equal(timeoutTime, sensor.LastTimeout.Time);
         }
 
+        // #2151: a value entering an empty cache is taken whatever its time, so it brings From down to it. A clear leaves
+        // From at its bound (MaxValue after a full clear), and the retention pass deletes from From: without this the first
+        // value after a full clear lay below From until a restart.
+        [Fact]
+        public void AValueEnteringAnEmptyCache_BringsFromDownWithIt()
+        {
+            var database = new Mock<IDatabaseCore>();
+            database.Setup(db => db.GetLatestValue(It.IsAny<Guid>(), It.IsAny<long>())).Returns((byte[])null);
+
+            var sensor = new IntegerSensorModel(SensorTestFactory.BuildEntity(), database.Object, null);
+
+            sensor.Initialize();
+
+            // What a full clear leaves: nothing in the cache, From at its bound.
+            sensor.Clear(DateTime.MaxValue);
+            sensor.Cut(DateTime.MaxValue);
+            Assert.False(sensor.HasData);
+
+            // The first value after it, a year old: taken, and From is at its time.
+            var old = DateTime.UtcNow.AddYears(-1);
+            Assert.True(sensor.TryAddValue(new IntegerValue { Time = old, Status = SensorStatus.Ok, Value = 1 }));
+            Assert.Equal(old, sensor.From);
+
+            // A later value leaves From alone.
+            Assert.True(sensor.TryAddValue(new IntegerValue { Time = DateTime.UtcNow, Status = SensorStatus.Ok, Value = 2 }));
+            Assert.Equal(old, sensor.From);
+        }
+
         [Fact]
         [Trait("Category", "Initialization race")]
         public void Initialize_ReentrantOnSameThread_DoesNotReloadHistory()

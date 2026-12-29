@@ -373,12 +373,17 @@ namespace HSMServer.Core.Tests.Infrastructure
         // null for them (#2151).
         internal Func<Guid, bool> LatestValueIsGarbage { get; set; }
 
+        // What the checked read was asked since the last look: the sensor and the range, in ticks (#2151).
+        internal List<(Guid SensorId, long From, long To)> NewestValueReads { get; } = [];
+
         public byte[] GetLatestValue(Guid sensorId, long to) =>
             FailGetLatestValue?.Invoke(sensorId) is { } failure ? throw failure : _inner.GetLatestValue(sensorId, to);
 
         // The same seam reaches the checked read: a chunk the border read cannot read is one the question's read cannot either.
-        public Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value)
+        public Exception GetNewestValueChecked(Guid sensorId, long from, long to, out byte[] value)
         {
+            NewestValueReads.Add((sensorId, from, to));
+
             var failure = FailGetLatestValue?.Invoke(sensorId);
 
             if (failure is not null || LatestValueReadFails?.Invoke(sensorId) == true)
@@ -388,7 +393,7 @@ namespace HSMServer.Core.Tests.Infrastructure
                 return failure ?? new InvalidOperationException("a week's read that fails (test)");
             }
 
-            failure = _inner.GetLatestValueChecked(sensorId, to, out value);
+            failure = _inner.GetNewestValueChecked(sensorId, from, to, out value);
 
             if (failure is not null || value is null)
                 return failure;

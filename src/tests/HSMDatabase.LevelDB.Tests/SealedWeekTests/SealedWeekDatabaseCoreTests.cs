@@ -179,7 +179,7 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
     // #2151: the checked read reports a failure instead of throwing, and never answers "no row" for it. A caller that
     // decides on the answer (whether a range holds a row to delete) must not take a corrupt chunk for an empty range.
     [Fact]
-    public void CorruptLastChunk_IsReportedByTheCheckedLatestValue_NotAsNoRow()
+    public void CorruptLastChunk_IsReportedByTheCheckedNewestValue_NotAsNoRow()
     {
         _plain = Open(_plainSettings);
         _sealed = Open(_sealedSettings);
@@ -192,19 +192,95 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
             CorruptChunk(chunkPath, seal.Chunks.Where(c => c.SensorId == _dense).OrderBy(c => c.FirstTick).ToList()[^1]));
 
         // The newest value is in the corrupt last chunk: the failure comes back, with no value.
-        var failure = _sealed.GetLatestValueChecked(_dense, DateTime.MaxValue.Ticks, out var value);
+        var failure = _sealed.GetNewestValueChecked(_dense, 0L, DateTime.MaxValue.Ticks, out var value);
         Assert.IsAssignableFrom<SealedChunkReadException>(failure);
         Assert.Null(value);
 
         // Before the sealed week nothing is corrupt: the older week answers, as on the plain core.
-        Assert.Null(_sealed.GetLatestValueChecked(_dense, SealedWeekDay.Ticks - 1, out value));
+        Assert.Null(_sealed.GetNewestValueChecked(_dense, 0L, SealedWeekDay.Ticks - 1, out value));
         _compare.Value(_plain.GetLatestValue(_dense, SealedWeekDay.Ticks - 1), value, "checked latest before the sealed week");
 
         // A sensor without a corrupt chunk, and one without any row, read without a failure.
-        Assert.Null(_sealed.GetLatestValueChecked(_sparse, DateTime.MaxValue.Ticks, out var sparse));
+        Assert.Null(_sealed.GetNewestValueChecked(_sparse, 0L, DateTime.MaxValue.Ticks, out var sparse));
         _compare.Value(_plain.GetLatestValue(_sparse, DateTime.MaxValue.Ticks), sparse, "checked latest of another sensor");
-        Assert.Null(_sealed.GetLatestValueChecked(Guid.NewGuid(), DateTime.MaxValue.Ticks, out var none));
+        Assert.Null(_sealed.GetNewestValueChecked(Guid.NewGuid(), 0L, DateTime.MaxValue.Ticks, out var none));
         Assert.Null(none);
+    }
+
+    // #2151, third review: the checked read of a range reads the weeks of the range, the ones the delete takes, and none
+    // below it. The retention pass asks for [From, cutoff] of every sensor, and most sensors have no row there: a read that
+    // went on to the oldest week, as "the newest value at or below the bound" does for a sensor without a row, walked the
+    // whole retained history of each of them on every pass.
+    [Fact]
+    public void TheCheckedNewestValue_ReadsTheWeeksOfTheRangeAlone()
+    {
+        _plain = Open(_plainSettings);
+        _sealed = Open(_sealedSettings);
+        Fill(_dense, SensorType.Double, SealedWeekDay, 100, TimeSpan.FromMinutes(1));
+        Fill(_file, SensorType.File, SealedWeekDay, 3, TimeSpan.FromHours(1));
+        Fill(_sparse, SensorType.Integer, SealedWeekDay.AddDays(7), 20, TimeSpan.FromMinutes(1)); // a newer week, another sensor
+        Fill(_dense, SensorType.Double, OtherWeekDay, 100, TimeSpan.FromMinutes(1));               // an older week
+
+        SealTheWeek();
+
+        // Every read of a week is counted by the week's name.
+        var reads = new Dictionary<string, int>();
+
+        foreach (var week in _sealed.SensorValuesDatabases.OfType<SensorValuesWeek>())
+        {
+            var name = week.Name;
+
+            week.InsideRead = () => reads[name] = reads.GetValueOrDefault(name) + 1;
+        }
+
+        string NameOf(DateTime day) => _sealed.SensorValuesDatabases.Single(w => w.Contains(day.Ticks)).Name;
+
+        var olderWeek = NameOf(OtherWeekDay);
+        var sealedWeek = NameOf(SealedWeekDay);
+        var newerWeek = NameOf(SealedWeekDay.AddDays(7));
+
+        (int Older, int Sealed, int Newer) ReadCounts() =>
+            (reads.GetValueOrDefault(olderWeek), reads.GetValueOrDefault(sealedWeek), reads.GetValueOrDefault(newerWeek));
+
+        // A range inside the sealed week: that week alone is read, and its newest row in the range is the answer.
+        var from = SealedWeekDay.AddHours(1).Ticks;
+        var to = SealedWeekDay.AddHours(1.5).Ticks;
+
+        Assert.Null(_sealed.GetNewestValueChecked(_dense, from, to, out var value));
+        Assert.Equal((0, 1, 0), ReadCounts());
+
+        // The answer is the row at the bound itself: the range is inclusive, as the delete's is (a page read is not).
+        _compare.Value(_plain.GetSensorValue(_dense, to), value, "newest of the range, sealed week");
+
+        // A range in the older week alone.
+        reads.Clear();
+        from = OtherWeekDay.AddHours(1).Ticks;
+        to = OtherWeekDay.AddHours(1.5).Ticks;
+
+        Assert.Null(_sealed.GetNewestValueChecked(_dense, from, to, out value));
+        Assert.Equal((1, 0, 0), ReadCounts());
+
+        // A range above every row of the sensor: the newer week alone is read, and the answer is "no row".
+        reads.Clear();
+        from = SealedWeekDay.AddDays(7).Ticks;
+        to = SealedWeekDay.AddDays(7).AddHours(1).Ticks;
+
+        Assert.Null(_sealed.GetNewestValueChecked(_dense, from, to, out value));
+        Assert.Null(value);
+        Assert.Equal((0, 0, 1), ReadCounts());
+
+        // The whole history, as a range from the start of time asks for it: the weeks are read from the newest down to the
+        // one that answers, and the newest row of the sensor is the answer.
+        reads.Clear();
+        Assert.Null(_sealed.GetNewestValueChecked(_dense, 0L, DateTime.MaxValue.Ticks, out value));
+        Assert.Equal((0, 1, 1), ReadCounts());
+        _compare.Value(_plain.GetLatestValue(_dense, DateTime.MaxValue.Ticks), value, "newest of everything");
+
+        // A sensor without any row: every week is read, down to the oldest, and the answer is "no row".
+        reads.Clear();
+        Assert.Null(_sealed.GetNewestValueChecked(_unknown, 0L, DateTime.MaxValue.Ticks, out value));
+        Assert.Null(value);
+        Assert.Equal((1, 1, 1), ReadCounts());
     }
 
     [Fact]
@@ -345,8 +421,8 @@ public sealed class SealedWeekDatabaseCoreTests : IDisposable
                 _compare.Value(_plain.GetLatestValue(sensor, to), _sealed.GetLatestValue(sensor, to), $"{when}: latest of {sensor} at {to}");
 
                 // #2151: the checked read reports no failure where no chunk is corrupt, and answers as the plain latest value does.
-                Assert.Null(_plain.GetLatestValueChecked(sensor, to, out var plainChecked));
-                Assert.Null(_sealed.GetLatestValueChecked(sensor, to, out var sealedChecked));
+                Assert.Null(_plain.GetNewestValueChecked(sensor, 0L, to, out var plainChecked));
+                Assert.Null(_sealed.GetNewestValueChecked(sensor, 0L, to, out var sealedChecked));
                 _compare.Value(plainChecked, sealedChecked, $"{when}: checked latest of {sensor} at {to}");
                 _compare.Value(_plain.GetLatestValue(sensor, to), sealedChecked, $"{when}: checked latest of {sensor} at {to}, against the plain latest");
             }
