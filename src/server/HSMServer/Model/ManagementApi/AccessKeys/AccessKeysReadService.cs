@@ -70,7 +70,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
         /// <summary>
         /// One key of one product by id. Unknown product, invisible product, a
         /// key of another product and a server-wide master key all answer the
-        /// same 404.
+        /// same 404. A key with canSendLogs is not hidden here, unlike in the
+        /// list: whoever has the id already has the credential.
         /// </summary>
         public ManagementReadResult<AccessKeyDto> GetProductAccessKey(
             ClaimsPrincipal user, Guid productId, Guid keyId)

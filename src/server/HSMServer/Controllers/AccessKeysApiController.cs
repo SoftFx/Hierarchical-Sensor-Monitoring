@@ -44,6 +44,7 @@ namespace HSMServer.Controllers
         /// The product's access keys, ordered by display name then id, paginated.
         /// The key id IS the credential and is returned deliberately (web parity —
         /// the web UI shows it to users who can see the product's keys).
+        /// Keys with canSendLogs are listed for administrators only.
         /// </summary>
         /// <param name="productId">Product id (any visible node of the tree works — sight is resolved at the node's root product).</param>
         /// <param name="page">1-based page number; clamped into [1, totalPages].</param>

@@ -137,7 +137,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `list_access_keys`
 
-*Reads only.* Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).
+*Reads only.* Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Keys with canSendLogs are listed for administrators only. Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
