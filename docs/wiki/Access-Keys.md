@@ -33,7 +33,8 @@ You need to be a Manager of the product.
 | `CanReadSensorData` | Read the history | [Grafana](Grafana), [exports](Export-History) with a key |
 
 A key that has only `CanSendSensorData` cannot add anything to the tree by mistake: a value for an unknown
-path is refused with `406` and the name of the missing permission.
+path is refused with `406` and the name of the missing permission. It cannot read either: the history and
+[Grafana](Grafana) answer the same way.
 
 Through the management API it is `POST /api/v1/products/<PRODUCT_ID>/accessKeys`, in MCP the tool
 `create_access_key`.
@@ -70,6 +71,7 @@ The server answers `406` and names the reason:
 | `AccessKey is blocked` | Unblock it, or use another key |
 | `AccessKey expired` | Make a new key |
 | `AccessKey doesn't have CanAddSensors` | Add the permission, or create the sensor with another key first |
+| `AccessKey doesn't have CanReadSensorData` | [Grafana](Grafana) and a history read need it. Add the permission to the key. |
 | `Master key is invalid for this request because product is not specified` | The key was made for **All products**. Use a key of the product. |
 
 ## See also
