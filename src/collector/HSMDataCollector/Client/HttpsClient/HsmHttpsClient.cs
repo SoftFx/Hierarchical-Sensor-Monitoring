@@ -76,7 +76,7 @@ namespace HSMDataCollector.Client
             }
             catch (Exception ex)
             {
-                _logger?.Error($"Failed to bound the connection lease for '{_endpoints.ConnectionAddress}': {ex}");
+                _logger?.Error($"Failed to bound the connection lease for '{Endpoints.ConnectionAddressForLog(options)}': {ex}");
             }
 #endif
 

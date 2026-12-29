@@ -66,6 +66,8 @@ namespace HSMDataCollector.Client.Session
         private readonly Random _jitter = new Random();
 
         private readonly Uri _url;
+        // The address without the userinfo of the server address (#2017): what every line that names the session says.
+        private readonly string _urlForLog;
         private readonly IReadOnlyList<KeyValuePair<string, string>> _headers;
         private readonly bool _allowUntrustedCertificate;
         private readonly ICollectorLogger _logger;
@@ -155,6 +157,7 @@ namespace HSMDataCollector.Client.Session
             SessionTimings timings)
         {
             _url = url;
+            _urlForLog = Endpoints.WithoutUserInfo(url);
             _headers = headers;
             _allowUntrustedCertificate = allowUntrustedCertificate;
             _logger = logger;
@@ -216,6 +219,13 @@ namespace HSMDataCollector.Client.Session
 
         /// <summary>The address of the session route; the table connection goes to the same one.</summary>
         internal Uri Url => _url;
+
+        /// <summary>
+        /// <see cref="Url"/> as a line of the log names it: without the userinfo of the server
+        /// address, which the address itself keeps (#2017). Every line that names the session,
+        /// this connection's and the table connection's, says this one.
+        /// </summary>
+        internal string UrlForLog => _urlForLog;
 
 
         /// <summary>Completes when a session is up; at once when one is up now.</summary>
@@ -502,7 +512,7 @@ namespace HSMDataCollector.Client.Session
                         // server that holds a package without an ack would otherwise be retried
                         // for ever with nothing above Info. Deduplicated: the words repeat.
                         if (session.EndedForNoAck)
-                            _reportError?.Invoke($"The collector session to {_url} was reset: {why}. Values stay queued; reconnecting.");
+                            _reportError?.Invoke($"The collector session to {_urlForLog} was reset: {why}. Values stay queued; reconnecting.");
                     }
                     else
                     {
@@ -510,14 +520,14 @@ namespace HSMDataCollector.Client.Session
                         // and looks healthy at Info level (a server that takes the upgrade and
                         // never acknowledges, or closes right after its hello). Said as an error,
                         // deduplicated: the cause repeats with the same words.
-                        _reportError?.Invoke($"The collector session to {_url} ended early: {why}. Values stay queued; reconnecting.");
+                        _reportError?.Invoke($"The collector session to {_urlForLog} ended early: {why}. Values stay queued; reconnecting.");
                     }
                 }
                 else
                 {
                     // Through the deduplicated channel: an upgrade the server refuses is refused
                     // again on every attempt, with the same words.
-                    _reportError?.Invoke($"Cannot open a collector session to {_url}: {why}. Values stay queued; retrying.");
+                    _reportError?.Invoke($"Cannot open a collector session to {_urlForLog}: {why}. Values stay queued; retrying.");
                 }
 
                 try
@@ -624,7 +634,7 @@ namespace HSMDataCollector.Client.Session
             Interlocked.Increment(ref _sessionsOpened);
             _upSignal.TrySetResult(true);
 
-            _logger?.Info($"The collector session is up: {_url}, frame limit {Volatile.Read(ref _maxFrameBytes)} bytes, heartbeat {TimeSpan.FromTicks(Volatile.Read(ref _heartbeatTicks)).TotalSeconds:0} s.");
+            _logger?.Info($"The collector session is up: {_urlForLog}, frame limit {Volatile.Read(ref _maxFrameBytes)} bytes, heartbeat {TimeSpan.FromTicks(Volatile.Read(ref _heartbeatTicks)).TotalSeconds:0} s.");
 
             return session;
         }
