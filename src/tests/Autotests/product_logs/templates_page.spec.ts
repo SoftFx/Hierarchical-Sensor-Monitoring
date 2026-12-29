@@ -162,6 +162,26 @@ test.describe('Product logs page: products and templates', () => {
     await expect(productRow(page).locator('select option').filter({ hasText: 'No template' })).toHaveCount(0);
   });
 
+  test('Details: the log key is made once, shown with its commands, and gone when Details close', async ({ adminPage: page }) => {
+    await openDetails(page);
+    await expect(page.locator('#plKey')).toBeHidden();
+    await page.locator('#plDetailsKey').click();
+    const key = page.locator('#plKeyValue');
+    await expect(key).toHaveText(/^[0-9a-f-]{36}$/);
+    const first = await key.textContent();
+    await expect(page.locator('#plKey')).toContainText('sudo hsm-linux-probe-logs --add-product-key');
+    await expect(page.locator('#plKey')).toContainText('hsm-agent.exe" --add-product-key');
+
+    await page.locator('#plDetailsClose').click();
+    await expect(key).toHaveText('');
+
+    // The same key again, not another one.
+    await openDetails(page);
+    await expect(page.locator('#plKey')).toBeHidden();
+    await page.locator('#plDetailsKey').click();
+    await expect(key).toHaveText(first ?? '');
+  });
+
   test('Details: a module that has not reported its folder waits, and is read inside it once it has', async ({ adminPage: page }) => {
     await openDetails(page);
     const importer = detailsRow(page, 'importer');

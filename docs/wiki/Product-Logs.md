@@ -78,17 +78,12 @@ you, with `Application` under **Set by**.
 
 ## 4. Create a key for the hosts
 
-The host needs an access key of `Billing` with the permission `canSendLogs`. The web UI cannot give this
-permission, so create the key through the API, or with the MCP tool `create_access_key`. The first command
-finds the product's id:
+On the page **Product logs** choose **Details** of `Billing`, then **Log key**. The site shows the key and the
+command for the host. The key only gets the log settings: it cannot send sensors. The same key serves every
+host of `Billing`.
 
-```bash
-curl -s -H @hsm-auth.header https://<HSM_DOMAIN>/api/v1/products
-curl -s -X POST -H @hsm-auth.header -H "Content-Type: application/json" https://<HSM_DOMAIN>/api/v1/products/<PRODUCT_ID>/accessKeys -d '{"displayName":"logs","permissions":["canSendLogs"]}'
-```
-
-The `id` in the answer is the key. Keep it like a password: whoever has it can get the store's login for
-writing logs.
+Keep it like a password: whoever has it can get the store's login for writing logs. An agent can create such
+a key with the MCP tool `create_access_key` and the permission `canSendLogs`.
 
 ## 5. Set up the host
 

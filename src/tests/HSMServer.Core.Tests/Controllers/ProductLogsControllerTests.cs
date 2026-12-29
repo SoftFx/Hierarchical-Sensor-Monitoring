@@ -611,6 +611,7 @@ namespace HSMServer.Core.Tests.Controllers
             new(nameof(ProductLogsController.SaveTemplateModule), true, c => c.SaveTemplateModule(type,
                 new SaveLogTemplateModuleRequest { Module = new LogTemplateModuleDto { Name = "Web", Docker = true, Place = "web", Sources = [new LogTemplateSourceDto()] } }, _page)),
             new(nameof(ProductLogsController.RemoveTemplateModule), true, c => c.RemoveTemplateModule(type, new RemoveLogTemplateModuleRequest { Module = "Web" }, _page)),
+            new(nameof(ProductLogsController.LogKey), true, c => c.LogKey(product, new ProductLogKeyService(_valuesCache, new Mock<IJournalService>().Object))),
             new(nameof(ProductLogsController.StoreNames), false, c => c.StoreNames()),
             new(nameof(ProductLogsController.Store), false, c => c.Store()),
             new(nameof(ProductLogsController.AllHosts), false, c => c.AllHosts(product, "windows", "notApplied", 0, 50)),

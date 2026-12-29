@@ -67,7 +67,7 @@ What the simple first version (#2118) does not call lives on that branch, comple
 | 5 | Set a folder's tenant before its products have logs | Administrator |
 | 6 | Release the names a deleted product left | Administrator |
 | 7 | Read the transforms a product's rules make for its hosts, with their revision | Administrator; step 3 |
-| 8 | Grant `canSendLogs` to the key of a product's agent | Administrator |
+| 8 | Make a product's log key (the page's **Log key**), or grant `canSendLogs` to the key of a product's agent | Administrator |
 | 9 | Compose a product's host configuration; tell its agents the version (`log-configuration:<version>`); give it to an agent that asks with its key | Server (step 3) |
 | 10 | Read a product's host configuration, the keys that fetched it and the version each host applied or refused | Administrator |
 | 11 | Move a typed product's own sources into its type, or make a type from a product without one (one owner, Invariants) | Administrator |
@@ -333,6 +333,16 @@ The page `/ProductLogs` is the owner's mockup v4 (approved 2026-12-17): two tabs
 - **How a Folder module is read** (`ProductLogsService.WithTemplateFolders`, applied by the host input, the module sources and the states). Each row a collector reported for the module is read in `ModuleFolderIn(reported, folder)` (the reported folder's separator) through the template's file sources; the kinds the module declared are read only when the template's folder is empty (they name files of the reported folder). A module that has reported no folder is read nowhere; Details says "Waiting: the module has not reported its folder". A product's own administrator's row of the module (stored before templates) still wins.
 - **What the page no longer writes.** A product's own container names, its administrator's folder rows, switched-off kinds, shared named parsings and the type's own sources, parsing rules and class routes: they are read as before and stay in the API; the page shows what is actually read.
 
+### The log key of a product (#2034, server 3.46.36)
+
+An agent that serves another product gets that product's log settings with a key that can do nothing else (owner, 2026-12-29). The applications' own keys stay without `canSendLogs`: they lie in every application's configuration, and the settings carry the log store's write login.
+
+- **The button.** Details of a product, **Log key**: shows the key, a Copy button and the command that adds it on a Linux and on a Windows computer. The key is on the page only while that product's Details are open.
+- **The key** (`ProductLogKeyService`, page action `POST LogKey`, administrators only, antiforgery token): permissions exactly `canSendLogs`, no expiry, name `Logs` (`Logs 2` and so on when taken). The first request makes it, a later one answers the same key, so one key serves all computers of the product; a blocked or expired one is not answered, a new one is made. A key with more rights beside `canSendLogs` is never answered. The journal gets the key's name, not the key.
+- **The agent's own product** needs no log key: the agent uses its own key, which needs `canSendLogs`.
+- **Changing the key on a computer** without losing the read positions: add the new key, delete the old one's line in the keys file, restart the agent, and only then take the right off the old key. Taking the right off a key in use drops the product on that computer at once, read positions included.
+- **On the keys page** the right reads `Log settings only (for an agent)`; beside other rights, `log settings`.
+
 ### Templates through MCP (#2034, server 3.46.35)
 
 The scripts are written by agents through MCP; the page is mostly for reading how the logs are set up (owner, 2026-12-29). `LogTemplatesMcpTools` therefore does what the page does, over the same service, with the page's words.
@@ -473,5 +483,5 @@ The administrator's troubleshooting reference (where each operator detail lives,
 - No `rules/test` operation runs Vector. The server checks rules statically. Whether a rule set compiles and runs is checked by `vector validate` on each host (step 5) and by the tests that run Vector (`HSM_VECTOR_TESTS=1`).
 - A masking failure is caused only by a `jsonKeys` rule meeting a masked key whose value nests more than three deep (proven in Vector); the general marker path is proven by inserting a line at the marker component.
 - The list of product types (`GET logProductTypes`) leaves out a type whose row cannot be read; reading it by name answers the 503 naming the row. An unreadable row is repaired outside HSM: the server never writes over it.
-- The web access-key form keeps a key's `canSendLogs` bit but cannot grant it; it has no unit test of its own.
+- The web access-key form keeps a key's `canSendLogs` bit but cannot grant it (the page's **Log key** makes a key of its own); the form has no unit test of its own.
 - The `local` folder (#2118 part 8): it is read only while HSM runs Vector (an empty configuration from the server stops Vector, local files included); a source in it whose id starts with `src-` shares the name space of HSM's read positions, so its `data/src-<id>` is removed as a gone source's would be; the first error line is cut at the first quote character the agent's redaction stops at (e.g. `Input "does_not_exist" for sink "local_broken" doesn…`); the server checks nothing in the folder and shows only what the agent reports.

@@ -60,7 +60,10 @@ namespace HSMServer.Model.AccessKeysViewModels
                 ? nameof(AccessKeyExpiration.Unlimited)
                 : expirationTime.ToDefaultFormat();
 
-        private static string BuildPermissions(KeyPermissions permissions) =>
-            permissions == AccessKeyModel.FullPermissions ? "Full" : permissions.ToString();
+        internal static string BuildPermissions(KeyPermissions permissions) =>
+            permissions == AccessKeyModel.FullPermissions ? "Full"
+            // What the right is: the key sends no log line, the agent gets its log settings with it (#2034).
+            : permissions == KeyPermissions.CanSendLogs ? "Log settings only (for an agent)"
+            : permissions.ToString().Replace(nameof(KeyPermissions.CanSendLogs), "log settings");
     }
 }
