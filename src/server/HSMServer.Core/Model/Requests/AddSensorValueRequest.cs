@@ -23,5 +23,9 @@ namespace HSMServer.Core.Model.Requests
             Key = key;
             BaseValue = value;
         }
+
+        // Written to the server log by the queue: the key is the caller's credential and stays out of it,
+        // which the text a record gets from the compiler would not do.
+        public override string ToString() => $"ProductId = {ProductId}, Path = {Path}";
     }
 }
