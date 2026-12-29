@@ -88,21 +88,27 @@ namespace HSMServer.Core.Tests.ProductLogs
             Assert.Empty(service.GetProductType(ProductLogsService.ServerTemplateName).Value.Modules);
         }
 
-        // The assignment is refused at one start: the next one makes it.
-        [Fact]
-        public async Task ARefusedAssignment_IsMadeAtTheNextStart()
+        // The assignment is refused once: the next start makes it, whether the product was there before the server or not.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARefusedAssignment_IsMadeAtTheNextStart(bool productFirst)
         {
-            var self = await SelfMonitoringAsync();
+            var real = _databaseCoreManager.DatabaseCore;
+            var self = productFirst ? await SelfMonitoringAsync() : null;
             var database = new Mock<IDatabaseCore>();
-            database.Setup(d => d.GetAllLogProductTypes()).Returns(_databaseCoreManager.DatabaseCore.GetAllLogProductTypes());
-            database.Setup(d => d.GetAllProductLogs()).Returns(_databaseCoreManager.DatabaseCore.GetAllProductLogs());
-            database.Setup(d => d.GetAllFolderLogTenants()).Returns(_databaseCoreManager.DatabaseCore.GetAllFolderLogTenants());
-            database.Setup(d => d.PutLogProductType(It.IsAny<LogProductTypeEntity>())).Callback<LogProductTypeEntity>(_databaseCoreManager.DatabaseCore.PutLogProductType);
-            database.Setup(d => d.PutLogSettings(It.IsAny<LogSettingsEntity>())).Callback<LogSettingsEntity>(_databaseCoreManager.DatabaseCore.PutLogSettings);
+            database.Setup(d => d.GetAllLogProductTypes()).Returns(real.GetAllLogProductTypes());
+            database.Setup(d => d.GetAllProductLogs()).Returns(real.GetAllProductLogs());
+            database.Setup(d => d.GetAllFolderLogTenants()).Returns(real.GetAllFolderLogTenants());
+            database.Setup(d => d.PutLogProductType(It.IsAny<LogProductTypeEntity>())).Callback<LogProductTypeEntity>(real.PutLogProductType);
+            database.Setup(d => d.PutLogSettings(It.IsAny<LogSettingsEntity>())).Callback<LogSettingsEntity>(real.PutLogSettings);
             database.Setup(d => d.PutProductLogs(It.IsAny<ProductLogsEntity>())).Throws(new InvalidOperationException("the disk is full"));
 
             using (var refused = new ProductLogsService(database.Object, _valuesCache, _journal.Object, new UnconfiguredLogStore()))
+            {
+                self ??= await SelfMonitoringAsync();
                 Assert.Null(TemplateOf(refused, self));
+            }
 
             Assert.Equal(ProductLogsService.ServerTemplateName, TemplateOf(CreateService(), self));
         }

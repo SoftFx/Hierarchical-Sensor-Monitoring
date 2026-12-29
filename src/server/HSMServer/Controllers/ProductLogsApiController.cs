@@ -14,7 +14,7 @@ namespace HSMServer.Controllers
     /// <summary>
     /// Product logs (#2037): the log names, sources and product type of a product, the product types with their masking,
     /// parsing and class-routing rules, the masking rules of all types, the log tenant of a folder, and the names found
-    /// in the log store. HSM configures Vector on the hosts from these; no log line passes through HSM. Administrators
+    /// in the log store. HSM configures Vector on the hosts from these; no log line passes through these routes. Administrators
     /// only, on every action; every change is recorded in the journal (kind productLogs).
     /// </summary>
     // Thin on purpose: routing + the uniform contract; the rules live in ProductLogsAdministrationService, shared with

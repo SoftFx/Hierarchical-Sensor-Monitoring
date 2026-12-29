@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using System.Text.RegularExpressions;
 using HSMServer.Core.LogStore;
@@ -126,13 +127,17 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed record LogTemplateModuleDto
     {
+        [Description("The module's name: the value of the field module of its lines.")]
         public string Name { get; init; }
 
+        [Description("True: a Docker container's output; false: log files in a folder.")]
         public bool Docker { get; init; }
 
         // The computer's own log: neither a place nor sources.
+        [Description("True: the computer's own log (the system journal, or Event Log on Windows): no place and no sources.")]
         public bool SystemLog { get; init; }
 
+        [Description("Docker: the exact container name. A folder: its path inside the folder the module reports, such as logs/app; empty for that folder itself; never absolute.")]
         public string Place { get; init; }
 
         public IReadOnlyList<LogTemplateSourceDto> Sources { get; init; } = [];
@@ -141,15 +146,20 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed record LogTemplateSourceDto
     {
+        [Description("The source's name: the value of the field kind of its lines. Docker: a new module's is always app and a stored one keeps its name, whatever is given.")]
         public string Name { get; init; }
 
+        [Description("A file mask that names .log or .csv files, such as *.log or 'api-*.log'; none for Docker.")]
         public string Mask { get; init; }
 
+        [Description("A regular expression a record starts with, when a record has several lines (a stack trace); empty: every line is a record.")]
         public string StartPattern { get; init; }
 
+        [Description("The Vector VRL script run on each line; empty: lines are stored as they are.")]
         public string Vrl { get; init; }
 
         // The name the source had, on a write; null for a new one.
+        [Description("On a write only: the source's present name, to rename it.")]
         public string OldName { get; init; }
     }
 
@@ -206,7 +216,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public ManagementReadResult<LogProductsGridDto> GetGrid(IProductLogsAccess access)
         {
             if (!access.CanRead)
-                return ManagementReadResult<LogProductsGridDto>.Fail(ManagementReadOutcome.Forbidden);
+                return ManagementReadResult<LogProductsGridDto>.Fail(ManagementReadOutcome.Forbidden, message: ProductLogsAdministrationService.NotAdminMessage);
 
             var products = model.GetProducts();
             var rows = products.Select(p =>
@@ -237,7 +247,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public ManagementReadResult<LogProductDetailsDto> GetDetails(Guid productId, IProductLogsAccess access)
         {
             if (!access.CanRead)
-                return ManagementReadResult<LogProductDetailsDto>.Fail(ManagementReadOutcome.Forbidden);
+                return ManagementReadResult<LogProductDetailsDto>.Fail(ManagementReadOutcome.Forbidden, message: ProductLogsAdministrationService.NotAdminMessage);
 
             if (model.GetProduct(productId) is not { Success: true } product)
                 return ManagementReadResult<LogProductDetailsDto>.Fail(ManagementReadOutcome.NotFound);
@@ -265,7 +275,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public ManagementReadResult<LogTemplateDto> GetTemplate(string name, Guid? productId, IProductLogsAccess access)
         {
             if (!access.CanRead)
-                return ManagementReadResult<LogTemplateDto>.Fail(ManagementReadOutcome.Forbidden);
+                return ManagementReadResult<LogTemplateDto>.Fail(ManagementReadOutcome.Forbidden, message: ProductLogsAdministrationService.NotAdminMessage);
 
             if (model.GetProductType(name) is { Success: true } type)
                 return ManagementReadResult<LogTemplateDto>.Ok(TemplateDto(type.Value));
@@ -293,8 +303,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (!access.CanWrite)
                 return PolicyWriteResult<LogTemplateDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 
-            // A copy of a template not made yet is an empty one.
-            var copyOf = request?.CopyOf is { } of && model.GetProductType(of).Success ? of : null;
+            // A copy of a template not made yet is an empty one; a name nobody has is refused by the model.
+            var copyOf = string.IsNullOrEmpty(request?.CopyOf) || (!model.GetProductType(request.CopyOf).Success && NotMadeOwners(request.CopyOf).Count > 0)
+                ? null : request.CopyOf;
 
             return Answer(model.CreateTemplate(request?.Name, copyOf, initiator), _ => "name");
         }

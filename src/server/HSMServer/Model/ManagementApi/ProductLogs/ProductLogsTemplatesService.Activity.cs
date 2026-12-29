@@ -52,7 +52,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
         public async Task<ManagementReadResult<LogActivityDto>> GetActivityAsync(Guid? productId, IProductLogsAccess access, CancellationToken token)
         {
             if (!access.CanRead)
-                return ManagementReadResult<LogActivityDto>.Fail(ManagementReadOutcome.Forbidden);
+                return ManagementReadResult<LogActivityDto>.Fail(ManagementReadOutcome.Forbidden, message: ProductLogsAdministrationService.NotAdminMessage);
 
             var view = productId is { } asked ? model.GetProduct(asked).Value : null;
 

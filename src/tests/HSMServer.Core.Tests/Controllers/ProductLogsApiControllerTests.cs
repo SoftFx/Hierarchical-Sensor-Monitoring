@@ -553,10 +553,10 @@ namespace HSMServer.Core.Tests.Controllers
         {
             var (product, type) = await WorldAsync();
             var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
-            tools.SetProductLogType(product.Id, type);
+            Assert.True(_model.SetProductType(product.Id, type, HSMServer.Core.TableOfChanges.InitiatorInfo.System).Success);
 
             var typeRevision = tools.GetProductLogs(product.Id).ProductTypeRevision;
-            tools.UpdateLogProductType(type, "changed meanwhile");
+            Assert.True(_model.UpdateTypeDescription(type, "changed meanwhile", HSMServer.Core.TableOfChanges.InitiatorInfo.System).Success);
 
             Assert.Throws<McpException>(() => tools.SetProductLogSources([], product.Id, expectedTypeRevision: typeRevision));
             Assert.NotNull(tools.SetProductLogSources([], product.Id, expectedTypeRevision: tools.GetProductLogs(product.Id).ProductTypeRevision));
@@ -1196,16 +1196,12 @@ namespace HSMServer.Core.Tests.Controllers
         public void TheMcpTools_RenderTheSameService_AndARefusalIsAToolError()
         {
             var tools = new ProductLogsMcpTools(Service(), HttpOf(_caller));
-            var name = UniqueType();
-
-            Assert.Equal(name, tools.CreateLogProductType(name).Name);
-            Assert.Contains(tools.ListLogProductTypes().Types, t => t.Name == name);
-            Assert.Equal(name, tools.DeleteLogProductType(name).Name);
+            Assert.NotNull(tools.ListLogNames().Names);
 
             Admit(read: false, write: false);
 
             Assert.Throws<McpException>(() => tools.ListLogNames());
-            Assert.Throws<McpException>(() => tools.CreateLogProductType(UniqueType()));
+            Assert.Throws<McpException>(() => tools.SetLogMaskingRules([]));
         }
 
 
