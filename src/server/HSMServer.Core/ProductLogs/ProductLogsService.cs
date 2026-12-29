@@ -226,6 +226,7 @@ namespace HSMServer.Core.ProductLogs
 
             Load();
             CreateAgentTemplate();
+            CreateServerTemplate();
 
             _cache.ChangeProductEvent += ChangeProductHandler;
         }
@@ -1509,7 +1510,7 @@ namespace HSMServer.Core.ProductLogs
                 if (changes.Count == 0)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Ok(_globalMasking);
 
-                var saved = TryWrite(() => _database.PutLogSettings(LogSettings(rules, _globalMaskingRevision + 1, _agentTemplateCreated)), "The masking rules of all types could not be saved");
+                var saved = TryWrite(() => _database.PutLogSettings(LogSettings(rules, _globalMaskingRevision + 1, _agentTemplateCreated, _serverTemplateCreated)), "The masking rules of all types could not be saved");
 
                 if (!saved)
                     return ProductLogsResult<IReadOnlyList<LogMaskingRule>>.Conflict("The masking rules could not be saved: the database refused the change.");
@@ -1773,6 +1774,7 @@ namespace HSMServer.Core.ProductLogs
                     _globalMasking = [.. (settings.MaskingRules ?? []).Where(r => r is not null).Select(ProductLogsEntityMapper.FromEntity)];
                     _globalMaskingRevision = settings.Revision;
                     _agentTemplateCreated = settings.AgentTemplateCreated;
+                    _serverTemplateCreated = settings.ServerTemplateCreated;
                 }
             }
             catch (Exception ex)
@@ -1865,6 +1867,9 @@ namespace HSMServer.Core.ProductLogs
                     {
                         case ActionType.Add:
                             _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
+
+                            if (_serverTemplateCreated && IsSelfMonitoring(product))
+                                GiveServerTemplate(product);
                             break;
 
                         case ActionType.Update:

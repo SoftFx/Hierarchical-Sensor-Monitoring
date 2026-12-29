@@ -11,7 +11,7 @@
 # Health comes from the image itself (#1465), so `docker ps` shows starting/healthy/unhealthy here
 # too: see docker_scripts/HSMserver/Dockerfile.healthcheck.
 # Docker's json-file driver keeps a container's output unbounded by default; at most 3 files of 50 MB here,
-# as in docker-compose.yml. HSM's own logs are files under ./Logs, not this output.
+# as in docker-compose.yml. HSM's own logs are files under ./Logs; this output repeats the general one.
 services:
   app:
     image: 'hsmonitoring/hierarchical_sensor_monitoring:latest'
@@ -31,6 +31,9 @@ services:
       # SSO client secret (#1782), read from the environment only; empty = unused. SSO itself is
       # switched on in the Oidc section of Config/appsettings.json.
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
+      # HSM's general log in this container's output too, one JSON object a line. Product logs read it from there:
+      # the built-in "HSM Server template" names the container hsm-server.
+      Logs__Console: 'true'
     volumes:
       - ./Logs:/app/Logs                       # NLog output
       - ./Config:/app/Config                   # server config (TLS cert, Telegram, Agent settings)

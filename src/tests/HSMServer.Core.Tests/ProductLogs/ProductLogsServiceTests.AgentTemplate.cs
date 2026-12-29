@@ -135,8 +135,7 @@ namespace HSMServer.Core.Tests.ProductLogs
             {
                 WithServer(service =>
                 {
-                    var type = Assert.Single(service.GetProductTypes());
-                    Assert.Equal(ProductLogsService.AgentTemplateName, type.Name);
+                    var type = Assert.Single(service.GetProductTypes(), t => t.Name == ProductLogsService.AgentTemplateName);
                     Assert.Null(ProductLogsValidator.CheckTemplateName(type.Name));
 
                     var errors = new ProductLogsValidator.Errors();
@@ -157,7 +156,7 @@ namespace HSMServer.Core.Tests.ProductLogs
                     Assert.True(service.SetGlobalMasking([new LogMaskingRule { Id = "pw", Kind = LogMaskingKind.JsonKeys, Keys = ["password"] }], Admin).Success);
                 });
 
-                WithServer(service => Assert.Empty(service.GetProductTypes()));
+                WithServer(service => Assert.False(service.GetProductType(ProductLogsService.AgentTemplateName).Success));
             }
             finally
             {

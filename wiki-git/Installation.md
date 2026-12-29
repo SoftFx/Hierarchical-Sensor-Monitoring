@@ -244,7 +244,7 @@ This is the supported setup, the same file as [`docker-compose.yml`](https://git
 # profile; without it this file starts exactly app and caddy. See .env.example.
 
 # Every container's own output (docker logs): Docker's json-file driver keeps it unbounded by default; these
-# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs, not this output.
+# limits keep at most 3 files of 50 MB per container. HSM's own logs are files under ./Logs; this output repeats the general one.
 x-hsm-logging: &hsm-logging
   driver: json-file
   options:
@@ -304,6 +304,9 @@ services:
       Oidc__ClientSecret: '${HSM_OIDC_CLIENT_SECRET:-}'
       # The address of the web UI in alert messages: $link of a File sensor (#1886) is https://<HSM_DOMAIN>/Home/<id>.
       HSM_DOMAIN: '${HSM_DOMAIN:-}'
+      # HSM's general log in this container's output too, one JSON object a line. Product logs read it from there:
+      # the built-in "HSM Server template" names the container hsm-server.
+      Logs__Console: 'true'
       # Product logs, bundled store (#2036): the switch (LogStore.Mode = Bundled in Config/appsettings.json takes
       # effect only with HSM_LOGS_MODE=bundled), and the retention and disk cap of each class, the same values its
       # store runs with. HSM tells agents to keep an uploaded log file at least that long; the disk cap is only shown
@@ -403,7 +406,7 @@ What must stay as it is, if you ever adapt it:
 | Part | Why |
 |---|---|
 | No ports on app | HSM is reachable only through Caddy in this compose setup. |
-| `healthcheck` on `app` + `condition: service_healthy` | Caddy starts only when HSM is serving. The check is an HTTPS request to the Sensor API every 5 min: `docker ps` shows `starting`, then `healthy`, and `unhealthy` if the server stops answering. From this version on the HSM image carries the same check itself, so any deployment — including `docker-compose.direct.yml` and a plain `docker run` — shows HSM's health; the copy here is kept identical so this file also works with an older image. HSM gets 10 minutes to load its database, plus 3 failed probes; past that `app` is `unhealthy`, `docker compose up` reports "dependency failed to start" and Caddy is not created. A database that needs longer: raise `start_period`. A very old installation converts its history on the first start of a new version, which can take longer than that. The conversion keeps running inside the container: wait until `docker ps` shows `hsm-server` healthy again (`Now listening` shows up in `Logs/HSM-all-log.txt`; `docker logs hsm-server` stays empty — HSM logs only to `Logs/`), then run `docker compose up -d` again — repeating it earlier gives the same error, and restarting the container only starts the conversion over. |
+| `healthcheck` on `app` + `condition: service_healthy` | Caddy starts only when HSM is serving. The check is an HTTPS request to the Sensor API every 5 min: `docker ps` shows `starting`, then `healthy`, and `unhealthy` if the server stops answering. From this version on the HSM image carries the same check itself, so any deployment — including `docker-compose.direct.yml` and a plain `docker run` — shows HSM's health; the copy here is kept identical so this file also works with an older image. HSM gets 10 minutes to load its database, plus 3 failed probes; past that `app` is `unhealthy`, `docker compose up` reports "dependency failed to start" and Caddy is not created. A database that needs longer: raise `start_period`. A very old installation converts its history on the first start of a new version, which can take longer than that. The conversion keeps running inside the container: wait until `docker ps` shows `hsm-server` healthy again (`Now listening` shows up in `Logs/HSM-all-log.txt` and in `docker logs hsm-server`), then run `docker compose up -d` again — repeating it earlier gives the same error, and restarting the container only starts the conversion over. |
 | `logging` on `app` and `caddy` | Caps what Docker keeps of each container's output (`docker logs`): at most 3 files of 50 MB per container. Without it that file grows for as long as the container lives. HSM's own logs under `Logs/` are separate. The cap is fixed when a container is created, so it applies to containers created after this block was added; `docker compose up -d` recreates both services when their definition changes — that recreate restarts `hsm-server` (normal startup and database load, the healthcheck budget above applies) and reloads `hsm-caddy`, so pick the moment like for any server restart. |
 | Every site proxies to the single upstream app:443 | The web UI and the Sensor API share one listener (#1590), so 443 serves both. There are no sites for the old 44330/44333 ports any more (#1696): a client still pointed at one gets a refused connection. |
 | tls_insecure_skip_verify on the upstream | HSM serves its own HTTPS certificate inside the compose network. |

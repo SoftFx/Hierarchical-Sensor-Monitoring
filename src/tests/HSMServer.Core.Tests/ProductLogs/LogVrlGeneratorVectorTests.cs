@@ -519,6 +519,36 @@ namespace HSMServer.Core.Tests.ProductLogs
             RunConfig(config);
         }
 
+        // The built-in template of the server's own log: the lines of nlog.config's "console" target, a crash of the
+        // runtime, and a line of neither.
+        [VectorFact]
+        public void TheServerTemplatesParsing_TakesTheConsoleLinesApart()
+        {
+            var parsing = Assert.Single(ProductLogsService.ServerTemplate().Parsings);
+            JsonObject Server(string name, string message, params string[] conditions) =>
+                TestAt("p", name, new JsonObject { ["message"] = message, ["stream"] = "stdout", ["image"] = "hsm" }, "p", conditions);
+
+            var config = new JsonObject
+            {
+                ["sources"] = new JsonObject { ["in"] = new JsonObject { ["type"] = "demo_logs", ["format"] = "shuffle", ["lines"] = new JsonArray("x") } },
+                ["transforms"] = new JsonObject
+                {
+                    ["p"] = new JsonObject { ["type"] = "remap", ["inputs"] = new JsonArray("in"), ["source"] = parsing.Vrl },
+                },
+                ["sinks"] = new JsonObject { ["out"] = new JsonObject { ["type"] = "blackhole", ["inputs"] = new JsonArray("p") } },
+                ["tests"] = new JsonArray(
+                    Server("info", """{"time":"2026-12-29T10:00:00.0000000Z","level":"info","logger":"HSMServer.Program","message":"started"}""",
+                        ".level == \"info\"", ".logger == \"HSMServer.Program\"", ".message == \"started\"", "!exists(.exception)", "!exists(.stream)", "!exists(.image)"),
+                    Server("warn", """{"level":"warn","logger":"a","message":"slow"}""", ".level == \"warning\""),
+                    Server("fatal", """{"level":"fatal","logger":"a","message":"x","exception":"E: y","trace_id":"t1"}""",
+                        ".level == \"critical\"", ".message == \"x\"", ".exception == \"E: y\"", ".trace_id == \"t1\""),
+                    Server("crash", "Unhandled exception. System.Exception: x", ".level == \"critical\""),
+                    Server("neither", "plain text", ".level == \"info\"", ".message == \"plain text\"")),
+            };
+
+            RunConfig(config);
+        }
+
 
         private static JsonObject Line(string type, string module, string kind, string message) => new()
         {

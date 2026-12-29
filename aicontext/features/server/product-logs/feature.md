@@ -111,6 +111,7 @@ All under `api/v1`, `ProductLogsApiController`, administrators only on every act
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsModel.cs` | The model: `ProductLogs`, `LogNameEntry`, `LogSource`, `LogProductType`, rules, `LogTenant` |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsService.cs` | The one write path: names, sources, types, rules, masking of all types, folder tenants, rename/move/delete following, store-name attaching, journal, the rules as transforms (`GetRuleSet(productId)`) |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsService.AgentTemplate.cs` | The built-in "HSM Agent template" and the products that get it (#2118) |
+| `src/server/HSMServer.Core/ProductLogs/ProductLogsService.ServerTemplate.cs` | The built-in "HSM Server template" of the self-monitoring product (#2034) |
 | `src/server/HSMServer.Core/ProductLogs/ProductLogsValidator.cs` | The static checks: names, globs, limits, stamped and reserved fields |
 | `src/server/HSMServer.Core/ProductLogs/Host/ConventionalFolder.cs` | The folders a collector's report may not name (#2118): the rule and its text |
 | `src/server/HSMServer.Core/ProductLogs/Host/ModuleLogStates.cs` | The state of a row of a product's module table (#2118), from the type's kinds, the composition and the hosts' per-source reports |
@@ -341,6 +342,16 @@ Every agent of HSM reports the folder of its own log as the module `agent` (Linu
 - **Shared.** Every product given the template uses the same one, so "Add module" in it adds the module to all of them, as with any shared template; the card names the products a save changes and offers a copy.
 - **What lets the host read it.** Not the server: each agent allows this one folder of its own by default (`linux-probe/feature.md` and `agent/feature.md`, the host policy), for its own product's configuration only.
 - **No loop.** An agent writes no line per shipped line or batch: Vector ships, and Vector's own log is not in the folder. What the agents log of product logs is a change (a new configuration, a new problem), not an amount.
+
+### The server's own log: HSM Server template (#2034, server 3.46.34)
+
+The log of the HSM server itself belongs to its self-monitoring product, "HSM Server Monitoring". The server ships the template that reads it and gives it to that product by itself, so that nobody sets it up.
+
+- **The template.** "HSM Server template" has one module, `server`, that reads the container `hsm-server`, the name the server has in the shipped `docker-compose.yml` and `docker-compose.direct.yml`. Both files set `Logs__Console=true`, so the container's output holds the general log, one JSON object a line (`aicontext/architecture/logging.md`). The parsing takes `level`, `logger`, `message`, `exception` and `trace_id` out of it (`warn` is stored as `warning`, `fatal` as `critical`, `trace` as `debug`); a crash of the runtime ("Unhandled exception", plain text) is `critical`; any other line is stored as it is with the level `info`.
+- **Created once** per database (`CreateServerTemplate`, `LogSettings.ServerTemplateCreated`), with the same rules as the agents' template: an edit stays, a deleted one does not come back. An administrator's template that already has the name is left as it is and is given to nobody. An assignment the database refused is tried again at the next start.
+- **Who gets it.** The self-monitoring product only, and only when nothing says how its logs are read (no template, sources, module folders or containers): at the first start of a server that has the template, or, on a new server, when the product is made. An administrator's later choice stands.
+- **What stays on the host.** The server cannot let an agent ship another product: the key of "HSM Server Monitoring" is added once to the agent of the server's machine (`sudo hsm-linux-probe-logs --add-product-key`), as for any additional product, and the host's policy has to allow the container (`containers` in `logs-policy.json`: `hsm-server`, or a prefix of it). Until the key is there, its state is "No host ships its logs yet".
+- **Limits.** A container of another name is written into the module by the administrator. A server that runs without Docker is not read by this template: its log files are `.txt`, and agents read `.log` and `.csv` only.
 
 ### The computer's own log: System log (#2034, server 3.46.27)
 

@@ -381,6 +381,10 @@ namespace HSMDatabase.AccessManager.DatabaseEntities.ProductLogs
         // The template of the agents' own logs was created once (server 3.46.26): not again when an administrator deletes it.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public bool AgentTemplateCreated { get; set; }
+
+        // The same of the template of the server's own log (server 3.46.34).
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ServerTemplateCreated { get; set; }
     }
 
 
