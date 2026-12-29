@@ -284,7 +284,7 @@ namespace HSMDataCollector.Client.Session
                     if (sessionId == null)
                     {
                         _downReason = "the server's session states no sessionId: the server has no table connections";
-                        Report($"Cannot open the table connection to {_session.Url}: {_downReason}. Table blocks are kept (CollectorOptions.MaxTableBacklogBytes); asking again with every new session and every {Minutes(_timings.TableRefusedRetry)}.");
+                        Report($"Cannot open the table connection to {_session.UrlForLog}: {_downReason}. Table blocks are kept (CollectorOptions.MaxTableBacklogBytes); asking again with every new session and every {Minutes(_timings.TableRefusedRetry)}.");
                         await WaitAsync(sessionEnded, token, _timings.TableRefusedRetry).ConfigureAwait(false);
                         continue;
                     }
@@ -330,7 +330,7 @@ namespace HSMDataCollector.Client.Session
                     _logger?.Info($"The table connection ended after {lived.Elapsed.TotalSeconds:0.#} s: {end.Why}.");
 
                     if (end.ProtocolError)
-                        Report($"The table connection to {_session.Url} was closed: {end.Why}. Table blocks are kept; reconnecting.");
+                        Report($"The table connection to {_session.UrlForLog} was closed: {end.Why}. Table blocks are kept; reconnecting.");
 
                     // Its session ended: the next one is waited for at the top of the loop.
                     if (end.SessionEnded)
@@ -353,7 +353,7 @@ namespace HSMDataCollector.Client.Session
                 catch (Exception ex)
                 {
                     // Nothing above should throw; whatever does must not end the loop for good.
-                    Report($"The table connection to {_session.Url} failed: {SessionConnection.Describe(ex)}. Table blocks are kept; retrying.");
+                    Report($"The table connection to {_session.UrlForLog} failed: {SessionConnection.Describe(ex)}. Table blocks are kept; retrying.");
 
                     try { await Task.Delay(_session.NextPause(attempt++), token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { break; }
@@ -376,14 +376,14 @@ namespace HSMDataCollector.Client.Session
                     // Table connections (or sessions) are off on the server: nothing changes until an operator does.
                     // A new session is the first sign that someone did (a server restarted with another setting), so
                     // it is asked again with the next session as well as on the long period.
-                    Report($"The server refused the table connection with 404: table connections are switched off on {_session.Url} (CollectorSessions.MaxTableFrameBytes = 0). Table blocks are kept (CollectorOptions.MaxTableBacklogBytes, the oldest dropped and counted); asking again every {Minutes(_timings.TableRefusedRetry)} and with the next session.");
+                    Report($"The server refused the table connection with 404: table connections are switched off on {_session.UrlForLog} (CollectorSessions.MaxTableFrameBytes = 0). Table blocks are kept (CollectorOptions.MaxTableBacklogBytes, the oldest dropped and counted); asking again every {Minutes(_timings.TableRefusedRetry)} and with the next session.");
                     await WaitAsync(sessionEnded, token, _timings.TableRefusedRetry).ConfigureAwait(false);
                     return;
 
                 case 400:
                     // A server older than table sensors knows only hsm.sensors.v1; an upgraded one comes with a new
                     // session.
-                    Report($"The server refused the table connection with 400: {_session.Url} does not know the subprotocol {SessionProtocol.TablesSubprotocol} (a server older than table sensors). Table blocks are kept (CollectorOptions.MaxTableBacklogBytes, the oldest dropped and counted); asking again every {Minutes(_timings.TableRefusedRetry)} and with the next session.");
+                    Report($"The server refused the table connection with 400: {_session.UrlForLog} does not know the subprotocol {SessionProtocol.TablesSubprotocol} (a server older than table sensors). Table blocks are kept (CollectorOptions.MaxTableBacklogBytes, the oldest dropped and counted); asking again every {Minutes(_timings.TableRefusedRetry)} and with the next session.");
                     await WaitAsync(sessionEnded, token, _timings.TableRefusedRetry).ConfigureAwait(false);
                     return;
 
@@ -402,7 +402,7 @@ namespace HSMDataCollector.Client.Session
                     break;
 
                 default:
-                    Report($"Cannot open the table connection to {_session.Url}: {opened.Why}. Table blocks are kept; retrying.");
+                    Report($"Cannot open the table connection to {_session.UrlForLog}: {opened.Why}. Table blocks are kept; retrying.");
                     break;
             }
 

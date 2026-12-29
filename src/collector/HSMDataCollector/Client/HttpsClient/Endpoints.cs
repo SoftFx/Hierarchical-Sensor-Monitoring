@@ -56,9 +56,18 @@ namespace HSMDataCollector.Client
         /// <see cref="CollectorOptions.ServerAddress"/> of the form https://user:password@host
         /// carries in it. For the log of Start (#2006): the address is written there, a password is not.
         /// </summary>
-        internal static string ConnectionAddressForLog(CollectorOptions options)
+        internal static string ConnectionAddressForLog(CollectorOptions options) => WithoutUserInfo(BuildUri(options).Uri);
+
+        /// <summary>
+        /// <paramref name="address"/> without the userinfo it may carry. An address built from a
+        /// <see cref="CollectorOptions.ServerAddress"/> of the form https://user:password@host keeps it,
+        /// and so does the session address built from <see cref="ConnectionAddress"/>. For every line
+        /// that names the server (#2006, #2017): a credential has no business in a log line, nor in the
+        /// Collector errors sensor, which is where a reported error goes too.
+        /// </summary>
+        internal static string WithoutUserInfo(Uri address)
         {
-            var builder = BuildUri(options);
+            var builder = new UriBuilder(address);
             builder.UserName = string.Empty;
             builder.Password = string.Empty;
 
