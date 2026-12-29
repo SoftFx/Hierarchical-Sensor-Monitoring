@@ -90,6 +90,8 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
             }
         }
 
+        public byte[] GetLatestOrThrow(byte[] key, byte[] sensorId) => _openedDb.GetLatest(key, sensorId);
+
         public byte[] GetFirst(byte[] key, byte[] sensorId)
         {
             try

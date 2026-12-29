@@ -188,6 +188,39 @@ namespace HSMDatabase.DatabaseWorkCore
             return null;
         }
 
+        // #2151: the newest row of a key range, with the outcome of its reads. A week's own GetLatest answers a failed read as
+        // "no value here", and GetLatestValue goes on to an older week; a caller that decides on the answer must be told of the
+        // failure instead. The failure is reported, not logged here (a sealed week logs an unreadable chunk where it is found). An
+        // unreadable chunk of a sealed week, which GetLatestValue lets through as SealedChunkReadException, is reported like any
+        // other failure. The weeks are those of the delete (ClearSensorValues): the ones overlapping the range, newest first, and
+        // none below it, so the read of a range with no row stops where the range does instead of walking back to the oldest week.
+        public Exception GetNewestValueChecked(Guid sensorId, long from, long to, out byte[] value)
+        {
+            value = null;
+
+            var maxKey = new DbKey(sensorId, to);
+
+            foreach (var database in _sensorValuesDatabases)
+                if (database.Overlaps(from, to))
+                {
+                    try
+                    {
+                        value = database.GetLatestOrThrow(maxKey.ToBytes(), maxKey.ToPrefixBytes());
+                    }
+                    catch (Exception e)
+                    {
+                        return e;
+                    }
+
+                    if (value is not null)
+                        return null;
+                }
+                else if (database.To < from)
+                    break;
+
+            return null;
+        }
+
         public byte[] GetSensorValue(Guid sensorId, long ticks)
         {
             // The whole key as the prefix: the row at exactly this tick, never the next one.

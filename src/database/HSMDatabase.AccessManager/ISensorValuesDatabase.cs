@@ -26,6 +26,12 @@ namespace HSMDatabase.AccessManager
 
         byte[] GetLatest(byte[] to, byte[] sensorId);
 
+        /// <summary>
+        /// Like <see cref="GetLatest"/>, but a failed read throws instead of being logged and answered as "no value" (#2151): a caller
+        /// that decides on the answer must not take a failed week for one without a row.
+        /// </summary>
+        byte[] GetLatestOrThrow(byte[] to, byte[] sensorId);
+
         byte[] GetFirst(byte[] to, byte[] sensorId);
 
         IEnumerable<byte[]> GetValuesFrom(byte[] from, byte[] to);

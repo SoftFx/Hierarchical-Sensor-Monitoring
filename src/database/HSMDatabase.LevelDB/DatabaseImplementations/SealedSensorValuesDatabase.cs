@@ -266,21 +266,7 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
         {
             try
             {
-                using var cursor = OpenCursor();
-
-                bool CheckValue() => cursor.IsValid && StartsWith(cursor, sensorId) && Le(cursor, key);
-
-                cursor.Seek(key);
-
-                if (CheckValue())
-                    return cursor.Value;
-
-                if (!cursor.IsValid)
-                    cursor.SeekToLast();
-                else
-                    cursor.Prev();
-
-                return CheckValue() ? cursor.Value : null;
+                return GetLatestOrThrow(key, sensorId);
             }
             catch (Exception e) when (e is not SealedChunkReadException)
             {
@@ -288,6 +274,25 @@ namespace HSMDatabase.LevelDB.DatabaseImplementations
 
                 return null;
             }
+        }
+
+        public byte[] GetLatestOrThrow(byte[] key, byte[] sensorId)
+        {
+            using var cursor = OpenCursor();
+
+            bool CheckValue() => cursor.IsValid && StartsWith(cursor, sensorId) && Le(cursor, key);
+
+            cursor.Seek(key);
+
+            if (CheckValue())
+                return cursor.Value;
+
+            if (!cursor.IsValid)
+                cursor.SeekToLast();
+            else
+                cursor.Prev();
+
+            return CheckValue() ? cursor.Value : null;
         }
 
         public byte[] GetFirst(byte[] key, byte[] sensorId)

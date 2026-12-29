@@ -361,8 +361,50 @@ namespace HSMServer.Core.Tests.Infrastructure
         // Throws instead of reading when set and true for the sensor: a history read that cannot be answered.
         internal Func<Guid, Exception> FailGetLatestValue { get; set; }
 
+        // The checked read alone reports a failure when set and true for the sensor: a week's read that failed, which the
+        // real core reports rather than answers as "no row" (#2151).
+        internal Func<Guid, bool> LatestValueReadFails { get; set; }
+
+        // The checked read alone answers the sensor's newest row cut in half when set and true for the sensor: a readable row of
+        // bad bytes, which the formatter throws on (#2151).
+        internal Func<Guid, bool> LatestValueIsCut { get; set; }
+
+        // The checked read alone answers bytes that are no value at all when set and true for the sensor: the formatter answers
+        // null for them (#2151).
+        internal Func<Guid, bool> LatestValueIsGarbage { get; set; }
+
+        // What the checked read was asked since the last look: the sensor and the range, in ticks (#2151).
+        internal List<(Guid SensorId, long From, long To)> NewestValueReads { get; } = [];
+
         public byte[] GetLatestValue(Guid sensorId, long to) =>
             FailGetLatestValue?.Invoke(sensorId) is { } failure ? throw failure : _inner.GetLatestValue(sensorId, to);
+
+        // The same seam reaches the checked read: a chunk the border read cannot read is one the question's read cannot either.
+        public Exception GetNewestValueChecked(Guid sensorId, long from, long to, out byte[] value)
+        {
+            NewestValueReads.Add((sensorId, from, to));
+
+            var failure = FailGetLatestValue?.Invoke(sensorId);
+
+            if (failure is not null || LatestValueReadFails?.Invoke(sensorId) == true)
+            {
+                value = null;
+
+                return failure ?? new InvalidOperationException("a week's read that fails (test)");
+            }
+
+            failure = _inner.GetNewestValueChecked(sensorId, from, to, out value);
+
+            if (failure is not null || value is null)
+                return failure;
+
+            if (LatestValueIsCut?.Invoke(sensorId) == true)
+                value = value[..(value.Length / 2)];
+            else if (LatestValueIsGarbage?.Invoke(sensorId) == true)
+                value = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+            return null;
+        }
         public byte[] GetFirstValue(Guid sensorId) => _inner.GetFirstValue(sensorId);
         public Dictionary<Guid, (byte[], byte[])> GetLastAndFirstValues(IEnumerable<Guid> sensorIds) => _inner.GetLastAndFirstValues(sensorIds);
         public Dictionary<Guid, byte[]> GetLatestValuesFromTo(Dictionary<Guid, (long, long)> sensors) => _inner.GetLatestValuesFromTo(sensors);

@@ -188,6 +188,8 @@ namespace HSMDatabase.LevelDB.Sealed
 
         public byte[] GetLatest(byte[] to, byte[] sensorId) => Leased(db => db.GetLatest(to, sensorId));
 
+        public byte[] GetLatestOrThrow(byte[] to, byte[] sensorId) => Leased(db => db.GetLatestOrThrow(to, sensorId));
+
         public byte[] GetFirst(byte[] to, byte[] sensorId) => Leased(db => db.GetFirst(to, sensorId));
 
         public Dictionary<Guid, (byte[], byte[])> GetLastAndFirstValues(IEnumerable<Guid> sensorIds, Dictionary<Guid, (byte[] lastValue, byte[] firstValue)> results = null) =>
