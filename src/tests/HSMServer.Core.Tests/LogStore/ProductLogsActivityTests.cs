@@ -29,7 +29,7 @@ namespace HSMServer.Core.Tests.LogStore
 
 
     /// <summary>The errors of the last 24 hours and the last lines the product logs page shows (#2034, owner 2026-12-27).</summary>
-    public sealed class ProductLogsActivityTests : MonitoringCoreTestsBase<ProductLogsActivityFixture>, IDisposable
+    public sealed partial class ProductLogsActivityTests : MonitoringCoreTestsBase<ProductLogsActivityFixture>, IDisposable
     {
         private static readonly InitiatorInfo Admin = InitiatorInfo.AsUser("admin");
         private static readonly IProductLogsAccess Reader = Mock.Of<IProductLogsAccess>(a => a.CanRead == true);
@@ -196,12 +196,15 @@ namespace HSMServer.Core.Tests.LogStore
         {
             public List<string> Queries { get; } = [];
 
+            public int MaxRows { get; private set; }
+
             public Func<LogStoreTarget, string, LogStoreResult<LogStoreRows>> Answer { get; set; } = (_, _) => Rows();
 
             public Task<LogStoreResult<LogStoreRows>> QueryAsync(LogStoreTarget target, string query, LogStoreScope scope, int maxRows, TimeSpan timeout,
                 CancellationToken token)
             {
                 Queries.Add(query);
+                MaxRows = maxRows;
                 Assert.False(string.IsNullOrEmpty(scope.ExtraStreamFilters ?? scope.ExtraFilters)); // never another product's lines
 
                 return Task.FromResult(Answer(target, query));

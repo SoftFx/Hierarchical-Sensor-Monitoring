@@ -243,7 +243,7 @@ namespace HSMServer.Core.ProductLogs
             if (old is not null && old.Kinds.Any(k => k.ReadsContainer) && old.Kinds.Any(k => !k.ReadsContainer))
                 return ProductLogsResult<LogProductType>.Invalid("kinds",
                     $"The module '{oldName}' reads a container and files ({string.Join(", ", old.Kinds.Where(k => !k.ReadsContainer).Select(k => k.Name))}); " +
-                    "this page edits one or the other, so nothing was changed. Change it through the API (set_log_product_type_modules).");
+                    "this page edits one or the other, so nothing was changed. Change it through the API (set_log_template_modules).");
 
             var others = current.Modules.Where((_, i) => i != index).ToList();
             var parsings = current.Parsings.ToList();

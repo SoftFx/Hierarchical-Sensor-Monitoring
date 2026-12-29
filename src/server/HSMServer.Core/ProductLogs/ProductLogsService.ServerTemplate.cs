@@ -34,8 +34,8 @@ namespace HSMServer.Core.ProductLogs
               .exception = p.exception
               .trace_id = p.trace_id
               . = compact(.)
-            } else if match(string(.message) ?? "", r'^Unhandled exception') {
-              # A crash of the runtime itself is plain text.
+            } else if match(string(.message) ?? "", r'^(Unhandled exception|\s+at )') {
+              # A crash of the runtime itself is plain text, and so is each line of its stack.
               .level = "critical"
             }
             # Docker's and the reader's own fields: the module says which container it was.

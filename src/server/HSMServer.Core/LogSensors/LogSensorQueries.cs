@@ -62,6 +62,27 @@ namespace HSMServer.Core.LogSensors
         public static string LastOfModules(IReadOnlyCollection<string> streamFields, IEnumerable<string> modules) =>
             $"{LogsQlFilter.NameFilter(Module, streamFields, modules)} | stats by ({Module}) max(_time) {Last} | limit {RowLimit + 1}";
 
+        /// <summary>
+        /// The newest lines that fit all that is given (null: not asked for), with every field. Beside the statistics, for
+        /// the few lines an administrator looks at while writing a module's script.
+        /// </summary>
+        public static string NewestLines(TimeSpan period, string module, string kind, string host, bool errorsOnly, string text, int limit)
+        {
+            var query = new StringBuilder(Recent(period));
+
+            foreach (var (field, value) in new[] { (Module, module), (Kind, kind), ("host", host) })
+                if (!string.IsNullOrEmpty(value))
+                    query.Append($" {field}:={LogsQlFilter.Quote(value)}");
+
+            if (errorsOnly)
+                query.Append(' ').Append(LogsQlFilter.Errors);
+
+            if (!string.IsNullOrWhiteSpace(text))
+                query.Append(' ').Append(LogsQlFilter.Quote(text));
+
+            return query.Append($" | sort by (_time desc) limit {limit}").ToString();
+        }
+
         private static string Recent(TimeSpan period) => $"_time:{(long)period.TotalHours}h";
 
 

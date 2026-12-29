@@ -110,34 +110,38 @@ namespace HSMServer.Core.Tests.Mcp
 
             // Product logs (#2037).
             "add_product_log_name",
-            "create_log_product_type",
-            "delete_log_product_type",
+            "create_log_template",
+            "delete_log_template",
             "get_folder_log_tenant",
             "get_log_masking_rules",
-            "get_log_product_type",
+            "get_log_template_settings",
             "get_product_log_host_rules",
             "get_product_log_hosts",
             "get_product_logs",
             "list_log_names",
-            "list_log_product_types",
+            "get_logs_overview",
+            "get_product_log_status",
+            "read_product_log_lines",
+            "get_log_template",
+            "save_log_template_module",
+            "remove_log_template_module",
             "list_store_log_names",
             "release_orphaned_log_names",
             "remove_product_log_name",
             "set_folder_log_tenant",
             "set_log_masking_rules",
-            "set_log_product_type_rules",
-            "set_log_product_type_sources",
+            "set_log_template_rules",
+            "set_log_template_sources",
             "set_product_log_sources",
-            "set_product_log_type",
-            "update_log_product_type",
+            "set_product_log_template",
 
             // The module-folder path (#2118).
             "get_product_log_modules",
             "remove_reported_product_log_module",
-            "set_log_product_type_modules",
+            "set_log_template_modules",
             "set_product_log_modules",
-            "make_log_product_type_from_product",
-            "move_product_log_sources_to_type",
+            "make_log_template_from_product",
+            "move_product_log_sources_to_template",
 
             // Sensors from logs (#2041).
             "get_product_log_sensors",
@@ -591,7 +595,7 @@ namespace HSMServer.Core.Tests.Mcp
 
             await using (var client = await ConnectAsync(host))
             {
-                await client.CallToolAsync("get_log_product_type", new Dictionary<string, object> { ["name"] = Marker });
+                await client.CallToolAsync("get_log_template_settings", new Dictionary<string, object> { ["name"] = Marker });
             }
 
             // The capture works (the pipeline logs at Trace), and nothing it took holds the argument.
@@ -792,7 +796,7 @@ namespace HSMServer.Core.Tests.Mcp
 
                 var tools = await client.ListToolsAsync();
 
-                Assert.Equal(80, tools.Count);
+                Assert.Equal(84, tools.Count);
 
                 foreach (var tool in tools)
                 {

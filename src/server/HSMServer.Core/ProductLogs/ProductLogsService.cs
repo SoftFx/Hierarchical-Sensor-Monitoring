@@ -1868,8 +1868,10 @@ namespace HSMServer.Core.ProductLogs
                         case ActionType.Add:
                             _lastSeen[product.Id] = (product.DisplayName, product.FolderId);
 
-                            if (_serverTemplateCreated && IsSelfMonitoring(product))
-                                GiveServerTemplate(product);
+                            // Refused: the next start tries again.
+                            if (_serverTemplateCreated && IsSelfMonitoring(product) && !GiveServerTemplate(product))
+                                _serverTemplateCreated = !TryWrite(() => _database.PutLogSettings(LogSettings(_globalMasking, _globalMaskingRevision, _agentTemplateCreated, false)),
+                                    "The refused assignment of the server's template could not be recorded");
                             break;
 
                         case ActionType.Update:

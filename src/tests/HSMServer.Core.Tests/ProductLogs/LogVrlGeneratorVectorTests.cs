@@ -543,6 +543,8 @@ namespace HSMServer.Core.Tests.ProductLogs
                     Server("fatal", """{"level":"fatal","logger":"a","message":"x","exception":"E: y","trace_id":"t1"}""",
                         ".level == \"critical\"", ".message == \"x\"", ".exception == \"E: y\"", ".trace_id == \"t1\""),
                     Server("crash", "Unhandled exception. System.Exception: x", ".level == \"critical\""),
+                    Server("stack", "   at A.B() in /x.cs:line 1", ".level == \"critical\""),
+                    Server("exception only", """{"level":"error","logger":"a","exception":"E: y"}""", ".level == \"error\"", ".message == \"E: y\""),
                     Server("neither", "plain text", ".level == \"info\"", ".message == \"plain text\"")),
             };
 

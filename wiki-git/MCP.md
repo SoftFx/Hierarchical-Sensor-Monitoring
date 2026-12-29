@@ -49,6 +49,7 @@ The exact config file differs between clients (Claude Desktop, Cursor, VS Code, 
 | Sensor policies | `create_sensor_policy`, `update_sensor_policy`, `delete_sensor_policy` + the TTL twins |
 | Notification chats | `list_chats`, `get_chat`, `create_chat`, `update_chat`, `delete_chat` (with `dryRun`), `send_chat_test_message`, `create_chat_telegram_invitation`, `get_chat_setup_guide` |
 | Telegram bot | `get_telegram_bot`, `update_telegram_bot` |
+| Product logs (administrators) | `get_logs_overview`, `get_product_log_status`, `read_product_log_lines`, `get_log_template`, `create_log_template`, `save_log_template_module`, `remove_log_template_module`, `delete_log_template`, `set_product_log_template` |
 | Access-grouping folders (read) | `list_folders`, `get_folder` — the id sources for alert templates and for a chat's `folders` |
 
 Visibility follows your account: the agent sees only the products, folders and chats you can see, and writes need your manager (or admin) rights at the target.
@@ -67,3 +68,19 @@ With an administrator's read/write token the agent can take notifications from n
 4. `create_chat_telegram_invitation` hands out the link (a direct chat) or the command (a group) that a person uses in Telegram within 10 minutes to bind the chat. `get_chat` then shows the binding.
 
 Webhook URLs and the bot token are secrets. The agent sends them from a file, or a person types them into the web UI — never into the conversation. The web UI keeps working alongside: a chat created by the agent is listed and editable under **Configuration → Chats**, and appears on a folder's page once the agent has bound the chat to that folder. See [Telegram Setup](Telegram-Setup).
+
+---
+
+## Setting up product logs
+
+With an administrator's read/write token the agent can set up how a product's [logs](Product-Logs) are read and taken apart. You say what you need ("the log of the module `api` is JSON, take the user's id out of it"); the page **Configuration → Product logs** then shows the result. The agent's steps:
+
+1. `get_logs_overview` lists the products, their templates and whether their logs are read.
+2. `read_product_log_lines` shows what a module writes now.
+3. `save_log_template_module` adds a module to a template, or replaces one, with the script (Vector VRL) that takes its lines apart. Every product with this template gets the change.
+4. About a minute later `get_product_log_status` says whether each host took the script. A script that does not compile is reported there, and the host keeps the last good one.
+5. `read_product_log_lines` shows the new lines with their fields. Lines stored earlier keep the fields they had.
+
+A script cannot be tried before it is saved, because it runs only on the hosts. To try one safely, let the agent make a copy of the template (`create_log_template` with `copyOf`) and give it to one product.
+
+Log lines are written by your applications and may hold anything their users typed. The agent is told to treat them as data; still, look at what it wants to change. The lines it reads go to the AI service you use: mask secrets and personal data first, see [Product logs](Product-Logs).
