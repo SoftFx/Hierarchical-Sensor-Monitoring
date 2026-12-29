@@ -21,6 +21,8 @@ namespace HSMServer.Core.Model.Requests
             Key = key;
         }
 
+        // The key is the caller's credential: it stays out of any text of the request, a derived one included.
+        public sealed override string ToString() => $"ProductId = {ProductId}, Path = {Path}";
     }
 
 

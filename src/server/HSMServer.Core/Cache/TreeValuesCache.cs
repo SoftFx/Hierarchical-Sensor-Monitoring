@@ -1254,13 +1254,13 @@ namespace HSMServer.Core.Cache
                 }
                 else
                 {
-                    _logger.Error($"{nameof(RemoveAccessKey)} key not found: {id}");
+                    _logger.Error($"{nameof(RemoveAccessKey)}: key not found");
                     return null;
                 }
             }
             catch (Exception ex)
             {
-                _logger.Error($"{nameof(RemoveAccessKey)} an error occurred: {id}", ex);
+                _logger.Error(ex, $"{nameof(RemoveAccessKey)}: an error occurred"); // no id: it is the credential
                 return null;
             }
         }
