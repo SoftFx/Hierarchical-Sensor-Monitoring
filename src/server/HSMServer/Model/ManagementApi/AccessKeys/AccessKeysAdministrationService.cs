@@ -47,6 +47,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
     // (the core journals product creation the same way — credential
     // lifecycle belongs in the audit trail; no undo group, like the
     // product-create record).
+    // The record carries the key's name, never its id: the id is the credential,
+    // a product's users read its journal, and a key may get canSendLogs later.
     //
     // Stateless over singletons -> Scoped registration.
     public sealed class AccessKeysAdministrationService
@@ -145,7 +147,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                 return PolicyWriteResult<AccessKeyDto>.Fail(PolicyWriteOutcome.Conflict, message: NotCreatedMessage);
 
             Journal("Create access key", resolution.Product, user,
-                newValue: $"{displayName} ({created.Id})");
+                newValue: created.DisplayName);
 
             return PolicyWriteResult<AccessKeyDto>.Ok(AccessKeyDtoMapper.ToDto(created));
         }
@@ -263,7 +265,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
             }
 
             Journal("Remove access key", resolution.Product, user,
-                oldValue: $"{key.DisplayName} ({keyId})");
+                oldValue: key.DisplayName);
 
             return PolicyWriteResult.Ok();
         }

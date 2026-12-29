@@ -85,7 +85,7 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private AccessKeysApiController CreateController() =>
-            new(new AccessKeysReadService(_cache.Object, _authorization.Object),
+            new(new AccessKeysReadService(_cache.Object, _authorization.Object, _users.Object),
                 new AccessKeysAdministrationService(_cache.Object, _authorization.Object,
                     _users.Object, _journal.Object))
             {
@@ -272,7 +272,7 @@ namespace HSMServer.Core.Tests.Controllers
                 .Returns((AccessKeyModel k) => k);
 
             var controller = new AccessKeysApiController(
-                new AccessKeysReadService(_cache.Object, _authorization.Object),
+                new AccessKeysReadService(_cache.Object, _authorization.Object, _users.Object),
                 new AccessKeysAdministrationService(_cache.Object, _authorization.Object,
                     _users.Object, _journal.Object))
             {
@@ -678,6 +678,41 @@ namespace HSMServer.Core.Tests.Controllers
             var granted = Assert.IsType<AccessKeyDto>(Assert.IsType<CreatedAtActionResult>(
                 CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, request)).Value);
             Assert.Equal(["canSendSensorData", "canSendLogs"], granted.Permissions);
+        }
+
+        // The log store's write login can be fetched with such a key (#2034).
+        [Theory]
+        [InlineData(true, 3)]
+        [InlineData(false, 1)]
+        public void ListAccessKeys_AKeyThatGetsTheLogSettings_IsForAdministratorsOnly(bool administrator, int expected)
+        {
+            var product = AddProduct("Alpha");
+            var plain = AddKey(product, "app");
+            AddKey(product, "Logs", KeyPermissions.CanSendLogs);
+            AddKey(product, "agent", KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs);
+
+            var page = Assert.IsType<ApiPageDto<AccessKeyDto>>(Assert.IsType<OkObjectResult>(
+                CreateController(administrator).GetProductAccessKeys(product.Id)).Value);
+
+            Assert.Equal((expected, expected), (page.TotalCount, page.Items.Count));
+            Assert.Contains(page.Items, k => k.Id == plain.Id);
+        }
+
+        [Theory]
+        [InlineData(KeyPermissions.CanSendLogs, "canSendLogs")]
+        [InlineData(KeyPermissions.CanSendSensorData, "canSendSensorData")]
+        public void TheJournal_NamesAKey_WithoutItsId(KeyPermissions permission, string permissionName)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "Logs", permission);
+
+            _cache.Setup(c => c.AddAccessKey(It.IsAny<AccessKeyModel>())).Returns((AccessKeyModel k) => k);
+            _cache.Setup(c => c.RemoveAccessKey(key.Id)).Returns(key);
+
+            CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, new CreateAccessKeyRequestDto { DisplayName = "Logs 2", Permissions = [permissionName] });
+            CreateController(ownerIsAdmin: true).DeleteAccessKey(product.Id, key.Id);
+
+            Assert.Equal(["Logs 2", "Logs"], _journalRecords.Select(r => r.NewValue ?? r.OldValue));
         }
 
         [Fact]

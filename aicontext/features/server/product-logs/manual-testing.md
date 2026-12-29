@@ -15,7 +15,7 @@ Do this once. Every scenario starts from here.
 2. In `Config/appsettings.json`: `"LogStore": { "Mode": "Bundled", "Bundled": { "Classes": "short", "Tenants": "0:0", "PublicUrl": "" } }`.
 3. `docker compose up -d`. Expected: the containers `hsm-logs-short`, `hsm-server` and Caddy run. Within about 2 minutes, `Log store/short/Available` in the server's own product is true. (The first sample is taken a minute after the start, then every 5 minutes.)
 4. Create a root product `LogsTest` and a product type `logs-test template` (`POST /api/v1/logProductTypes`, `{"name": "logs-test template"}`). Give the product the type (`PUT /api/v1/products/<id>/logs/type`, `{"productType": "logs-test template"}`).
-5. Create an access key for the product. Grant it `canSendLogs`: `GET /api/v1/products/<id>/accessKeys/<keyId>`, then `PATCH` the same URL with `{"permissions": [<its permissions>, "canSendLogs"]}`.
+5. Grant `canSendLogs` to the access key the host's own agent uses: `GET /api/v1/products/<id>/accessKeys/<keyId>`, then `PATCH` the same URL with `{"permissions": [<its permissions>, "canSendLogs"]}`. For another product on the same host take the key of **Product logs** → **Details** → **Log key**.
 
 API calls use an administrator's API token:
 

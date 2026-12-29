@@ -41,7 +41,7 @@ namespace HSMServer.Mcp
 
 
         [McpServerTool(Name = "list_access_keys", ReadOnly = true, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).")]
+        [Description("Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Keys with canSendLogs are listed for administrators only. Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).")]
         public McpAccessKeysResult ListAccessKeys(
             [Description("Product id whose keys to list (any visible node works — sight is resolved at the node's root product).")] Guid productId,
             [Description("Maximum keys to return (1..200, default 20); the result echoes the effective limit, the served page and totalPages alongside totalFound.")] int limit = HsmMcp.DefaultLimit,

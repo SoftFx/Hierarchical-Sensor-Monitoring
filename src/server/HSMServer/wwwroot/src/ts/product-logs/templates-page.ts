@@ -258,8 +258,50 @@ export function initTemplatesPage(data: PageData): void {
 
     function closeDetails(): void {
         detailsLoads++;
+        hideKey();
         show(dialog, false);
     }
+
+    // The product's log key: a credential, so it is on the page only while its product's Details show it.
+    const keyButton = byId<HTMLButtonElement>('plDetailsKey');
+
+    function hideKey(): void {
+        keyButton.onclick = null;
+        setText(byId('plKeyValue'), '');
+        setText(byId('plKeyCopy'), 'Copy');
+        show(byId('plKey'), false);
+    }
+
+    async function showKey(productId: string): Promise<void> {
+        const load = detailsLoads;
+        keyButton.disabled = true;
+        const result = await post<{ id: string; name: string }>('LogKey', { productId });
+        keyButton.disabled = false;
+
+        if (load !== detailsLoads)
+            return;
+
+        // The page's error line is behind the dialog.
+        if (failed(result)) {
+            closeDetails();
+            report(result);
+            return error.scrollIntoView({ block: 'nearest' });
+        }
+
+        setText(byId('plKeyValue'), result.data.id);
+        show(byId('plKey'), true);
+        byId('plKey').scrollIntoView({ block: 'nearest' });
+    }
+
+    byId('plKeyCopy').addEventListener('click', () => {
+        const value = byId('plKeyValue');
+
+        // Without the clipboard (plain HTTP) or its permission the key is selected for a copy by hand.
+        void (navigator.clipboard?.writeText(value.textContent ?? '') ?? Promise.reject()).then(() => setText(byId('plKeyCopy'), 'Copied'), () => {
+            window.getSelection()?.selectAllChildren(value);
+            setText(byId('plKeyCopy'), 'Press Ctrl+C');
+        });
+    });
 
     byId('plDetailsClose').addEventListener('click', closeDetails);
     dialog.addEventListener('click', event => { if (event.target === dialog) closeDetails(); });
@@ -347,6 +389,9 @@ export function initTemplatesPage(data: PageData): void {
             rows.append(el('tr', {}, el('td', { className: 'muted', text: details.templateNotMade ? 'It has no template yet.' : 'Its template has no modules yet.', attrs: { colspan: '5' } })));
 
         setText(byId('plDetailsHosts'), 'Hosts: ' + (details.hosts.length === 0 ? 'none yet' : details.hosts.map(h => `${h.name} ${h.state}`).join(', ')));
+
+        hideKey();
+        keyButton.onclick = () => void showKey(details.productId);
 
         const edit = byId<HTMLAnchorElement>('plDetailsEdit');
         setText(edit, details.templateNotMade ? 'Create template' : `Edit ${details.template}`);

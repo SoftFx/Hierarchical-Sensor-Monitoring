@@ -92,6 +92,13 @@ namespace HSMServer.Controllers
             page.RemoveModule(name, request, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
 
 
+        // The key an agent of another product gets this product's log settings with: made at the first request.
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public IActionResult LogKey(Guid productId, [FromServices] ProductLogKeyService keys) =>
+            keys.GetOrCreate(productId, CurrentUser.Id, ChangeSetRecorder.InitiatorOf(CurrentUser, _userManager), Access).ToActionResult();
+
+
         // === Reads ===
 
         [HttpGet]

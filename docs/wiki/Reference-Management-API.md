@@ -28,7 +28,7 @@ A delete or a move answers a preview instead of changing anything when the reque
 
 ### `GET /api/v1/products/{productId}/accessKeys`
 
-The product's access keys, ordered by display name then id, paginated. The key id IS the credential and is returned deliberately (web parity — the web UI shows it to users who can see the product's keys).
+The product's access keys, ordered by display name then id, paginated. The key id IS the credential and is returned deliberately (web parity — the web UI shows it to users who can see the product's keys). Keys with canSendLogs are listed for administrators only.
 
 | Parameter | In | Meaning |
 |---|---|---|
