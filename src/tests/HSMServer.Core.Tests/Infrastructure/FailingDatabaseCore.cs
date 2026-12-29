@@ -365,6 +365,14 @@ namespace HSMServer.Core.Tests.Infrastructure
         // real core reports rather than answers as "no row" (#2151).
         internal Func<Guid, bool> LatestValueReadFails { get; set; }
 
+        // The checked read alone answers the sensor's newest row cut in half when set and true for the sensor: a readable row of
+        // bad bytes, which the formatter throws on (#2151).
+        internal Func<Guid, bool> LatestValueIsCut { get; set; }
+
+        // The checked read alone answers bytes that are no value at all when set and true for the sensor: the formatter answers
+        // null for them (#2151).
+        internal Func<Guid, bool> LatestValueIsGarbage { get; set; }
+
         public byte[] GetLatestValue(Guid sensorId, long to) =>
             FailGetLatestValue?.Invoke(sensorId) is { } failure ? throw failure : _inner.GetLatestValue(sensorId, to);
 
@@ -380,7 +388,17 @@ namespace HSMServer.Core.Tests.Infrastructure
                 return failure ?? new InvalidOperationException("a week's read that fails (test)");
             }
 
-            return _inner.GetLatestValueChecked(sensorId, to, out value);
+            failure = _inner.GetLatestValueChecked(sensorId, to, out value);
+
+            if (failure is not null || value is null)
+                return failure;
+
+            if (LatestValueIsCut?.Invoke(sensorId) == true)
+                value = value[..(value.Length / 2)];
+            else if (LatestValueIsGarbage?.Invoke(sensorId) == true)
+                value = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+            return null;
         }
         public byte[] GetFirstValue(Guid sensorId) => _inner.GetFirstValue(sensorId);
         public Dictionary<Guid, (byte[], byte[])> GetLastAndFirstValues(IEnumerable<Guid> sensorIds) => _inner.GetLastAndFirstValues(sensorIds);

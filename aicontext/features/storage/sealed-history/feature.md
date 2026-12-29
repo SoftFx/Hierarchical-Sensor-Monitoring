@@ -386,7 +386,7 @@ What the server does with a throwing `GetLatestValue` / `GetFirstValue`, and wit
 | `RefreshAfterMerge` (after a sensor-move merge) | The queue logs the failed item; the survivor keeps the newest value it had. |
 | The previous-path move check (`HaveValuesInTheSamePeriod`) | The path is not applied, with its own warning: the overlap check cannot be made and a merge is for good. |
 | `IsBorderedValue` (clear history and retention of an aggregating sensor) | Treated as "no bordering value": logged, and the delete goes on with its range unadjusted, so a corrupt chunk never blocks the delete that removes it. |
-| The question of a clear before its delete (`ClearSensorHistory`, #2151: does the range hold a row?) | Asked through `GetLatestValueChecked`, never `GetLatestValue`. A reported failure, an unreadable chunk included, is taken for yes: the delete goes on as it did before the question was asked, and `From` is not moved over rows a failed read did not see. |
+| The question of a clear before its delete (`ClearSensorHistory`, #2151: does the range hold a row?) | Asked through `GetLatestValueChecked`, never `GetLatestValue`. A reported failure, an unreadable chunk included, is taken for yes, with one Warn per clear saying so (the checked read logs nothing itself): the delete goes on as it did before the question was asked, and `From` is not moved over rows a failed read did not see. |
 
 ### Sizes, export, the database list
 

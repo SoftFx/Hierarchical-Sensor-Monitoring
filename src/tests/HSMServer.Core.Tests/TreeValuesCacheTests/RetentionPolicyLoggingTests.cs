@@ -44,6 +44,10 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
         // A time as these lines print it: the round-trip format, as UTC (seven digits of the fraction, then Z).
         private const string UtcTimePattern = @"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z";
 
+        // What the clear says when it takes a failed read, or a row it cannot read, for yes.
+        private const string NewestAtOrBelow = "the newest value at or below ";
+        private const string TakenForYes = "; whether the range holds a row is not known, and the delete goes on";
+
         private readonly MemoryTarget _memory = new() { Layout = "${level}|${message}" };
         private readonly LoggingConfiguration _previous = LogManager.Configuration;
 
@@ -223,6 +227,47 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
             Assert.Equal(cutoff, sensor.From);
 
             AssertProductLine(product, Counts(removed: 1, total: 1));
+
+            // Said, as the read that used to ask here said it (#2151, second review).
+            Assert.Equal($"{NewestAtOrBelow}{cutoff:O} cannot be read (a week's read that fails (test)){TakenForYes}", WarnOf(sensor));
+        }
+
+        // #2151, second review: a row that cannot be read as a value cannot tell either. Before the question was asked the
+        // delete of a sensor without aggregation read no row here, so a corrupt row never stopped a delete: it must not
+        // block the delete that is the way to remove it. The formatter throws on a row cut short, and answers null for
+        // bytes that are no value at all; both are taken for yes.
+        [Fact]
+        public Task ARowTheFormatterThrowsOn_IsTakenForYes_TheRowsAreDeleted_AndItIsSaid() =>
+            CheckUnreadableRowAsync(failing => failing.LatestValueIsCut = _ => true, "Failed to deserialize");
+
+        [Fact]
+        public Task ARowThatReadsAsNoValue_IsTakenForYes_TheRowsAreDeleted_AndItIsSaid() =>
+            CheckUnreadableRowAsync(failing => failing.LatestValueIsGarbage = _ => true, "the bytes are no value");
+
+        private async Task CheckUnreadableRowAsync(Action<FailingDatabaseCore> corrupt, string reason)
+        {
+            var (product, key) = await ProductAsync(new TimeIntervalModel(CoreTimeInterval.Month));
+            var old = DateTime.UtcNow.AddYears(-1);
+            var recent = DateTime.UtcNow.AddHours(-1);
+            var (sensor, _) = await SeedAsync(product, key, old, recent);
+
+            corrupt(_failing);
+
+            var (before, after) = await RunPassAsync();
+
+            var cutoff = ReadCleared(sensor, "Month");
+            Assert.InRange(cutoff, before.AddMonths(-1), after.AddMonths(-1));
+
+            // The old value is gone, so the cutoff is where the history starts now.
+            Assert.Equal(recent, Assert.Single(await ReadAsync(sensor)).Time);
+            Assert.Equal(cutoff, sensor.From);
+            AssertProductLine(product, Counts(removed: 1, total: 1));
+
+            Assert.Equal($"{NewestAtOrBelow}{cutoff:O} cannot be read as a value ({reason}){TakenForYes}", WarnOf(sensor));
+
+            // And an operator's clear of the same sensor goes through as well.
+            Assert.True((await _valuesCache.ClearSensorHistoryAsync(new ClearHistoryRequest(sensor.Id))).IsOk);
+            Assert.Empty(await ReadAsync(sensor));
         }
 
         // #2151, review: a clear that stops before its delete is an outcome of its own. An aggregated run that straddles
@@ -540,6 +585,9 @@ namespace HSMServer.Core.Tests.TreeValuesCacheTests
 
         private void AssertProductLine(ProductModel product, string counts) =>
             Assert.Equal($"{product.DisplayName} : {counts}", SingleLine(LogLevel.Info, $"Clear history: [{product.Id}] "));
+
+        // The one Warn of the clear about the sensor: what follows its id.
+        private string WarnOf(BaseSensorModel sensor) => SingleLine(LogLevel.Warn, $"ClearSensorHistory {sensor.Id}: ");
 
         // The lines of the pass about the sensor: its clearing or skipped line, and a failure of its clear if there is one.
         private List<(LogLevel Level, string Message)> PassLines(BaseSensorModel sensor) =>

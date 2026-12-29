@@ -188,10 +188,10 @@ namespace HSMDatabase.DatabaseWorkCore
             return null;
         }
 
-        // #2151: GetLatestValue with the outcome of its reads. A week answers a failed read as "no value here" (logged there), and
-        // GetLatestValue goes on to an older week; a caller that decides on the answer must be told of the failure instead. An
-        // unreadable chunk of a sealed week, which GetLatestValue lets through as SealedChunkReadException, is reported like any
-        // other failure here.
+        // #2151: GetLatestValue with the outcome of its reads. A week's own GetLatest answers a failed read as "no value here", and
+        // GetLatestValue goes on to an older week; a caller that decides on the answer must be told of the failure instead. The
+        // failure is reported, not logged here (a sealed week logs an unreadable chunk where it is found). An unreadable chunk of a
+        // sealed week, which GetLatestValue lets through as SealedChunkReadException, is reported like any other failure.
         public Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value)
         {
             value = null;

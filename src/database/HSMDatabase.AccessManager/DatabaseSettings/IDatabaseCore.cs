@@ -205,8 +205,10 @@ namespace HSMServer.Core.DataLayer
         /// <summary>
         /// <see cref="GetLatestValue"/> with the outcome of its reads (#2151): null when every week that could hold a row was read,
         /// <paramref name="value"/> being then the row, or null when there is none; otherwise the failure of the first week whose read
-        /// failed (logged by the week). <see cref="GetLatestValue"/> answers such a week as "no row here" and goes on to an older one,
-        /// which a caller that decides on the answer (whether a range holds a row to delete) must not take for an empty range.
+        /// failed. Unlike <see cref="GetLatestValue"/> the checked read does not log that failure (a sealed week logs an unreadable
+        /// chunk where it is found, as for any read): a caller that goes on with it says it. <see cref="GetLatestValue"/> answers such a
+        /// week as "no row here" and goes on to an older one, which a caller that decides on the answer (whether a range holds a row to
+        /// delete) must not take for an empty range.
         /// </summary>
         Exception GetLatestValueChecked(Guid sensorId, long to, out byte[] value);
 

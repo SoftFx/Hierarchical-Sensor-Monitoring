@@ -1968,14 +1968,16 @@ namespace HSMServer.Core.Cache
             // value here", and the plain GetLatestValue goes on to an older week, so a failed read would come back as an
             // empty range. Taken for that, it spared the delete and still moved From up to the bound below, and the rows
             // the failed week held were never covered again until a restart. A read that cannot tell, the failure of any
-            // kind (an unreadable chunk of a sealed week included), is taken for yes: the delete goes on as it did before
-            // the question was asked, and it is the way to remove that chunk. So NothingToDelete is reached only through
-            // a complete read, which is what lets From move to the bound below.
+            // kind (an unreadable chunk of a sealed week included), and a row that cannot be read as a value (a readable
+            // row of bad bytes: the formatter throws on it) are taken for yes: the delete goes on as it did before the
+            // question was asked, when a sensor without aggregation read no row here, and it is the way to remove that
+            // chunk, that row. So NothingToDelete is reached only through a complete read of a readable row, which is
+            // what lets From move to the bound below.
             var failure = _database.GetLatestValueChecked(sensor.Id, to.Ticks, out var newest);
 
-            var result = failure is not null || (newest is not null && sensor.Convert(newest).Time >= from)
-                ? HistoryClearResult.Deleted
-                : HistoryClearResult.NothingToDelete;
+            var inRange = NewestIsInRange(sensor, from, to, failure, newest);
+
+            var result = inRange == false ? HistoryClearResult.NothingToDelete : HistoryClearResult.Deleted;
 
             if (result is HistoryClearResult.Deleted)
             {
@@ -2028,6 +2030,49 @@ namespace HSMServer.Core.Cache
             SensorUpdateView(sensor);
 
             return result;
+        }
+
+        // Whether the newest stored row of the sensor at or below <paramref name="to"/> lies in [from, to], so that the range
+        // holds a row (#2151). False when there is no such row; null when that cannot be told, the read having failed
+        // (<paramref name="failure"/> comes from the checked read, which does not log it) or the row not reading as a value.
+        // Either is said here, once per clear: before #2151 the same read error went through GetLatestValue, which logs it.
+        private bool? NewestIsInRange(BaseSensorModel sensor, DateTime from, DateTime to, Exception failure, byte[] newest)
+        {
+            const string takenForYes = "; whether the range holds a row is not known, and the delete goes on";
+
+            if (failure is not null)
+            {
+                _logger.Warn($"{nameof(ClearSensorHistory)} {sensor.Id}: the newest value at or below {FormatUtc(to)} cannot be read ({failure.Message}){takenForYes}");
+
+                return null;
+            }
+
+            if (newest is null)
+                return false;
+
+            BaseValue value;
+
+            try
+            {
+                value = sensor.Convert(newest);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"{nameof(ClearSensorHistory)} {sensor.Id}: the newest value at or below {FormatUtc(to)} cannot be read as a value ({ex.Message}){takenForYes}");
+
+                return null;
+            }
+
+            // The formatter throws on bytes that are not a value, or answers null for them: either way the row has no time to
+            // place it in the range by.
+            if (value is null)
+            {
+                _logger.Warn($"{nameof(ClearSensorHistory)} {sensor.Id}: the newest value at or below {FormatUtc(to)} cannot be read as a value (the bytes are no value){takenForYes}");
+
+                return null;
+            }
+
+            return value.Time >= from;
         }
 
         private bool IsBorderedValue(BaseSensorModel sensor, long pointTicks, out BaseValue latest)
