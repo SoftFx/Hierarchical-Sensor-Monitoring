@@ -6,6 +6,7 @@ using HSMServer.Authentication;
 using HSMServer.Core.Cache;
 using HSMServer.Core.Model;
 using HSMServer.Extensions;
+using HSMServer.Model.ManagementApi.Journal;
 
 namespace HSMServer.Model.ManagementApi.AccessKeys
 {
@@ -19,9 +20,10 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
     // read of the area (#1680 — the route id may be any visible node, and a
     // folder role materializes per root): an unknown and an invisible product
     // answer the SAME 404, a sighted one lists every key of the product it
-    // names. There is no per-item filtering — the keys of one product are one
-    // sight unit (unlike the folder-sighted template lists), so the admission
-    // answers the whole request. Master keys never appear: they are not part
+    // names. The keys of one product are one sight unit (unlike the
+    // folder-sighted template lists), with one exception: a key with
+    // canSendLogs is listed for administrators only (#2034), because the log
+    // store's write login can be fetched with it. Master keys never appear: they are not part
     // of any product's collection, and the item read refuses them (and a key
     // belonging to a DIFFERENT product) with the same plain 404 — the key id
     // space is global and must not become an enumeration oracle across
@@ -31,9 +33,11 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
     {
         private readonly ITreeValuesCache _cache;
         private readonly IApiTokenAuthorizationService _authorization;
+        private readonly IUserManager _users;
 
-        public AccessKeysReadService(ITreeValuesCache cache, IApiTokenAuthorizationService authorization)
+        public AccessKeysReadService(ITreeValuesCache cache, IApiTokenAuthorizationService authorization, IUserManager users)
         {
+            _users = users;
             _cache = cache;
             _authorization = authorization;
         }
@@ -51,7 +55,10 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
             if (resolution.Failure is not null)
                 return ManagementReadResult<ApiPageDto<AccessKeyDto>>.FromFailure(resolution.Failure);
 
+            var isAdministrator = JournalAdministrationService.PrincipalIsAdmin(user, _users);
+
             var keys = resolution.Product.AccessKeys.Values
+                .Where(k => isAdministrator || !k.Permissions.HasFlag(KeyPermissions.CanSendLogs))
                 .OrderBy(k => k.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(k => k.Id)
                 .Select(ToDto)

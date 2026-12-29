@@ -180,6 +180,13 @@ test.describe('Product logs page: products and templates', () => {
     await expect(page.locator('#plKey')).toBeHidden();
     await page.locator('#plDetailsKey').click();
     await expect(key).toHaveText(first ?? '');
+
+    // The keys page says what it is, and offers no Edit: the form knows none of its rights.
+    await page.goto('/AccessKeys');
+    const row = page.locator(`#row_${first}`);
+    await expect(row).toContainText('Log settings only (for an agent)');
+    await expect(page.locator(`#blockAccessKey_${first}`)).toHaveCount(1);
+    await expect(page.locator(`#changeAccessKey_${first}`)).toHaveCount(0);
   });
 
   test('Details: a module that has not reported its folder waits, and is read inside it once it has', async ({ adminPage: page }) => {

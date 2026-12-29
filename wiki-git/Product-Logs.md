@@ -1,6 +1,6 @@
 # Product Logs
 
-> You need HSMServer 3.46.14 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
+> You need HSMServer 3.46.36 or later (the **Configuration** menu has **Product logs**) and, on each host, the HSM Linux agent 0.18.14 or later or the HSM Windows agent 0.9.14 or later. The server may offer an older agent for download, so check on the host: `hsm-linux-probe --version` or `hsm-agent.exe --version`.
 
 The log files of your applications, from all your hosts, end up in one place where you can search them. You say once, in HSM, what each application writes and how to read it. HSM then sets up the hosts.
 
@@ -64,6 +64,10 @@ The row now says `Waiting for hosts`.
 On the page **Product logs** click **Details** of `Billing`, then **Log key**. The site shows the key and the command for the host. The key only gets the log settings: it cannot send sensors. The same key serves every host of `Billing`.
 
 Keep it like a password: with it, anyone can get the store's login for writing logs. An agent can create such a key with the [MCP](MCP) tool `create_access_key` and the permission `canSendLogs`.
+
+Only administrators see log keys on the page **Access keys**.
+
+**To replace the key on a host** without storing lines twice: add the new key, delete the line of the old one in the keys file (`/etc/credstore/hsm-linux-probe.product-keys`, or `%ProgramData%\HSM Agent\product-keys.txt`), restart the probe or agent, and only then block the old key on the server.
 
 ### 5. Set up the host
 
@@ -338,6 +342,9 @@ The agent only ever deletes files a source reads. Here, `debug.log` and any othe
 The same through the API. The call replaces the product's whole list, so send the sources you keep too, each with its `id` field as `GET /api/v1/products/<id>/logs` returns it in `sources`. A new source has no id: HSM gives it one. `disabledTypeSourceIds` lists the ids of the type's sources this product leaves out.
 
 ```bash
+HSM=https://hsm.example.com
+TOKEN=<your personal API token>     # user menu, Personal tokens, with Read-only not ticked
+PRODUCT=<id of Billing>             # "id" in the answer of GET /api/v1/products
 curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   "$HSM/api/v1/products/$PRODUCT/logs/sources" -d '{
   "sources": [

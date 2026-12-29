@@ -66,7 +66,7 @@ namespace HSMServer.Core.Tests.Mcp
         }
 
         private AccessKeysMcpTools CreateTools() =>
-            new(new AccessKeysReadService(_cache.Object, _authorization.Object),
+            new(new AccessKeysReadService(_cache.Object, _authorization.Object, _users.Object),
                 new AccessKeysAdministrationService(_cache.Object, _authorization.Object,
                     _users.Object, _journal.Object),
                 AccessorOf());

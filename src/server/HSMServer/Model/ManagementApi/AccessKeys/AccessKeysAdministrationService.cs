@@ -145,7 +145,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                 return PolicyWriteResult<AccessKeyDto>.Fail(PolicyWriteOutcome.Conflict, message: NotCreatedMessage);
 
             Journal("Create access key", resolution.Product, user,
-                newValue: $"{displayName} ({created.Id})");
+                newValue: JournalName(created));
 
             return PolicyWriteResult<AccessKeyDto>.Ok(AccessKeyDtoMapper.ToDto(created));
         }
@@ -263,7 +263,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
             }
 
             Journal("Remove access key", resolution.Product, user,
-                oldValue: $"{key.DisplayName} ({keyId})");
+                oldValue: JournalName(key));
 
             return PolicyWriteResult.Ok();
         }
@@ -296,6 +296,10 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
         // The web form's display-name rules in field order (required, length,
         // #1705 single-line, unique-in-product excluding self) — the web
         // strings verbatim, appended to the shared error map.
+        // The id is the credential. A product's users read its journal, so a key that gets the log settings is named only (#2034).
+        private static string JournalName(AccessKeyModel key) =>
+            key.Permissions.HasFlag(KeyPermissions.CanSendLogs) ? key.DisplayName : $"{key.DisplayName} ({key.Id})";
+
         private static void ValidateName(ProductModel product, string displayName, Guid? existingKeyId,
             Dictionary<string, List<string>> errorMap)
         {

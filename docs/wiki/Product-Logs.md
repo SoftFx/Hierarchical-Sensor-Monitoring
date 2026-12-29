@@ -25,8 +25,6 @@ and `kind`.
 - HSM runs with Docker Compose, see [Install](Install), and the host reaches it over HTTPS.
 - On the host: the Linux probe 0.18.14 or later on Debian 13, or the Windows agent 0.9.14 or later. The
   server may offer an older one, so check with `hsm-linux-probe --version` or `hsm-agent.exe --version`.
-- A read/write API token in the file `hsm-auth.header`, see
-  [API Tokens](API-Tokens#put-the-token-into-a-header-file).
 
 The example: the product `Billing` runs on the Linux host `web-1`. Its module `Api` writes `*.log` files
 to `/srv/billing/api`.
@@ -84,6 +82,12 @@ host of `Billing`.
 
 Keep it like a password: whoever has it can get the store's login for writing logs. An agent can create such
 a key with the MCP tool `create_access_key` and the permission `canSendLogs`.
+
+Only administrators see log keys in **Access keys**.
+
+**To replace the key on a host** without storing lines twice: add the new key, delete the line of the old one in
+the keys file (`/etc/credstore/hsm-linux-probe.product-keys`, or `%ProgramData%\HSM Agent\product-keys.txt`),
+restart the probe or agent, and only then block the old key on the server.
 
 ## 5. Set up the host
 

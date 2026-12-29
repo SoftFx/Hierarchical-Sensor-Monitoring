@@ -2,6 +2,7 @@ using HSMServer.Core.Cache.UpdateEntities;
 using HSMServer.Core.Journal;
 using HSMServer.Core.Model;
 using HSMServer.Model.AccessKeysViewModels;
+using HSMServer.Model.Authentication;
 using HSMServer.Model.ManagementApi.Alerts;
 using HSMServer.Model.ManagementApi.ProductLogs;
 using Moq;
@@ -60,6 +61,19 @@ namespace HSMServer.Core.Tests.LogStore
             Assert.Equal(PolicyWriteOutcome.Forbidden, keys.GetOrCreate(product.Id, Guid.Empty, Admin, Reader).Failure.Outcome);
             Assert.Equal(PolicyWriteOutcome.NotFound, keys.GetOrCreate(Guid.NewGuid(), Guid.Empty, Admin, Writer).Failure.Outcome);
             Assert.Equal(before, _valuesCache.GetProduct(product.Id).AccessKeys.Count);
+        }
+
+        [Fact]
+        public void TheKeyTables_ShowAKeyWithTheRight_ToAdministratorsOnly()
+        {
+            var table = new AccessKeyTableViewModel
+            {
+                Keys = [.. new[] { KeyPermissions.CanSendSensorData, KeyPermissions.CanSendLogs, KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs }
+                    .Select(p => new AccessKeyViewModel(new AccessKeyModel(Guid.Empty, Guid.NewGuid()).Update(new AccessKeyUpdate { DisplayName = "k", Permissions = p }), null, null))],
+            };
+
+            Assert.Equal(3, table.KeysFor(new User("admin") { IsAdmin = true }).Count());
+            Assert.Equal("CanSendSensorData", Assert.Single(table.KeysFor(new User("manager"))).Permissions);
         }
 
         [Theory]

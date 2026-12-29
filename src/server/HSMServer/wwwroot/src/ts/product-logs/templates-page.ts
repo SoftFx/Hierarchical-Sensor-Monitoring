@@ -281,8 +281,12 @@ export function initTemplatesPage(data: PageData): void {
         if (load !== detailsLoads)
             return;
 
-        if (failed(result))
-            return report(result);
+        // The page's error line is behind the dialog.
+        if (failed(result)) {
+            closeDetails();
+            report(result);
+            return error.scrollIntoView({ block: 'nearest' });
+        }
 
         setText(byId('plKeyValue'), result.data.id);
         show(byId('plKey'), true);
@@ -290,7 +294,13 @@ export function initTemplatesPage(data: PageData): void {
     }
 
     byId('plKeyCopy').addEventListener('click', () => {
-        void navigator.clipboard?.writeText(byId('plKeyValue').textContent ?? '').then(() => setText(byId('plKeyCopy'), 'Copied'));
+        const value = byId('plKeyValue');
+
+        // Without the clipboard (plain HTTP) or its permission the key is selected for a copy by hand.
+        void (navigator.clipboard?.writeText(value.textContent ?? '') ?? Promise.reject()).then(() => setText(byId('plKeyCopy'), 'Copied'), () => {
+            window.getSelection()?.selectAllChildren(value);
+            setText(byId('plKeyCopy'), 'Press Ctrl+C');
+        });
     });
 
     byId('plDetailsClose').addEventListener('click', closeDetails);
