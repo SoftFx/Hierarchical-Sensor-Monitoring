@@ -47,6 +47,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
     // (the core journals product creation the same way — credential
     // lifecycle belongs in the audit trail; no undo group, like the
     // product-create record).
+    // The record carries the key's name, never its id: the id is the credential,
+    // a product's users read its journal, and a key may get canSendLogs later.
     //
     // Stateless over singletons -> Scoped registration.
     public sealed class AccessKeysAdministrationService
@@ -145,7 +147,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                 return PolicyWriteResult<AccessKeyDto>.Fail(PolicyWriteOutcome.Conflict, message: NotCreatedMessage);
 
             Journal("Create access key", resolution.Product, user,
-                newValue: JournalName(created));
+                newValue: created.DisplayName);
 
             return PolicyWriteResult<AccessKeyDto>.Ok(AccessKeyDtoMapper.ToDto(created));
         }
@@ -263,7 +265,7 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
             }
 
             Journal("Remove access key", resolution.Product, user,
-                oldValue: JournalName(key));
+                oldValue: key.DisplayName);
 
             return PolicyWriteResult.Ok();
         }
@@ -296,10 +298,6 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
         // The web form's display-name rules in field order (required, length,
         // #1705 single-line, unique-in-product excluding self) — the web
         // strings verbatim, appended to the shared error map.
-        // The id is the credential. A product's users read its journal, so a key that gets the log settings is named only (#2034).
-        private static string JournalName(AccessKeyModel key) =>
-            key.Permissions.HasFlag(KeyPermissions.CanSendLogs) ? key.DisplayName : $"{key.DisplayName} ({key.Id})";
-
         private static void ValidateName(ProductModel product, string displayName, Guid? existingKeyId,
             Dictionary<string, List<string>> errorMap)
         {

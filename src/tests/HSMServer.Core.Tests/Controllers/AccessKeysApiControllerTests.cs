@@ -698,16 +698,18 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Contains(page.Items, k => k.Id == plain.Id);
         }
 
-        [Fact]
-        public void TheJournal_NamesAKeyThatGetsTheLogSettings_WithoutItsId()
+        [Theory]
+        [InlineData(KeyPermissions.CanSendLogs, "canSendLogs")]
+        [InlineData(KeyPermissions.CanSendSensorData, "canSendSensorData")]
+        public void TheJournal_NamesAKey_WithoutItsId(KeyPermissions permission, string permissionName)
         {
             var product = AddProduct("Alpha");
-            var key = AddKey(product, "Logs", KeyPermissions.CanSendLogs);
+            var key = AddKey(product, "Logs", permission);
 
             _cache.Setup(c => c.AddAccessKey(It.IsAny<AccessKeyModel>())).Returns((AccessKeyModel k) => k);
             _cache.Setup(c => c.RemoveAccessKey(key.Id)).Returns(key);
 
-            CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, new CreateAccessKeyRequestDto { DisplayName = "Logs 2", Permissions = ["canSendLogs"] });
+            CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, new CreateAccessKeyRequestDto { DisplayName = "Logs 2", Permissions = [permissionName] });
             CreateController(ownerIsAdmin: true).DeleteAccessKey(product.Id, key.Id);
 
             Assert.Equal(["Logs 2", "Logs"], _journalRecords.Select(r => r.NewValue ?? r.OldValue));
