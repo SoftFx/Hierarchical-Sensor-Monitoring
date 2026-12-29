@@ -290,7 +290,7 @@ namespace HSMServer.Core.ProductLogs
                     return ProductLogsResult<ProductLogsView>.Conflict(UnreadableMessage(TypeRowKey(typeName)));
 
                 if (typeName is not null && !_types.ContainsKey(typeName))
-                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"There is no product type '{typeName}'.");
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"There is no template '{typeName}'.");
 
                 var current = ModelOf(product);
 
@@ -310,10 +310,10 @@ namespace HSMServer.Core.ProductLogs
 
                 if (DefaultContainerCollisions(next, nextType).Where(c => !collisionsBefore.Contains(CollisionKey(c))).ToList() is { Count: > 0 } collisions)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType",
-                        [.. collisions.Select(c => $"The product type is refused: {DescribeCollision(product.DisplayName, typeName, c.Own, c.Default)}")]);
+                        [.. collisions.Select(c => $"The template is refused: {DescribeCollision(product.DisplayName, typeName, c.Own, c.Default)}")]);
 
                 if (AdministratorSourcesProblem(current, TypeOfModel(current), next, TypeOfModel(next)) is { } tooMany)
-                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The product type is refused: {tooMany}.");
+                    return ProductLogsResult<ProductLogsView>.Invalid("productType", $"The template is refused: {tooMany}.");
 
                 return SaveSources(product, next, initiator, [new("Product type", current.ProductType ?? "", typeName ?? "")]);
             }
@@ -434,8 +434,8 @@ namespace HSMServer.Core.ProductLogs
 
                     if (typeRevision != expectedType)
                         return ProductLogsResult<ProductLogsView>.Conflict(typeRevision is null
-                            ? $"The product type of product '{product.DisplayName}' changed meanwhile (it has none, the request expected revision {expectedType} of one): read it again."
-                            : $"The product type '{current.ProductType}' of product '{product.DisplayName}' changed meanwhile (revision {typeRevision}, the request expected {expectedType}): read it again.");
+                            ? $"The template of product '{product.DisplayName}' changed meanwhile (it has none, the request expected revision {expectedType} of one): read it again."
+                            : $"The template '{current.ProductType}' of product '{product.DisplayName}' changed meanwhile (revision {typeRevision}, the request expected {expectedType}): read it again.");
                 }
 
                 var next = current with { Sources = normalized, DisabledTypeSourceIds = disabled };
@@ -475,11 +475,11 @@ namespace HSMServer.Core.ProductLogs
 
                 if (current.ProductType is null)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType",
-                        $"Product '{product.DisplayName}' has no product type: make a type from it instead.");
+                        $"Product '{product.DisplayName}' has no template: make one from it instead.");
 
                 if (RefusedType(current.ProductType, expectedTypeRevision, out var type) is { } refusedType)
                     return ProductLogsResult<ProductLogsView>.Conflict(refusedType.Outcome == ProductLogsOutcome.NotFound
-                        ? $"The product type '{current.ProductType}' of product '{product.DisplayName}' cannot be read."
+                        ? $"The template '{current.ProductType}' of product '{product.DisplayName}' cannot be read."
                         : refusedType.Message);
 
                 if (!current.Sources.Any(s => !LogSource.IsConventionId(s.Id)))
@@ -489,7 +489,7 @@ namespace HSMServer.Core.ProductLogs
                 // would be read for each of them, and a host that ships two of them would store every line once per product.
                 if (ModelsOfType(type.Name).Where(p => p.ProductId != product.Id).Select(NameOf).Order(StringComparer.Ordinal).ToList() is { Count: > 0 } others)
                     return ProductLogsResult<ProductLogsView>.Conflict(
-                        $"The product type '{type.Name}' is the type of other products too ({string.Join(", ", others.Take(10))}): they would read these sources as well, " +
+                        $"The template '{type.Name}' is the template of other products too ({string.Join(", ", others.Take(10))}): they would read these sources as well, " +
                         "and a host that ships two of them would store each line once per product. Move them while the product is the type's only product.");
 
                 return MoveOwnSources(product, current, type, typeIsNew: false, initiator);
@@ -528,13 +528,13 @@ namespace HSMServer.Core.ProductLogs
 
                 if (current.ProductType is not null)
                     return ProductLogsResult<ProductLogsView>.Invalid("productType",
-                        $"Product '{product.DisplayName}' has the product type '{current.ProductType}' already: a type is made from a product without one.");
+                        $"Product '{product.DisplayName}' has the template '{current.ProductType}' already: a template is made from a product without one.");
 
                 if (UnreadableType(typeName) is { } unreadable)
                     return ProductLogsResult<ProductLogsView>.Conflict(unreadable.Message);
 
                 if (_types.ContainsKey(typeName))
-                    return ProductLogsResult<ProductLogsView>.Conflict($"The product type '{typeName}' exists already.");
+                    return ProductLogsResult<ProductLogsView>.Conflict($"The template '{typeName}' exists already.");
 
                 return MoveOwnSources(product, current, new LogProductType { Name = typeName, Description = description }, typeIsNew: true, initiator);
             }
@@ -551,7 +551,7 @@ namespace HSMServer.Core.ProductLogs
 
             if (type.Sources.FirstOrDefault(s => movedIds.Contains(s.Id)) is { } clash)
                 return ProductLogsResult<ProductLogsView>.Invalid("sources",
-                    $"The product type '{type.Name}' has a source with the id '{clash.Id}' already: change one of them first.");
+                    $"The template '{type.Name}' has a source with the id '{clash.Id}' already: change one of them first.");
 
             var errors = new ProductLogsValidator.Errors();
             var typeSources = ProductLogsValidator.NormalizeSources([.. moved, .. type.Sources], ofType: true, errors);
@@ -614,8 +614,8 @@ namespace HSMServer.Core.ProductLogs
                 var ids = string.Join(", ", movedIds.Order(StringComparer.Ordinal));
 
                 return ProductLogsResult<ProductLogsView>.Conflict(typeIsNew
-                    ? $"{failure} The product type '{type.Name}' made for it could not be removed again: it is left with copies of the product's sources ({ids}), and the product is not of that type. Remove the type, or delete these sources from it."
-                    : $"{failure} The product type '{type.Name}' could not be put back: it is left with copies of the product's own sources ({ids}) under the same ids. The product's hosts read each of them once, from the product; delete them from the type or from the product to finish.");
+                    ? $"{failure} The template '{type.Name}' made for it could not be removed again: it is left with copies of the product's sources ({ids}), and the product does not use it. Remove the template, or delete these sources from it."
+                    : $"{failure} The template '{type.Name}' could not be put back: it is left with copies of the product's own sources ({ids}) under the same ids. The product's hosts read each of them once, from the product; delete them from the template or from the product to finish.");
             }
 
             foreach (var productId in ProductsOfType(type.Name))
@@ -1128,7 +1128,7 @@ namespace HSMServer.Core.ProductLogs
 
             return expectedRevision is { } expected && expected != type.Revision
                 ? ProductLogsResult<LogProductType>.Conflict(
-                    $"The product type '{name}' changed meanwhile (revision {type.Revision}, the request expected {expected}): read it again.")
+                    $"The template '{name}' changed meanwhile (revision {type.Revision}, the request expected {expected}): read it again.")
                 : null;
         }
 
@@ -1159,7 +1159,7 @@ namespace HSMServer.Core.ProductLogs
                     return unreadable;
 
                 if (_types.ContainsKey(name))
-                    return ProductLogsResult<LogProductType>.Conflict($"The product type '{name}' exists already.");
+                    return ProductLogsResult<LogProductType>.Conflict($"The template '{name}' exists already.");
 
                 return SaveType(new LogProductType { Name = name, Description = description }, initiator, [new("Product type", "", name)]);
             }
@@ -1197,10 +1197,10 @@ namespace HSMServer.Core.ProductLogs
 
                 if (users.Count > 0)
                     return ProductLogsResult<LogProductType>.Conflict(
-                        $"The product type '{name}' is the type of {users.Count} product(s) ({string.Join(", ", users.Take(10).Select(p => NameOf(p)))}): set another type on them first.");
+                        $"The template '{name}' is the template of {users.Count} product(s) ({string.Join(", ", users.Take(10).Select(p => NameOf(p)))}): give them another one first.");
 
                 if (!TryWrite(() => _database.RemoveLogProductType(name), $"The product type {name} could not be removed"))
-                    return ProductLogsResult<LogProductType>.Conflict("The product type could not be removed: the database refused the change.");
+                    return ProductLogsResult<LogProductType>.Conflict("The template could not be removed: the database refused the change.");
 
                 _types.Remove(name);
                 Journal(TypeEntityId(name), null, $"product type {name}", initiator, [new("Product type", name, "")]);
@@ -1690,7 +1690,7 @@ namespace HSMServer.Core.ProductLogs
                 LogProductType type = null;
 
                 if (ModelOf(product).ProductType is { } name && !_types.TryGetValue(name, out type))
-                    return ProductLogsResult<LogRuleSet>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+                    return ProductLogsResult<LogRuleSet>.Conflict($"The stored template '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
                 return ProductLogsResult<LogRuleSet>.Ok(new LogRuleSet(_globalMasking, type is null ? [] : [type]));
             }
@@ -1722,7 +1722,7 @@ namespace HSMServer.Core.ProductLogs
                 LogProductType type = null;
 
                 if (model.ProductType is { } name && !_types.TryGetValue(name, out type))
-                    return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored product type '{name}' of the product cannot be read ({TypeRowKey(name)}).");
+                    return ProductLogsResult<Host.HostLogInput>.Conflict($"The stored template '{name}' of the product cannot be read ({TypeRowKey(name)}).");
 
                 // The folders of the template's modules are read as rows of the product's own (#2118, mockup v4).
                 model = WithTemplateFolders(model, type);
@@ -2064,7 +2064,7 @@ namespace HSMServer.Core.ProductLogs
 
             if (!TryWrite(() => _database.PutLogProductType(ProductLogsEntityMapper.ToEntity(next)),
                     $"The product type {next.Name} could not be saved"))
-                return ProductLogsResult<LogProductType>.Conflict("The product type could not be saved: the database refused the change.");
+                return ProductLogsResult<LogProductType>.Conflict("The template could not be saved: the database refused the change.");
 
             _types[next.Name] = next;
             Journal(TypeEntityId(next.Name), null, $"product type {next.Name}", initiator, changes);
