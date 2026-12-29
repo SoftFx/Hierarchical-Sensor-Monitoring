@@ -68,7 +68,7 @@ namespace HSMServer.Mcp
         // === Writing ===
 
         [McpServerTool(Name = "set_product_log_template", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Gives a product a template; its hosts then read what the template says. The name of a template not made yet (templateNotMade in get_logs_overview) makes it, empty. No name: the product has no template and its logs are not read. Answers the product as get_product_log_status shows it." + Admin)]
+        [Description("Gives a product a template; its hosts then read what the template says. The name of a template not made yet (templateNotMade in get_logs_overview) makes it, empty. No name: the product has no template, so the template's modules and rules, masking included, stop applying; what its applications declare themselves and the product's own sources are still read. Answers the product as get_product_log_status shows it." + Admin)]
         public LogProductDetailsDto SetProductLogTemplate(
             [Description("Root product id.")] Guid productId,
             [Description("Template name; empty for none.")] string template = null)
@@ -97,13 +97,14 @@ namespace HSMServer.Mcp
             [Description("The revision from get_log_template: the write is refused when somebody changed the template since. Omitted: no such check.")] long? expectedRevision = null)
         {
             var access = Access;
+            oldName = string.IsNullOrEmpty(oldName) ? null : oldName;
             var name = oldName ?? module?.Name;
             var current = McpToolErrors.Unwrap(page.GetTemplate(template, null, access));
 
             var request = new SaveLogTemplateModuleRequest
             {
                 OldName = oldName ?? (current.Modules.Any(m => m.Name == name) ? name : null),
-                Module = module is null ? null : module with { Sources = [.. (module.Sources ?? []).Select(s => s is null ? null : s with { OldName = s.OldName ?? s.Name })] },
+                Module = module is null ? null : module with { Sources = [.. (module.Sources ?? []).Select(s => s is null ? null : s with { OldName = string.IsNullOrEmpty(s.OldName) ? s.Name : s.OldName })] },
                 ExpectedRevision = expectedRevision,
             };
 
@@ -111,7 +112,7 @@ namespace HSMServer.Mcp
         }
 
         [McpServerTool(Name = "remove_log_template_module", ReadOnly = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-        [Description("Removes a module from a template: its new lines are no longer read, on every product that uses the template. Stored lines stay." + Admin)]
+        [Description("Removes a module from a template, on every product that uses it: the template's sources of the module are no longer read. Sources the application declares for the module itself, through its collector, are then read instead. Stored lines stay." + Admin)]
         public LogTemplateDto RemoveLogTemplateModule(
             [Description("Template name.")] string template,
             [Description("Module name.")] string module,

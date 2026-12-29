@@ -108,6 +108,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
                     {
                         var answer = await store.QueryAsync(target, query, scope, request.Limit, ActivityTimeout, limited.Token);
 
+                        if (answer.Status == LogStoreCallStatus.InvalidResponse)
+                            return Unavailable("The answer of the log store was too large or not readable: ask for fewer lines.");
+
                         if (!answer.IsOk)
                             return Unavailable($"The log store did not answer ({answer.Status}).");
 

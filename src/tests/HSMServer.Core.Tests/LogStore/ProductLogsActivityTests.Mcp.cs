@@ -42,6 +42,14 @@ namespace HSMServer.Core.Tests.LogStore
             var changed = tools.SaveLogTemplateModule(name, Docker("api", ".level = \"error\""), expectedRevision: two.Revision);
             Assert.Equal([".level = \"error\"", ".a = 1", null], changed.Modules.SelectMany(m => m.Sources).Select(s => s.Vrl));
 
+            // Empty strings are what agents send for "none".
+            changed = tools.SaveLogTemplateModule(name, Docker("api", ".level = \"error\""), oldName: "");
+            Assert.Equal(["api", "worker"], changed.Modules.Select(m => m.Name));
+
+            // A copy of a template nobody has is no empty template.
+            Assert.Throws<McpException>(() => tools.CreateLogTemplate($"Copy {_unique} template", copyOf: "Mispelled template"));
+            Assert.Throws<McpException>(() => tools.GetLogTemplate($"Copy {_unique} template"));
+
             // Over an older revision: refused, nothing changes.
             Assert.Throws<McpException>(() => tools.SaveLogTemplateModule(name, Docker("api", ".b = 2"), expectedRevision: two.Revision));
             Assert.Equal(changed.Revision, tools.GetLogTemplate(name).Revision);
@@ -102,6 +110,9 @@ namespace HSMServer.Core.Tests.LogStore
             var away = await tools.ReadProductLogLines(product.Id);
             Assert.False(away.Available);
             Assert.Equal("The log store did not answer (Unreachable).", away.Problem);
+
+            _store.Answer = (_, _) => LogStoreResult<LogStoreRows>.Fail(LogStoreCallStatus.InvalidResponse, "too large");
+            Assert.Contains("ask for fewer lines", (await tools.ReadProductLogLines(product.Id)).Problem);
         }
 
         [Fact]

@@ -146,7 +146,7 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
 
     public sealed record LogTemplateSourceDto
     {
-        [Description("The source's name: the value of the field kind of its lines.")]
+        [Description("The source's name: the value of the field kind of its lines. Docker: a new module's is always app and a stored one keeps its name, whatever is given.")]
         public string Name { get; init; }
 
         [Description("A file mask that names .log or .csv files, such as *.log or 'api-*.log'; none for Docker.")]
@@ -303,8 +303,9 @@ namespace HSMServer.Model.ManagementApi.ProductLogs
             if (!access.CanWrite)
                 return PolicyWriteResult<LogTemplateDto>.Fail(PolicyWriteOutcome.Forbidden, message: PolicyWriteResult.WriteDeniedMessage);
 
-            // A copy of a template not made yet is an empty one.
-            var copyOf = request?.CopyOf is { } of && model.GetProductType(of).Success ? of : null;
+            // A copy of a template not made yet is an empty one; a name nobody has is refused by the model.
+            var copyOf = string.IsNullOrEmpty(request?.CopyOf) || (!model.GetProductType(request.CopyOf).Success && NotMadeOwners(request.CopyOf).Count > 0)
+                ? null : request.CopyOf;
 
             return Answer(model.CreateTemplate(request?.Name, copyOf, initiator), _ => "name");
         }
