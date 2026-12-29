@@ -74,7 +74,8 @@ namespace HSMServer.Model.ManagementApi.AgentInstaller
     // AuthorizeWrite would also reject READ-ONLY tokens, and decision #5
     // keeps them able to fetch the bundle (they can already read the key GUID
     // through the access-keys surface; the bundle adds nothing new to their
-    // sight level). Admins pass, as everywhere.
+    // sight level). A key with canSendLogs they cannot read there, so their
+    // bundle never carries one (#2034). Admins pass, as everywhere.
     //
     // The bundle BUILD is the AgentController.Installer/LinuxInstaller flow
     // extracted (staging checks, key selection, address resolution from the
@@ -103,6 +104,10 @@ namespace HSMServer.Model.ManagementApi.AgentInstaller
 
         internal const string NoKeyMessage =
             "This product has no usable access key. Create one with send-data permission first.";
+
+        internal const string OnlyLogKeysMessage =
+            "The product's agent key also gets its log settings, so only an administrator may download it. " +
+            "Create another key with send-data permission, or ask an administrator for the installer.";
 
         private static readonly NLog.Logger _logger = NLog.LogManager.GetCurrentClassLogger();
 
@@ -231,14 +236,18 @@ namespace HSMServer.Model.ManagementApi.AgentInstaller
         private (AgentInstallerBundleResult Bundle, ManagementReadFailure Failure) Build(
             ProductModel product, string os, InstallerRequestContext request)
         {
-            var key = AgentKeySelector.Select(product);
+            // A key with canSendLogs is for administrators only, here as in the key lists (#2034).
+            var key = AgentKeySelector.Select(product, withLogKeys: OwnerOf(request.User)?.IsAdmin == true);
 
             if (key is null)
             {
                 return (null, new ManagementReadFailure
                 {
                     Outcome = ManagementReadOutcome.ValidationFailed,
-                    Errors = new Dictionary<string, string[]> { ["accessKey"] = [NoKeyMessage] },
+                    Errors = new Dictionary<string, string[]>
+                    {
+                        ["accessKey"] = [AgentKeySelector.Select(product) is null ? NoKeyMessage : OnlyLogKeysMessage],
+                    },
                 });
             }
 

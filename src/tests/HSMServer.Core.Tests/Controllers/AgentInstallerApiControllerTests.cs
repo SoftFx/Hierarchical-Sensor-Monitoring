@@ -7,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using HSMCommon.Constants;
 using HSMServer.Authentication;
 using HSMServer.Controllers;
 using HSMServer.Core.Cache;
@@ -273,6 +274,70 @@ namespace HSMServer.Core.Tests.Controllers
             Assert.Equal(404, Assert.IsType<ObjectResult>(unknown).StatusCode);
             Assert.Equal(404, Assert.IsType<ObjectResult>(invisible).StatusCode);
             Assert.Equivalent(ErrorBodyOf(unknown), ErrorBodyOf(invisible));
+        }
+
+
+        // A key with canSendLogs fetches the log store's write login, so only an administrator gets it (#2034):
+        // a manager's bundle carries another key of the product, or none is built.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void GetInstaller_AKeyWithTheLogRight_GoesToAnAdministratorOnly(bool isAdmin)
+        {
+            var owner = new User("owner") { IsAdmin = isAdmin };
+            var (controller, productId) = CreateController(owner: owner);
+            owner.ProductsRoles.Add((productId, ProductRoleEnum.ProductManager));
+
+            _cache.Object.TryGetProduct(productId, out var product);
+            product.AccessKeys.Clear();
+            var logKey = AddAgentKey(product, CommonConstants.DefaultAccessKey, KeyPermissions.CanSendLogs);
+
+            if (isAdmin)
+            {
+                Assert.Contains(logKey.Id.ToString(), BundleText(controller.GetInstaller(productId, "windows")));
+                return;
+            }
+
+            foreach (var refused in new[] { controller.GetInstaller(productId, "windows"), controller.GetInstaller(productId, "linux"), controller.IssueInstallerLink(productId, "windows") })
+            {
+                var body = Assert.IsType<ObjectResult>(refused);
+                Assert.Equal(400, body.StatusCode);
+                Assert.Contains(AgentInstallerAdministrationService.OnlyLogKeysMessage,
+                    Assert.IsType<string[]>(Assert.IsType<ManagementApiErrorDto>(body.Value).Details["accessKey"]));
+            }
+
+            var plain = AddAgentKey(product, "agent", 0);
+            var text = BundleText(controller.GetInstaller(productId, "windows"));
+
+            Assert.Contains(plain.Id.ToString(), text);
+            Assert.DoesNotContain(logKey.Id.ToString(), text);
+        }
+
+        private static AccessKeyModel AddAgentKey(ProductModel product, string name, KeyPermissions extra)
+        {
+            var key = new AccessKeyModel(Guid.NewGuid(), product.Id)
+            {
+                ExpirationTime = DateTime.MaxValue,
+            }.Update(new HSMServer.Core.Cache.UpdateEntities.AccessKeyUpdate
+            {
+                DisplayName = name,
+                Permissions = AgentKeySelector.AgentPermissions | extra,
+            });
+
+            product.AccessKeys.TryAdd(key.Id, key);
+
+            return key;
+        }
+
+        private static string BundleText(IActionResult result)
+        {
+            using var zip = new ZipArchive(new MemoryStream(Assert.IsType<FileContentResult>(result).FileContents));
+
+            return string.Concat(zip.Entries.Select(entry =>
+            {
+                using var reader = new StreamReader(entry.Open());
+                return reader.ReadToEnd();
+            }));
         }
 
 
