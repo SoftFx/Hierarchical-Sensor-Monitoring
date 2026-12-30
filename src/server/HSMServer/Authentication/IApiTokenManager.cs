@@ -70,46 +70,52 @@ namespace HSMServer.Authentication
         // only sanctioned way to judge a record's liveness from its id.
         bool IsTokenLive(string tokenId);
 
-        // The same liveness rule resolved from the PUBLIC identity (the lifecycle id the
-        // management surfaces expose): for token-usage monitoring, which keys its state by
-        // EntityId and must not thread the TokenId through its own surfaces.
-        bool IsTokenLiveByEntityId(Guid entityId);
-
-        // The narrow owner projection for the token-usage eviction sweep: the same
-        // liveness rule as IsTokenLiveByEntityId PLUS the owner id, resolved in ONE
-        // index walk — no ApiTokenInfo projection is materialized (the sweep runs over
-        // every monitored token on every tick; same narrowness rule as TryGetEntityId).
-        bool TryGetLiveOwner(Guid entityId, out Guid ownerUserId);
+        // The slot rule of token-usage monitoring (#2246, ADR-0028): true when the owner
+        // has a LIVE token with that name — unrevoked, current global and owner
+        // generations, healthy boot state — compared trimmed and case-insensitive like
+        // the create-time uniqueness rule. A usage subtree keyed by the name lives
+        // exactly while this is true for some owner routing to it. Lock-free; the
+        // create path runs the same rule under the state lock. No ApiTokenInfo
+        // projection is materialized (the sweep runs this over every monitored slot
+        // on every tick).
+        bool HasLiveTokenNamed(Guid ownerUserId, string name);
 
         // The narrow attribution projection for token-usage monitoring: resolves the
-        // EntityId for a TokenId WITHOUT materializing the full ApiTokenInfo projection
-        // (the owner id is already on the principal's claims; nothing else is needed).
-        bool TryGetEntityId(string tokenId, out Guid entityId);
+        // permanent NAME for a TokenId WITHOUT materializing the full ApiTokenInfo
+        // projection (the owner id is already on the principal's claims; nothing else
+        // is needed). The name is what the usage tree is keyed by.
+        bool TryGetTokenName(string tokenId, out string name);
 
         // Creates a token with the fixed power profile of #1384: a full mirror of the
-        // owner's rights, minus every write operation when readOnly. Persists first;
-        // publishes to the authentication index only after the write. fullToken carries
-        // the secret exactly once and is never stored or logged. Returns false — never
+        // owner's rights, minus every write operation when readOnly. The name is the
+        // permanent, path-safe name the usage tree shows (#2246); the note is optional
+        // free text the owner may edit later (null = none). Persists first; publishes
+        // to the authentication index only after the write. fullToken carries the
+        // secret exactly once and is never stored or logged. Returns false — never
         // throws — while generation state is unhealthy or unreadable: no token is minted
-        // against unproven generation values. The configured MaxTokensPerUser quota (see
-        // the manager's construction) is enforced INSIDE the same state-lock hold, so two
-        // concurrent creates cannot both pass a caller-side pre-check and exceed the cap;
-        // callers may still pre-check for a friendly error, but the hard bound is here.
-        bool TryCreateToken(Guid ownerUserId, string name, bool readOnly, string createdBy,
+        // against unproven generation values. The name must satisfy
+        // ApiTokenNameRules (blank, over-long, path-unsafe or over-long-note input is
+        // refused) and must be free among the owner's LIVE tokens — the uniqueness
+        // check runs INSIDE the same state-lock hold as the configured MaxTokensPerUser
+        // quota, so two concurrent creates cannot both take one name or both exceed the
+        // cap; callers may still pre-check both for a friendly error, but the hard
+        // bounds are here.
+        bool TryCreateToken(Guid ownerUserId, string name, string note, bool readOnly, string createdBy,
             out ApiTokenInfo entity, out string fullToken);
 
-        // Renames a live token — the only mutable field of the simplified model (the
-        // read-only flag is fixed at creation; rotation is the credential swap). Returns
-        // false for a dead record (revoked or generation-invalidated) and when the name
-        // sanitizes to nothing. A no-op rename succeeds without a rewrite.
-        bool TryRenameToken(Guid entityId, string newName, string renamedBy, out ApiTokenInfo entity);
+        // Edits the note of a live token — the only mutable field of the model (the
+        // name and the read-only flag are fixed at creation; rotation is the credential
+        // swap). A blank note clears it. Returns false for a dead record (revoked or
+        // generation-invalidated) and for an over-long note. A no-op edit succeeds
+        // without a rewrite.
+        bool TryUpdateNote(Guid entityId, string note, out ApiTokenInfo entity);
 
-        // Rotation issues a completely fresh EntityId/TokenId/secret with the same name
-        // and the same read-only flag (a pure credential swap — changing the power is
-        // what revoke + create is for) and atomically revokes the source token in the
-        // same durable write. Refused, like creation, while generation state is unhealthy
-        // or unreadable, and for a dead source token — revoked, or invalidated by an
-        // emergency revoke generation.
+        // Rotation issues a completely fresh EntityId/TokenId/secret with the same
+        // name, the same note and the same read-only flag (a pure credential swap —
+        // changing the power is what revoke + create is for) and atomically revokes
+        // the source token in the same durable write. Refused, like creation, while
+        // generation state is unhealthy or unreadable, and for a dead source token —
+        // revoked, or invalidated by an emergency revoke generation.
         bool TryRotateToken(Guid entityId, string rotatedBy,
             out ApiTokenInfo entity, out string fullToken);
 

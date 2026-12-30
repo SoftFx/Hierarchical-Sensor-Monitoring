@@ -11,9 +11,10 @@ using Microsoft.AspNetCore.Http;
 namespace HSMServer.Middleware
 {
     // The measurement half of the API-token usage monitoring (#1402): every
-    // request to /api/v1 or /mcp is timed and attributed to the API token that
-    // authenticated it — the operator's performance picture of management-API
-    // access ("which tokens are used, how much, how slow"). Metric sending is
+    // request to /api/v1 or /mcp is timed and attributed to the API token
+    // that authenticated it — the operator's performance picture of management-API
+    // access ("which tokens are used, how much, how slow"), under the token's
+    // permanent name (#2246). Metric sending is
     // best-effort by construction: nothing in this middleware may influence
     // the measured request except (negligible) timing cost.
     //
@@ -106,14 +107,14 @@ namespace HSMServer.Middleware
 
             if (tokenIdentity is not null)
             {
-                var outcome = TryResolve(tokenIdentity, out var login, out var entityId);
+                var outcome = TryResolve(tokenIdentity, out var ownerId, out var login, out var tokenName);
 
                 if (outcome is TokenResolution.Resolved)
                 {
                     if (isMcp)
-                        monitor.AddMcpRequest(login, entityId, durationMs);
+                        monitor.AddMcpRequest(login, ownerId, tokenName, durationMs);
                     else
-                        monitor.AddRestRequest(login, entityId, durationMs);
+                        monitor.AddRestRequest(login, ownerId, tokenName, durationMs);
 
                     return;
                 }
@@ -156,26 +157,29 @@ namespace HSMServer.Middleware
 
 
         // The principal stays minimal by design (#1402 grilling): the owner
-        // id comes from the claims, the login and the EntityId from the
-        // stores — narrow lookups, no ApiTokenInfo projection on the request
-        // path (#1403 review). The login crosses RAW: the node owns
-        // the path and sanitizes there, so the invariant holds for every
-        // caller, not just this one.
-        private TokenResolution TryResolve(ClaimsIdentity identity, out string login, out Guid entityId)
+        // id comes from the claims, the login from the user store, the
+        // permanent token name from the manager — narrow lookups, no
+        // ApiTokenInfo projection on the request path (#1403 review). The
+        // name is the slot the usage subtree is keyed by (#2246); the owner
+        // id rides along for the eviction sweep. The login crosses RAW: the
+        // node owns the path and sanitizes there, so the invariant holds for
+        // every caller, not just this one.
+        private TokenResolution TryResolve(ClaimsIdentity identity, out Guid ownerId, out string login, out string tokenName)
         {
+            ownerId = Guid.Empty;
             login = null;
-            entityId = Guid.Empty;
+            tokenName = null;
 
             var tokenId = identity.FindFirst(HsmApiTokenClaims.TokenId)?.Value;
             if (tokenId is null)
                 return TokenResolution.MissingTokenIdClaim;
 
-            if (!tokens.TryGetEntityId(tokenId, out entityId))
+            if (!tokens.TryGetTokenName(tokenId, out tokenName))
                 return TokenResolution.PurgedMidRequest; // authenticated earlier, but the record is gone — nothing to attribute
 
             var ownerClaim = identity.FindFirst(HsmApiTokenClaims.OwnerUserId)?.Value;
 
-            if (!Guid.TryParse(ownerClaim, out var ownerId))
+            if (!Guid.TryParse(ownerClaim, out ownerId))
                 return TokenResolution.MalformedOwnerClaim;
 
             var owner = users[ownerId];

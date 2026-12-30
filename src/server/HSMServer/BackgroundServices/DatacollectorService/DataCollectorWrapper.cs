@@ -65,7 +65,8 @@ namespace HSMServer.BackgroundServices
         internal ClientStatisticsSensors WebRequestsSensors { get; }
 
         // Per-token usage monitoring of the management API (#1402): request
-        // rate + duration per (owner login, token EntityId), REST and MCP.
+        // rate + duration per (owner login, token name) — the slot the usage
+        // tree is keyed by (#2246) — REST and MCP.
         internal ApiTokenUsageSensors ApiTokenUsageSensors { get; }
 
         internal DatabaseSensorsSize DbSizeSensors { get; }
@@ -274,11 +275,11 @@ namespace HSMServer.BackgroundServices
             WebRequestsSensors.RetireDeadClients();
 
             // Token-usage retention: rate sensors never idle on their own,
-            // so a dead token's subtree is evicted here. The predicate is
-            // COMPOSED (#1403 review): IsTokenLive alone says
-            // nothing about the owner, and owner deletion invalidates the
-            // credential without touching the token row — the sweep composes
-            // the same way authentication does.
+            // so a slot no live token holds anymore is evicted here. The
+            // predicate is COMPOSED (#1403 review): a live token with the
+            // name alone says nothing about the owner, and owner deletion
+            // invalidates the credential without touching the token row —
+            // the sweep composes the same way authentication does.
             ApiTokenUsageSensors.EvictDeadTokens(TokenUsageLiveness.Compose(_apiTokens, _users));
         }
 

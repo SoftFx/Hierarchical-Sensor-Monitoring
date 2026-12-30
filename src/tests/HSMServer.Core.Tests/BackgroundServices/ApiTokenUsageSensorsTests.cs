@@ -1,66 +1,111 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using HSMDataCollector.Core;
+using HSMDataCollector.DefaultSensors;
 using HSMDataCollector.Options;
 using HSMDataCollector.PublicInterface;
 using HSMServer.BackgroundServices;
-using System.Linq;
-using System.Threading.Tasks;
 using Moq;
 using Xunit;
 
 namespace HSMServer.Core.Tests.BackgroundServices
 {
-    // The eviction state machine of the token-usage monitoring (#1403
-    // review: not a "thin composition" — the re-disposal regression lived
-    // here, and this suite with a fake collector catches that class
-    // directly). The collector is mocked; the created sensor mocks carry
-    // BOTH stop shapes exactly like the concrete monitoring sensors do —
-    // IDisposable (the discarding stop) and the collector's ISensor with
-    // StopAsync (the FLUSHING stop) — so the eviction's flush branch is
-    // exercised, not just the Dispose fallback (#1403 review).
+    // The eviction-and-revival state machine of the token-usage monitoring
+    // (#1403 review: not a "thin composition" — the re-disposal regression
+    // lived here, and this suite with a fake collector catches that class
+    // directly; #2246 re-keyed it by the slot <login segment>/<token name>
+    // and made a tombstone revivable). The collector is mocked; the created
+    // sensor doubles carry the collector's ISensor (InitAsync / StartAsync /
+    // StopAsync) AND IDisposable, exactly like the concrete monitoring
+    // sensors — StopAsync is the eviction's FLUSHING stop, Dispose the
+    // anti-resurrection re-stop, InitAsync + StartAsync the revival.
     public class ApiTokenUsageSensorsTests
     {
+        private const string RestRateSuffix = "/REST/Request rate";
+        private const string RestDurationSuffix = "/REST/Request duration";
+
+        private readonly Guid _owner = Guid.NewGuid();
+
         private readonly Mock<IDataCollector> _collector = new();
         private readonly ConcurrentDictionary<string, SensorMocks> _created = new();
 
-        // Both stop surfaces of one sensor double: Dispose is the
-        // anti-resurrection re-stop, StopAsync is the eviction's flush.
-        private sealed record SensorMocks(Mock<IDisposable> Disposable, Mock<HSMDataCollector.DefaultSensors.ISensor> Stoppable);
+
+        // The lifecycle surfaces of one sensor double; exactly one of Rate / Bar is
+        // set, by the factory that built it.
+        private sealed record SensorMocks(Mock<IMonitoringRateSensor> Rate, Mock<IBarSensor<double>> Bar,
+            Mock<IDisposable> Disposable, Mock<ISensor> Stoppable);
 
 
         public ApiTokenUsageSensorsTests()
         {
             _collector.Setup(c => c.CreateRateSensor(It.IsAny<string>(), It.IsAny<RateSensorOptions>()))
-                .Returns((string path, RateSensorOptions _) => Arm(new Mock<IMonitoringRateSensor>(), path).Object);
+                .Returns((string path, RateSensorOptions _) => RateDouble(path).Object);
 
             _collector.Setup(c => c.CreateDoubleBarSensor(It.IsAny<string>(), It.IsAny<BarSensorOptions>()))
-                .Returns((string path, BarSensorOptions _) => Arm(new Mock<IBarSensor<double>>(), path).Object);
+                .Returns((string path, BarSensorOptions _) => BarDouble(path).Object);
         }
 
 
         // The concrete monitoring sensors implement both IDisposable and the
-        // collector's ISensor (whose StopAsync FLUSHES the partial bar); the
-        // factory interfaces carry neither, so the doubles bolt both on.
-        private Mock<T> Arm<T>(Mock<T> sensor, string path) where T : class
+        // collector's ISensor; the factory interfaces carry neither, so the
+        // doubles bolt all of it on. Every lifecycle call completes at once, like
+        // the real monitoring sensors' InitAsync/StartAsync do.
+        private Mock<IMonitoringRateSensor> RateDouble(string path)
         {
-            var mocks = new SensorMocks(sensor.As<IDisposable>(), sensor.As<HSMDataCollector.DefaultSensors.ISensor>());
+            var rate = new Mock<IMonitoringRateSensor>();
 
+            ArmLifecycle(new SensorMocks(rate, null, rate.As<IDisposable>(), rate.As<ISensor>()), path);
+
+            return rate;
+        }
+
+        private Mock<IBarSensor<double>> BarDouble(string path)
+        {
+            var bar = new Mock<IBarSensor<double>>();
+
+            ArmLifecycle(new SensorMocks(null, bar, bar.As<IDisposable>(), bar.As<ISensor>()), path);
+
+            return bar;
+        }
+
+        private void ArmLifecycle(SensorMocks mocks, string path)
+        {
+            mocks.Stoppable.Setup(s => s.InitAsync()).Returns(new ValueTask<bool>(true));
+            mocks.Stoppable.Setup(s => s.StartAsync()).Returns(new ValueTask<bool>(true));
             mocks.Stoppable.Setup(s => s.StopAsync()).Returns(default(ValueTask));
 
             _created[path] = mocks;
-
-            return sensor;
         }
 
 
         private ApiTokenUsageSensors CreateSensors() => new(_collector.Object);
 
-        // Only the per-token sensors (under "By owner") — the aggregate
-        // auth-failures counter shares the factories and is permanent.
-        private IEnumerable<SensorMocks> PerTokenSensors() =>
-            _created.Where(pair => pair.Key.Contains("/By owner/")).Select(pair => pair.Value);
+        private SensorMocks RestRate() => _created.Single(pair => pair.Key.EndsWith(RestRateSuffix)).Value;
+
+        private IEnumerable<SensorMocks> RestSensors() =>
+            _created.Where(pair => pair.Key.EndsWith(RestRateSuffix) || pair.Key.EndsWith(RestDurationSuffix)).Select(pair => pair.Value);
+
+        private void VerifyRestCreatedTimes(int times)
+        {
+            _collector.Verify(c => c.CreateRateSensor(It.Is<string>(p => p.EndsWith(RestRateSuffix)), It.IsAny<RateSensorOptions>()), Times.Exactly(times));
+            _collector.Verify(c => c.CreateDoubleBarSensor(It.Is<string>(p => p.EndsWith(RestDurationSuffix)), It.IsAny<BarSensorOptions>()), Times.Exactly(times));
+        }
+
+
+        // #2246: the subtree is keyed by the owner's login segment and the
+        // token's NAME — no GUID anywhere in the tree.
+        [Fact]
+        public void AddRestRequest_BuildsThePathUnderTheOwnersLoginAndTheTokensName()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "ci runner", 1.0);
+
+            Assert.Single(_created.Keys, path => path.EndsWith("API tokens/By owner/ops.user/ci runner/REST/Request rate"));
+        }
 
 
         // #1403 review — the regression an earlier iteration of this PR
@@ -74,16 +119,13 @@ namespace HSMServer.Core.Tests.BackgroundServices
         public void Evict_EveryLaterSweep_RestopsTheTombstonedSensors()
         {
             var sensors = CreateSensors();
-            var entityId = Guid.NewGuid();
 
-            sensors.AddRestRequest("ops.user", entityId, 1.0);
-            sensors.EvictDeadTokens(_ => false); // evict + flush stop
-            sensors.EvictDeadTokens(_ => false); // anti-resurrection pass
-            sensors.EvictDeadTokens(_ => false); // and again
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false); // evict + flush stop
+            sensors.EvictDeadTokens((_, _) => false); // anti-resurrection pass
+            sensors.EvictDeadTokens((_, _) => false); // and again
 
-            // Per-token sensors only — the eager aggregate counter (also
-            // created through the rate factory) is never stopped.
-            foreach (var mocks in PerTokenSensors())
+            foreach (var mocks in RestSensors())
             {
                 // The eviction flushes: StopAsync exactly ONCE — a token
                 // evicted seconds after serving traffic keeps its last bar
@@ -97,63 +139,173 @@ namespace HSMServer.Core.Tests.BackgroundServices
         }
 
 
-        // The tombstone is the OCCUPIED-PATH guard: the collector still holds
-        // the (stopped) sensors under the token's paths, and a rebuilt node
-        // would silently drop every value into their dead instances.
+        // The acceptance pin of #2246: a name is unique among LIVE tokens
+        // only, so "revoke ci, create ci again" must continue in the SAME
+        // subtree — the next request lands on LIVE sensors under the same
+        // path: not dropped, and not on the stopped instances the collector
+        // still holds there. Revival is the collector-restart transition on
+        // the stopped instances (InitAsync + StartAsync), never a fresh
+        // Create* on the occupied path (which the storage's dedup would
+        // answer with the dead instances).
         [Fact]
-        public void EvictedToken_IsNeverRecreated()
+        public void RevokedName_TakenByANewToken_LandsOnLiveSensorsUnderTheSamePath()
         {
             var sensors = CreateSensors();
-            var entityId = Guid.NewGuid();
 
-            sensors.AddRestRequest("ops.user", entityId, 1.0);
-            sensors.EvictDeadTokens(_ => false);
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false); // the old token was revoked: slot evicted
 
-            sensors.AddRestRequest("ops.user", entityId, 1.0); // straggler: dropped, not rebuilt
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0); // the NEW token "ci" makes a request
 
-            // Exactly one creation of each PER-TOKEN sensor (the eager
-            // aggregate counter aside — it shares the rate factory).
-            _collector.Verify(c => c.CreateRateSensor(It.Is<string>(p => p.Contains("/REST/Request rate")), It.IsAny<RateSensorOptions>()), Times.Once);
-            _collector.Verify(c => c.CreateDoubleBarSensor(It.Is<string>(p => p.Contains("/REST/Request duration")), It.IsAny<BarSensorOptions>()), Times.Once);
+            // Same instances, brought back: each re-initialized exactly once, and the
+            // value reached them (the rate sensor got its second sample).
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Once);
+            RestRate().Rate.Verify(s => s.AddValue(1), Times.Exactly(2));
+            VerifyRestCreatedTimes(1);
+
+            // A live sweep neither re-stops nor re-evicts the revived slot — the
+            // anti-resurrection pass must not touch it, or every revival would
+            // be undone within one tick.
+            sensors.EvictDeadTokens((owner, name) => owner == _owner && name == "ci");
+            sensors.EvictDeadTokens((owner, name) => owner == _owner && name == "ci");
+
+            foreach (var mocks in RestSensors())
+            {
+                mocks.Stoppable.Verify(s => s.StopAsync(), Times.Exactly(1)); // the eviction's flush only
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Once);
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Exactly(1));  // the evicting sweep's re-stop only
+            }
+
+            // And the slot keeps receiving: still one creation per path.
+            sensors.AddRestRequest("ops.user", _owner, "ci", 3.0);
+            RestRate().Rate.Verify(s => s.AddValue(1), Times.Exactly(3));
+            VerifyRestCreatedTimes(1);
+        }
+
+
+        // The one caller that reaches a tombstoned slot without a live token
+        // behind it: a request of the token that died, still in flight across
+        // the eviction. It revives the slot for one tick; the next sweep finds
+        // no live token and tombstones the slot again — flushing on the way out.
+        [Fact]
+        public void RevivedSlot_NoLiveToken_IsEvictedAgainByTheNextSweep()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false);
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0); // the straggler: revives
+            sensors.EvictDeadTokens((_, _) => false);               // still dead: evicted again
+            sensors.EvictDeadTokens((_, _) => false);               // and re-stopped
+
+            foreach (var mocks in RestSensors())
+            {
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Once);
+                mocks.Stoppable.Verify(s => s.StopAsync(), Times.Exactly(2)); // one flush per eviction
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Exactly(3));  // re-stops: sweep 1, sweep 2, sweep 3
+            }
+
+            VerifyRestCreatedTimes(1);
+        }
+
+
+        // The sweep asks the composed predicate PER OWNER that routed to the
+        // slot, and keeps the slot while ANY of them is live: two logins
+        // outside the path charset may share a segment ("a b" and "a_b" both
+        // collapse to "a_b") and so a slot — exactly as they share a path.
+        // A single remembered owner would evict the other's live subtree.
+        [Fact]
+        public void SharedLoginSegment_StaysLiveWhileAnyOwnerHoldsTheName()
+        {
+            var sensors = CreateSensors();
+            var otherOwner = Guid.NewGuid();
+
+            sensors.AddRestRequest("a b", _owner, "ci", 1.0);
+            sensors.AddRestRequest("a_b", otherOwner, "ci", 1.0);
+
+            Assert.Single(_created.Keys, path => path.EndsWith("/By owner/a_b/ci/REST/Request rate"));
+
+            var liveOwners = new HashSet<Guid> { _owner, otherOwner };
+            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
+
+            foreach (var mocks in RestSensors())
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
+
+            // The first owner's token died; the other's is still live: kept.
+            liveOwners.Remove(_owner);
+            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
+
+            foreach (var mocks in RestSensors())
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
+
+            // Nobody holds the name: evicted.
+            liveOwners.Clear();
+            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
+
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.StopAsync(), Times.Exactly(1));
+        }
+
+
+        // A name that is not a safe tree path only exists on a row whose boot
+        // migration write failed (its Name is still the pre-name free text).
+        // It never becomes a path segment: no node, no sensors, nothing
+        // dropped silently (the once-per-slot trace is the registry's).
+        [Theory]
+        [InlineData("ci/deploy")]
+        [InlineData(".hidden")]
+        [InlineData(".")]
+        [InlineData("..")]
+        [InlineData("")]
+        [InlineData(null)]
+        public void UnsafeName_IsRefused_NoNodeNoSensors(string name)
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, name, 1.0);
+            sensors.AddMcpRequest("ops.user", _owner, name, 1.0);
+
+            Assert.DoesNotContain(_created.Keys, path => path.Contains("/By owner/"));
         }
 
 
         [Fact]
-        public void LiveToken_IsNeverEvicted()
+        public void LiveSlot_IsNeverEvicted()
         {
             var sensors = CreateSensors();
-            var entityId = Guid.NewGuid();
 
-            sensors.AddMcpRequest("ops.user", entityId, 1.0);
-            sensors.EvictDeadTokens(_ => true); // everyone live
+            sensors.AddMcpRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => true); // everyone live
 
-            foreach (var mocks in PerTokenSensors())
+            foreach (var mocks in _created.Where(pair => pair.Key.Contains("/MCP/")).Select(pair => pair.Value))
             {
                 mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
                 mocks.Stoppable.Verify(s => s.StopAsync(), Times.Never);
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
             }
         }
 
 
-        // A REST-only token evicts and re-sweeps cleanly: the MCP pair was
+        // A REST-only slot evicts and re-sweeps cleanly: the MCP pair was
         // never created, so the never-used channels must not fire the
         // not-stoppable diagnostic (a null sensor is nothing to stop) and
         // the used channel's sensors are still re-stopped every sweep.
         [Fact]
-        public void SingleChannelToken_EvictsCleanly_OnlyTheUsedChannelHasSensors()
+        public void SingleChannelSlot_EvictsCleanly_OnlyTheUsedChannelHasSensors()
         {
             var sensors = CreateSensors();
-            var entityId = Guid.NewGuid();
 
-            sensors.AddRestRequest("ops.user", entityId, 1.0); // REST only
-            sensors.EvictDeadTokens(_ => false);
-            sensors.EvictDeadTokens(_ => false);
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0); // REST only
+            sensors.EvictDeadTokens((_, _) => false);
+            sensors.EvictDeadTokens((_, _) => false);
 
             // Only two sensors were ever created (the REST pair); the MCP
             // pair must not appear even now.
-            Assert.Equal(2, PerTokenSensors().Count());
+            Assert.Equal(2, RestSensors().Count());
 
-            foreach (var mocks in PerTokenSensors())
+            foreach (var mocks in RestSensors())
             {
                 mocks.Stoppable.Verify(s => s.StopAsync(), Times.Exactly(1)); // the eviction flush
                 mocks.Disposable.Verify(d => d.Dispose(), Times.Exactly(2)); // same-sweep + next sweep
@@ -163,97 +315,132 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
         // The collector-restart heal (#1403 review): the reset clears
         // the LIVE nodes so each rebuilds on its next request — and the reset
-        // must NOT tombstone: a tombstoned id would be refused forever, which
-        // is the eviction semantics, not the restart semantics.
+        // must NOT tombstone: a tombstoned slot would wait for a revival,
+        // which is the eviction semantics, not the restart semantics.
         [Fact]
-        public void ResetLiveNodes_ClearsWithoutTombstoning_TheTokenRebuilds()
+        public void ResetLiveNodes_ClearsWithoutTombstoning_TheSlotRebuilds()
         {
             var sensors = CreateSensors();
-            var entityId = Guid.NewGuid();
 
-            sensors.AddRestRequest("ops.user", entityId, 1.0);
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
             sensors.ResetLiveNodes();
 
-            // The rebuild succeeds — the id was NOT tombstoned.
-            sensors.AddRestRequest("ops.user", entityId, 2.0);
+            // The rebuild succeeds — the slot was NOT tombstoned.
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0);
 
             // Two distinct nodes were created (the restart semantics), each
             // with its own REST rate sensor: the rebuilt node got a fresh
-            // instance, not a cached dead one.
-            _collector.Verify(
-                c => c.CreateRateSensor(It.Is<string>(p => p.Contains("/REST/Request rate")), It.IsAny<RateSensorOptions>()),
-                Times.Exactly(2));
+            // instance, not a cached dead one — and no revival ran on the
+            // restart path (the collector's own InitAsync covers registered
+            // sensors).
+            VerifyRestCreatedTimes(2);
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
+        }
+
+
+        // A tombstone survives the restart: the reset leaves it alone, and
+        // only a request for the name brings it back.
+        [Fact]
+        public void ResetLiveNodes_LeavesTombstonesAlone()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false);
+            sensors.ResetLiveNodes();
+            sensors.EvictDeadTokens((_, _) => false);
+
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0);
+
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Once);
+            VerifyRestCreatedTimes(1);
         }
     }
 
 
-    // The eviction sweep's composed liveness predicate (#1403 review):
-    // IsTokenLive alone says nothing about the OWNER — deleting a user
-    // invalidates the credential without touching the token row, which would
-    // leave an immortal subtree under a deleted login. The composition is
-    // pinned directly against mocks; the owner rides the single
-    // TryGetLiveOwner lookup (no ApiTokenInfo projection on the sweep path).
+    // The eviction sweep's composed slot predicate (#2246, on the #1403
+    // review's composition): record liveness alone says nothing about the
+    // OWNER — deleting a user invalidates the credential without touching the
+    // token row, which would leave an immortal subtree under a deleted login.
+    // Pinned directly against mocks; the owner and the name ride the single
+    // HasLiveTokenNamed lookup (no ApiTokenInfo projection on the sweep path).
     public class TokenUsageLivenessTests
     {
-        private delegate void TryGetLiveOwnerCallback(Guid entityId, out Guid ownerUserId);
-
-
-        private static Mock<HSMServer.Authentication.IApiTokenManager> HealthyTokensWithLiveOwner(Guid entityId, Guid ownerId)
-        {
-            var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
-            tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
-            tokens.Setup(t => t.TryGetLiveOwner(entityId, out It.Ref<Guid>.IsAny))
-                .Callback(new TryGetLiveOwnerCallback((Guid _, out Guid owner) => owner = ownerId))
-                .Returns(true);
-            return tokens;
-        }
+        private const string Name = "ci";
 
 
         [Fact]
-        public void LiveTokenWithDeletedOwner_IsDead()
+        public void LiveNameWithDeletedOwner_IsDead()
         {
-            var entityId = Guid.NewGuid();
             var ownerId = Guid.NewGuid();
-
-            var tokens = HealthyTokensWithLiveOwner(entityId, ownerId);
+            var tokens = HealthyTokensWithLiveName(ownerId);
             var users = new Mock<HSMServer.Authentication.IUserManager>();
             users.Setup(u => u[ownerId]).Returns((HSMServer.Model.Authentication.User)null); // deleted
 
-            Assert.False(TokenUsageLiveness.Compose(tokens.Object, users.Object)(entityId));
+            Assert.False(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
         }
 
 
         [Fact]
-        public void LiveTokenWithExistingOwner_IsLive()
+        public void LiveNameWithExistingOwner_IsLive()
         {
-            var entityId = Guid.NewGuid();
             var ownerId = Guid.NewGuid();
-
-            var tokens = HealthyTokensWithLiveOwner(entityId, ownerId);
+            var tokens = HealthyTokensWithLiveName(ownerId);
             var users = new Mock<HSMServer.Authentication.IUserManager>();
             users.Setup(u => u[ownerId]).Returns(new HSMServer.Model.Authentication.User("ops.user"));
 
-            Assert.True(TokenUsageLiveness.Compose(tokens.Object, users.Object)(entityId));
+            Assert.True(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
+        }
+
+
+        // A name no live token of the owner holds any more (revoked, rotated
+        // away, invalidated): the slot is dead — the row may still exist.
+        [Fact]
+        public void NameHeldByNoLiveToken_IsDead_EvenWithAnExistingOwner()
+        {
+            var ownerId = Guid.NewGuid();
+            var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
+            tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(false);
+            var users = new Mock<HSMServer.Authentication.IUserManager>();
+            users.Setup(u => u[ownerId]).Returns(new HSMServer.Model.Authentication.User("ops.user"));
+
+            Assert.False(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
         }
 
 
         // While the boot state is unproven the index answers "not live" for
-        // EVERY token, and a tombstone is irreversible for the process
-        // lifetime — the sweep must ABSTAIN rather than read a global
-        // can't-tell as per-token death (#1403 review; unreachable today:
-        // Initialize runs once, before the collector starts).
+        // EVERY token, and a tombstone is a stop of live sensors that nothing
+        // but a request undoes — the sweep must ABSTAIN rather than read a
+        // global can't-tell as per-slot death (#1403 review; unreachable
+        // today: Initialize runs once, before the collector starts).
         [Fact]
-        public void UnhealthyGenerationState_TheSweepAbstains_EvenForDeadRecords()
+        public void UnhealthyGenerationState_TheSweepAbstains_EvenForDeadSlots()
         {
-            var entityId = Guid.NewGuid();
+            var ownerId = Guid.NewGuid();
 
             var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
             tokens.Setup(t => t.IsGenerationStateHealthy).Returns(false);
-            tokens.Setup(t => t.TryGetLiveOwner(entityId, out It.Ref<Guid>.IsAny)).Returns(false);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(false);
 
             var users = new Mock<HSMServer.Authentication.IUserManager>();
 
-            Assert.True(TokenUsageLiveness.Compose(tokens.Object, users.Object)(entityId));
+            Assert.True(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
+            tokens.Verify(t => t.HasLiveTokenNamed(It.IsAny<Guid>(), It.IsAny<string>()), Times.Never);
+        }
+
+
+        private static Mock<HSMServer.Authentication.IApiTokenManager> HealthyTokensWithLiveName(Guid ownerId)
+        {
+            var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
+            tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(true);
+            return tokens;
         }
     }
 }

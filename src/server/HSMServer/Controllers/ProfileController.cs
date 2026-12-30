@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using HSMServer.Authentication;
+using HSMServer.BackgroundServices;
 using HSMServer.Constants;
 using HSMServer.Core.Cache;
 using HSMServer.Model.Authentication;
@@ -23,22 +24,13 @@ namespace HSMServer.Controllers
     // page script branches on and the one-time secret exactly once (create/rotate).
     //
     // Gating follows the initiative's degraded modes: Enabled=false keeps list/revoke
-    // alive for cleanup but denies create/rename/rotate; an unhealthy revocation
+    // alive for cleanup but denies create/edit-note/rotate; an unhealthy revocation
     // generation state denies every lifecycle mutation (the operator lever then is the
     // emergency revoke, a separate admin surface).
     [Authorize]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public sealed class ProfileController : BaseController
     {
-        // Surface bound, deliberately tighter than the manager's storage bound
-        // (ApiTokenManager: name 256) — two independent numbers on the same field,
-        // kept apart on purpose: the surface rejects long input friendly, the manager
-        // bound is the durable backstop.
-        public const int MaxNameLength = 200;
-
-        internal static string DefaultTokenNote(bool readOnly, DateTime utcNow) =>
-            $"{(readOnly ? "Read-only" : "Read/write")} token {utcNow:yyyy-MM-dd HH:mm} UTC";
-
         private readonly IApiTokenManager _tokens;
         private readonly ApiTokensConfig _config;
         private readonly ITreeValuesCache _cache;
@@ -66,7 +58,7 @@ namespace HSMServer.Controllers
                 // The card never renders product badges for an admin, and stale roles
                 // for deleted products must not surface as raw GUID badges.
                 Products = user.IsAdmin ? Array.Empty<ProfileProductRoleViewModel>() : BuildProductBadges(user),
-                Tokens = BuildTokenList(ownerId),
+                Tokens = BuildTokenList(ownerId, user.Name),
                 TokensEnabled = _config.Enabled && _tokens.IsGenerationStateHealthy,
                 GenerationStateHealthy = _tokens.IsGenerationStateHealthy,
                 QuotaUsed = _tokens.CountQuotaEligibleTokens(ownerId),
@@ -88,33 +80,45 @@ namespace HSMServer.Controllers
                 return Fail("invalid_request", "The request body is missing.");
 
             // Control characters are normalized to spaces by the manager's Sanitize
-            // before the empty-name rejection there; mirror that here so a
-            // control-only name gets invalid_name instead of a bare create_failed.
-            var name = new string((request.Name ?? string.Empty)
-                .Select(c => char.IsControl(c) ? ' ' : c)
-                .ToArray())
-                .Trim();
-            if (name.Length > MaxNameLength)
-                return Fail("invalid_name", $"The token note must be at most {MaxNameLength} characters long.");
+            // before its own checks; mirror that here so the rules below judge the
+            // same text the manager would store (a control-only name gets invalid_name
+            // instead of a bare create_failed).
+            var name = NormalizeFreeText(request.Name);
+            var note = NormalizeFreeText(request.Note);
 
-            // The note is optional: a blank one gets a generated default, so a token
-            // created without typing anything is still distinguishable in the list.
-            if (name.Length == 0)
-                name = DefaultTokenNote(request.ReadOnly, DateTime.UtcNow);
+            if (!ApiTokenNameRules.IsValidName(name, out var problem))
+                return Fail("invalid_name", $"The token name is not valid: {problem}.");
+
+            if (note.Length > ApiTokenNameRules.MaxNoteLength)
+                return Fail("invalid_request", $"The note must be at most {ApiTokenNameRules.MaxNoteLength} characters long.");
 
             var ownerId = CurrentUser.Id;
 
-            // Friendly pre-check only: the hard quota bound is enforced by the manager
-            // (its ApiTokens.MaxTokensPerUser) inside the same serialized create path,
-            // so a concurrent request cannot slip past the cap even when both pass here.
-            if (_tokens.CountQuotaEligibleTokens(ownerId) >= _config.MaxTokensPerUser)
-                return Fail("quota",
-                    $"The token limit is reached ({_config.MaxTokensPerUser}). Revoke an unused token to free a slot.");
+            // Friendly pre-checks only: the hard uniqueness and quota bounds are the
+            // manager's (its ApiTokens.MaxTokensPerUser, and the name rule) inside the
+            // same serialized create path, so two concurrent creates cannot both take
+            // one name or slip past the cap even when both pass here.
+            if (_tokens.HasLiveTokenNamed(ownerId, name))
+                return DuplicateName(name);
 
-            if (!_tokens.TryCreateToken(ownerId, name, request.ReadOnly, CurrentUser.Name,
+            if (IsAtQuota(ownerId))
+                return AtQuota();
+
+            if (!_tokens.TryCreateToken(ownerId, name, note, request.ReadOnly, CurrentUser.Name,
                     out var created, out var fullToken))
+            {
+                // The manager refused. Name the reason when a pre-check raced — the
+                // losing side of two concurrent creates must not be told to read the
+                // server log for a duplicate name or a full quota.
+                if (_tokens.HasLiveTokenNamed(ownerId, name))
+                    return DuplicateName(name);
+
+                if (IsAtQuota(ownerId))
+                    return AtQuota();
+
                 return Fail("create_failed",
                     "Token creation failed. Check the server log; nothing was saved.");
+            }
 
             return Success(new ProfileMutationResponse
             {
@@ -125,9 +129,12 @@ namespace HSMServer.Controllers
         }
 
 
+        // The edit surface of the model: the name and the read-only flag are fixed at
+        // creation (changing either is what revoke + create is for), so only the note
+        // is editable — a blank note clears it.
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public IActionResult RenameToken([FromBody] RenameTokenRequest request)
+        public IActionResult UpdateNote([FromBody] UpdateNoteRequest request)
         {
             if (!_config.Enabled)
                 return Disabled();
@@ -140,15 +147,13 @@ namespace HSMServer.Controllers
             if (!TryResolveOwnLiveToken(request.EntityId, out var failure, out _))
                 return failure;
 
-            var name = new string((request.Name ?? string.Empty)
-                .Select(c => char.IsControl(c) ? ' ' : c)
-                .ToArray())
-                .Trim();
-            if (name.Length is < 1 or > MaxNameLength)
-                return Fail("invalid_name", $"The token note must be 1-{MaxNameLength} characters long.");
+            var note = NormalizeFreeText(request.Note);
 
-            if (!_tokens.TryRenameToken(request.EntityId, name, CurrentUser.Name, out _))
-                return Fail("rename_failed", "Renaming failed. Check the server log.");
+            if (note.Length > ApiTokenNameRules.MaxNoteLength)
+                return Fail("invalid_request", $"The note must be at most {ApiTokenNameRules.MaxNoteLength} characters long.");
+
+            if (!_tokens.TryUpdateNote(request.EntityId, note, out _))
+                return Fail("note_failed", "Saving the note failed. Check the server log.");
 
             return Success(new ProfileMutationResponse { Ok = true });
         }
@@ -169,9 +174,9 @@ namespace HSMServer.Controllers
             if (!TryResolveOwnLiveToken(request.EntityId, out var failure, out _))
                 return failure;
 
-            // Rotation is a pure credential swap (#1384): the name and the read-only
-            // flag carry over inside the manager, and the one-time secret is handed
-            // out exactly once, here.
+            // Rotation is a pure credential swap (#1384): the name, the note and the
+            // read-only flag carry over inside the manager, and the one-time secret is
+            // handed out exactly once, here.
             if (!_tokens.TryRotateToken(request.EntityId, CurrentUser.Name, out _, out var fullToken))
                 return Fail("rotate_failed", "Rotation failed. Check the server log.");
 
@@ -238,10 +243,16 @@ namespace HSMServer.Controllers
             token.OwnerRevocationGenerationAtIssue == ownerGeneration;
 
 
-        private List<ProfileTokenViewModel> BuildTokenList(Guid ownerId)
+        private List<ProfileTokenViewModel> BuildTokenList(Guid ownerId, string ownerLogin)
         {
             var globalGeneration = _tokens.GlobalRevocationGeneration;
             var ownerGeneration = _tokens.GetOwnerRevocationGeneration(ownerId);
+
+            // The login segment exactly as the usage node spells it: the tooltip
+            // promises a path, and the node rewrites a login outside the path
+            // charset, so the raw login could send the operator to a node that
+            // does not exist.
+            var loginSegment = ApiTokenUsageNode.SanitizeLogin(ownerLogin);
 
             return _tokens.GetTokensByOwner(ownerId)
                 .OrderByDescending(t => t.CreatedAtUtc)
@@ -249,6 +260,8 @@ namespace HSMServer.Controllers
                 {
                     EntityId = t.EntityId,
                     Name = t.Name,
+                    Note = t.Note,
+                    MonitoringPath = $"{ApiTokenUsageNode.TokenUsageRoot}/{ApiTokenUsageNode.PerTokenSegment}/{loginSegment}/{t.Name}",
                     ReadOnly = t.ReadOnly,
                     Status = DescribeStatus(t, globalGeneration, ownerGeneration),
                     CreatedAtUnixMs = ToUnixMs(t.CreatedAtUtc),
@@ -296,6 +309,30 @@ namespace HSMServer.Controllers
             // Unix milliseconds — subtract the epoch offset before scaling.
             return (ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond;
         }
+
+
+        // The surface's mirror of the manager's Sanitize, control-character half: a
+        // control character becomes one space and the value is trimmed, so the rules
+        // here judge the same text the manager would store. Blank stays "" (null is
+        // the manager's single persisted shape for it).
+        private static string NormalizeFreeText(string value) =>
+            new string((value ?? string.Empty)
+                .Select(c => char.IsControl(c) ? ' ' : c)
+                .ToArray())
+            .Trim();
+
+        private bool IsAtQuota(Guid ownerId) =>
+            _tokens.CountQuotaEligibleTokens(ownerId) >= _config.MaxTokensPerUser;
+
+        // The name is unique among the owner's LIVE tokens, compared trimmed and
+        // case-insensitively (#2246): a revoked token's name is free again at once.
+        private static IActionResult DuplicateName(string name) =>
+            Fail("duplicate_name",
+                $"You already have an active token named \"{name}\". Revoke it first or choose another name.");
+
+        private IActionResult AtQuota() =>
+            Fail("quota",
+                $"The token limit is reached ({_config.MaxTokensPerUser}). Revoke an unused token to free a slot.");
 
 
         private static IActionResult Success(ProfileMutationResponse response) => new JsonResult(response);

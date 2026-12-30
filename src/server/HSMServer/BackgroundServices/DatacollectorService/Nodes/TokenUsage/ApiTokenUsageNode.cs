@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using HSMDataCollector.Core;
 using HSMDataCollector.Options;
@@ -9,19 +10,27 @@ namespace HSMServer.BackgroundServices;
 
 // The per-token node of the API-token usage monitoring (#1402): the request
 // rate and the bar-aggregated duration of management-API access
-// authenticated by ONE token, split REST (/api/v1) vs MCP (/mcp). Created
-// lazily by ApiTokenUsageSensors on the token's first use, and each
-// channel's sensor pair on THAT channel's first use — an unused token adds
-// no sensors, and a token that never touches /mcp grows no MCP sensors.
+// authenticated by ONE token SLOT — the owner's login plus the token's
+// permanent name (#2246, ADR-0028) — split REST (/api/v1) vs MCP (/mcp).
+// Created lazily by ApiTokenUsageSensors on the slot's first use, and each
+// channel's sensor pair on THAT channel's first use — an unused slot (or an
+// unused channel) adds no sensors.
 //
-// Keyed by <owner-login>/<entityId>, NEVER the token name or the TokenId in
-// the TREE (names collide; the TokenId is the authentication lookup key
-// that management responses never disclose — see ADR-0006). The TokenId is
-// kept in MEMORY only, as the liveness key for the eviction sweep. Logins
-// are immutable in the product (User.Name is init-only; the update path
-// never touches it), so the grouping segment is stable by construction.
-// The per-token subtrees sit under a dedicated "By owner" segment so no
-// login can ever collide with the aggregate Authentication failures sensor.
+// Keyed by <owner-login>/<token-name>, the path the tree shows. The name is
+// permanent and unique among the owner's live tokens, so a slot is one
+// subtree for every token that ever held the name: rotation keeps it, and a
+// revoked token's name taken by a new one continues in it. The TokenId is
+// never in the tree (the authentication lookup key management responses
+// never disclose — ADR-0006), and the EntityId left it with the GUID paths
+// it produced. The login is sanitized here, by the type that builds the
+// path: logins are immutable in the product (User.Name is init-only; the
+// update path never touches it), so the segment is stable by construction.
+// Two logins that sanitize to one segment share a slot — exactly as they
+// share a path — which is why the node remembers every owner that routed
+// to it: the sweep keeps the slot while ANY of them holds a live token
+// with the name. The per-slot subtrees sit under a dedicated "By owner"
+// segment so no login can ever collide with the aggregate Authentication
+// failures sensor.
 //
 // A sealed CLASS, not a record: it holds a lock and mutable sensor fields —
 // compiler-generated structural equality would be meaningless here.
@@ -35,7 +44,7 @@ internal sealed class ApiTokenUsageNode
     // like the sibling "Clients" node — this is the operator-facing tree.
     public const string TokenUsageRoot = "API tokens";
 
-    // Per-token subtrees live one level below the root, under a dedicated
+    // Per-slot subtrees live one level below the root, under a dedicated
     // segment: no login — however sanitized — can collide with the aggregate
     // sensor's name at the root level.
     public const string PerTokenSegment = "By owner";
@@ -70,42 +79,54 @@ internal sealed class ApiTokenUsageNode
     // hold is microseconds (#1403 review). The eviction's sensor stops stay
     // OUTSIDE the gate, deliberately: they are sync-over-async and can wait
     // for an in-flight scheduled run, and request threads must not be
-    // blocked by an eviction.
+    // blocked by an eviction. The revival's re-initialization is the one
+    // exception — see Revive.
     private readonly object _gate = new();
 
     private bool _disposed;
 
+    // The owners whose requests reached this slot — guarded by _gate like
+    // _disposed. The eviction predicate is asked per owner (a login segment
+    // does not map back to one owner: the sanitizer is lossy).
+    private readonly HashSet<Guid> _owners = [];
+
     // NOT nulled on disposal, deliberately: the sweep's anti-resurrection
-    // pass re-stops THESE instances (see StopSensors).
+    // pass re-stops THESE instances (see StopSensors), and a revival
+    // re-initializes them (see Revive).
     private IInstantValueSensor<double> _restRate;
     private IBarSensor<double> _restDuration;
     private IInstantValueSensor<double> _mcpRate;
     private IBarSensor<double> _mcpDuration;
 
 
-    public ApiTokenUsageNode(IDataCollector collector, string ownerLogin, Guid entityId)
+    public ApiTokenUsageNode(IDataCollector collector, string loginSegment, string tokenName)
     {
         _collector = collector;
 
-        var loginSegment = SanitizeLogin(ownerLogin);
-        _tokenKey = $"{loginSegment}/{entityId:D}";
+        TokenName = tokenName;
+        _tokenKey = $"{loginSegment}/{tokenName}";
         _prefix = $"{TokenUsageRoot}/{PerTokenSegment}/{_tokenKey}";
     }
 
 
-    // The log/display key (login/entityId) — carries no TokenId, so logs
-    // widen nothing.
+    // The log/display key (login/name) — carries no TokenId, so logs widen
+    // nothing.
     internal string TokenKey => _tokenKey;
+
+    // The name half of the slot, for the eviction sweep's liveness question.
+    internal string TokenName { get; }
 
 
     // False = the value was dropped (the node is evicted): the caller logs
-    // it once per token (invariant 8 — no silent loss).
-    public bool AddRestRequest(double durationMs)
+    // it once per slot (invariant 8 — no silent loss).
+    public bool AddRestRequest(Guid ownerUserId, double durationMs)
     {
         lock (_gate)
         {
             if (_disposed)
                 return false;
+
+            _owners.Add(ownerUserId);
 
             var rate = _restRate ??= CreateRateSensor(RestNode,
                 $"REST (/api/v1) requests authenticated by this token ({_tokenKey}).");
@@ -120,12 +141,14 @@ internal sealed class ApiTokenUsageNode
         return true;
     }
 
-    public bool AddMcpRequest(double durationMs)
+    public bool AddMcpRequest(Guid ownerUserId, double durationMs)
     {
         lock (_gate)
         {
             if (_disposed)
                 return false;
+
+            _owners.Add(ownerUserId);
 
             var rate = _mcpRate ??= CreateRateSensor(McpNode,
                 $"MCP (/mcp) requests authenticated by this token ({_tokenKey}).");
@@ -140,8 +163,18 @@ internal sealed class ApiTokenUsageNode
         return true;
     }
 
+    // A snapshot of the owners that routed here, for the eviction sweep.
+    internal Guid[] Owners
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _owners];
+        }
+    }
+
     // Terminal for Add* (see _gate), and the FIRST stop of the sensors —
-    // FLUSHING the partial bar (a token evicted seconds after serving
+    // FLUSHING the partial bar (a slot evicted seconds after serving
     // traffic keeps its last samples). Named Evict, not Dispose,
     // deliberately: the node is NOT IDisposable — it releases nothing
     // (references survive on purpose), and CLAUDE.md's disposal rule must
@@ -174,6 +207,43 @@ internal sealed class ApiTokenUsageNode
         StopSensor(restDuration, flush: true);
         StopSensor(mcpRate, flush: true);
         StopSensor(mcpDuration, flush: true);
+    }
+
+    // The inverse of Evict: makes the node receivable again and brings its
+    // stopped sensor instances back — the transition a collector RESTART
+    // performs on every registered sensor (InitAsync, then StartAsync): the
+    // send loop is re-scheduled on a new lifecycle epoch, the bar's
+    // "last bar taken" state clears and the sensor re-registers on the
+    // server. The collector never un-registers a path, so the stopped
+    // instances still occupy this slot's paths and a fresh Create* call
+    // would hand them back dead; re-initializing them is the only way the
+    // path carries values again. Both steps are idempotent on a LIVE
+    // instance (a second Start on a scheduled handle is a no-op), so a
+    // revival that races the collector's own re-initialization is harmless.
+    //
+    // Under _gate, unlike the eviction's stops: a caller that already found
+    // the node in the registry must not add between the flag reset and the
+    // sensors being live — it waits here instead and then lands on live
+    // sensors. The re-initialization is queue-and-schedule work with no
+    // wait, so the hold is short.
+    //
+    // Only the registry calls this, serialized with eviction on its
+    // lifecycle lock: re-initializing a node mid-eviction would leave the
+    // slot's sensors running under a terminal flag.
+    public void Revive()
+    {
+        lock (_gate)
+        {
+            if (!_disposed)
+                return;
+
+            _disposed = false;
+
+            Reinitialize(_restRate);
+            Reinitialize(_restDuration);
+            Reinitialize(_mcpRate);
+            Reinitialize(_mcpDuration);
+        }
     }
 
     // Unconditional re-stop of the sensor instances — the anti-resurrection
@@ -264,6 +334,28 @@ internal sealed class ApiTokenUsageNode
         }
 
         Logger.Warn("A token-usage sensor instance is neither ISensor nor IDisposable — eviction cannot stop it ({0})", sensor.GetType().Name);
+    }
+
+    // The collector-restart transition on one instance; see Revive. A
+    // concrete type that is not ISensor cannot be re-initialized: the node
+    // is receivable again but that sensor stays stopped, so the miss is
+    // logged (the doubles of the test suite carry ISensor like the real
+    // sensors).
+    private static void Reinitialize(object sensor)
+    {
+        // A never-used channel has no sensors — the next Add* on it creates
+        // a fresh instance.
+        if (sensor is null)
+            return;
+
+        if (sensor is HSMDataCollector.DefaultSensors.ISensor initializable)
+        {
+            initializable.InitAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+            initializable.StartAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+            return;
+        }
+
+        Logger.Warn("A token-usage sensor instance is not ISensor — revival cannot re-initialize it ({0})", sensor.GetType().Name);
     }
 
     private IInstantValueSensor<double> CreateRateSensor(string channelNode, string description) =>

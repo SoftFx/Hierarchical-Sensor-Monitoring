@@ -20,7 +20,7 @@
 
 <script>
     var createTokenUrl = "@Html.Raw(Url.Action(ViewConstants.CreateTokenAction, ViewConstants.ProfileController))";
-    var renameTokenUrl = "@Html.Raw(Url.Action(ViewConstants.RenameTokenAction, ViewConstants.ProfileController))";
+    var updateNoteUrl = "@Html.Raw(Url.Action(ViewConstants.UpdateNoteAction, ViewConstants.ProfileController))";
     var rotateTokenUrl = "@Html.Raw(Url.Action(ViewConstants.RotateTokenAction, ViewConstants.ProfileController))";
     var revokeTokenUrl = "@Html.Raw(Url.Action(ViewConstants.RevokeTokenAction, ViewConstants.ProfileController))";
     var tokensEnabled = @Json.Serialize(Model.TokensEnabled);
@@ -116,7 +116,7 @@
 
     <div class="token-list">
         <div class="list-header">
-            <div style="flex: 2;">Note</div>
+            <div style="flex: 2;">Token</div>
             <div style="flex: 1;">Access</div>
             <div style="flex: 1;">Created</div>
             <div style="flex: 1;">Last used</div>
@@ -131,11 +131,16 @@
                  data-entity-id="@token.EntityId"
                  data-status="@token.Status"
                  data-name="@token.Name"
+                 data-note="@(token.Note ?? string.Empty)"
                  data-readonly="@(token.ReadOnly ? "true" : "false")">
                 <div style="flex: 2; min-width: 0;">
-                    <div class="fw-medium text-truncate">@token.Name</div>
-                    <div class="text-secondary font-monospace text-truncate" style="font-size: 0.72rem;"
-                         title="Monitoring id — the token usage tree key: Self-monitoring (HSM Server Monitoring) → API tokens → By owner → this id (under your login)">@token.EntityId</div>
+                    @* The name is the token's identity in the list and in the usage tree;
+                       the EntityId stays in the DOM for the page's own mutation calls only. *@
+                    <div class="fw-medium text-truncate" title="Usage tree: @token.MonitoringPath">@token.Name</div>
+                    @if (!string.IsNullOrEmpty(token.Note))
+                    {
+                        <div class="text-secondary text-truncate" style="font-size: 0.8125rem;" title="@token.Note">@token.Note</div>
+                    }
                 </div>
                 <div style="flex: 1;">
                     <span class="access-badge @(token.ReadOnly ? "read-only" : "read-write")" title="@(token.ReadOnly ? "Read-only: every write operation is denied" : "Read and write, mirroring your rights")">@(token.ReadOnly ? "Read-only" : "Read / write")</span>
@@ -221,9 +226,14 @@
             </div>
             <div class="modal-body">
                 <div class="mb-3">
-                    <label class="form-label" for="tokenNameInput">Note <span class="text-secondary fw-normal">(optional)</span></label>
-                    <input type="text" class="form-control" id="tokenNameInput" maxlength="200" placeholder="e.g. Grafana dashboard reader">
-                    <div class="form-text">Left blank, a note with the access type and creation time is generated.</div>
+                    <label class="form-label" for="tokenNameInput">Name</label>
+                    <input type="text" class="form-control" id="tokenNameInput" maxlength="100" placeholder="e.g. ci runner">
+                    <div class="form-text">The name identifies the token here and in the monitoring tree (Self-monitoring → API tokens → By owner → you → the name) and cannot be changed later — to change it, revoke the token and create a new one. It must be unique among your active tokens, 1–100 characters, without "/" or a leading dot.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="tokenNoteInput">Note <span class="text-secondary fw-normal">(optional)</span></label>
+                    <input type="text" class="form-control" id="tokenNoteInput" maxlength="200" placeholder="e.g. Grafana dashboard reader">
+                    <div class="form-text">A free-text remark you can edit later.</div>
                 </div>
                 <div class="form-check mb-2">
                     <input type="checkbox" class="form-check-input" id="tokenReadOnlyInput">
@@ -248,9 +258,17 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
+                @* The name is permanent: shown read-only, so the operator sees which token
+                   the note belongs to and is not tempted to look for a way to change it. *@
                 <div class="mb-3">
-                    <label class="form-label" for="renameInput">Note</label>
+                    <label class="form-label">Name</label>
+                    <input type="text" class="form-control" id="renameTokenName" readonly>
+                    <div class="form-text">The name is permanent. To change it, revoke this token and create a new one.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="renameInput">Note <span class="text-secondary fw-normal">(optional)</span></label>
                     <input type="text" class="form-control" id="renameInput" maxlength="200">
+                    <div class="form-text">Leave blank to remove the note.</div>
                 </div>
                 <div class="alert alert-danger py-2 modal-error" id="renameModalError"></div>
             </div>
@@ -271,7 +289,7 @@
             </div>
             <div class="modal-body">
                 <p id="rotateText">Rotate this token?</p>
-                <p class="text-secondary">The current token is revoked immediately and a new secret is issued. The name and the read-only flag carry over; nothing else changes.</p>
+                <p class="text-secondary">The current token is revoked immediately and a new secret is issued. The name, the note and the read-only flag carry over; nothing else changes.</p>
                 <div class="alert alert-danger py-2 modal-error" id="rotateModalError"></div>
             </div>
             <div class="modal-footer">
@@ -382,6 +400,7 @@
 
     document.getElementById('createTokenButton')?.addEventListener('click', function () {
         document.getElementById('tokenNameInput').value = '';
+        document.getElementById('tokenNoteInput').value = '';
         document.getElementById('tokenReadOnlyInput').checked = false;
         showError('createModalError', null);
         showModal('createModal');
@@ -403,6 +422,7 @@
 
         postMutation(createTokenUrl, {
             name: document.getElementById('tokenNameInput').value.trim(),
+            note: document.getElementById('tokenNoteInput').value.trim(),
             readOnly: readOnly
         }).then(function (answer) {
             if (answer.ok) {
@@ -418,7 +438,8 @@
         button.addEventListener('click', function () {
             var row = button.closest('.token-row');
             renameEntityId = row.getAttribute('data-entity-id');
-            document.getElementById('renameInput').value = row.getAttribute('data-name') || '';
+            document.getElementById('renameTokenName').value = row.getAttribute('data-name') || '';
+            document.getElementById('renameInput').value = row.getAttribute('data-note') || '';
             showError('renameModalError', null);
             showModal('renameModal');
         });
@@ -427,9 +448,9 @@
     document.getElementById('renameConfirmButton').addEventListener('click', function () {
         showError('renameModalError', null);
 
-        postMutation(renameTokenUrl, {
+        postMutation(updateNoteUrl, {
             entityId: renameEntityId,
-            name: document.getElementById('renameInput').value.trim()
+            note: document.getElementById('renameInput').value.trim()
         }).then(function (answer) {
             if (answer.ok) {
                 hideModal('renameModal');

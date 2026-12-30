@@ -15,11 +15,11 @@ internal sealed class MonitoringGate(IOptionsMonitor<MonitoringOptions> options,
 {
     public bool Enabled => options.CurrentValue.IsMonitoringEnabled;
 
-    public void AddRestRequest(string ownerLogin, Guid entityId, double durationMs) =>
-        inner.AddRestRequest(ownerLogin, entityId, durationMs);
+    public void AddRestRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs) =>
+        inner.AddRestRequest(ownerLogin, ownerUserId, tokenName, durationMs);
 
-    public void AddMcpRequest(string ownerLogin, Guid entityId, double durationMs) =>
-        inner.AddMcpRequest(ownerLogin, entityId, durationMs);
+    public void AddMcpRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs) =>
+        inner.AddMcpRequest(ownerLogin, ownerUserId, tokenName, durationMs);
 
     public void AddAuthenticationFailure() => inner.AddAuthenticationFailure();
 }

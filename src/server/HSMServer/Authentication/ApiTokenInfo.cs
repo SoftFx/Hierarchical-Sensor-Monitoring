@@ -25,7 +25,12 @@ namespace HSMServer.Authentication
 
         public long OwnerRevocationGenerationAtIssue { get; init; }
 
+        // The permanent name (#2246): unique among the owner's live tokens, fixed at
+        // creation, carried by rotation — the usage tree is keyed by it.
         public string Name { get; init; }
+
+        // The optional editable note; what the profile's "Edit note" changes. Null = none.
+        public string Note { get; init; }
 
         // The token's power: full mirror of the owner's rights, minus every write
         // operation when true. Fixed at creation (#1384); rotation carries it as-is.
