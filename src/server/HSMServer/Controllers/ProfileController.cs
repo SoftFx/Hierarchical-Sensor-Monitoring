@@ -98,7 +98,7 @@ namespace HSMServer.Controllers
             // manager's (its ApiTokens.MaxTokensPerUser, and the name rule) inside the
             // same serialized create path, so two concurrent creates cannot both take
             // one name or slip past the cap even when both pass here.
-            if (_tokens.HasLiveTokenNamed(ownerId, name))
+            if (_tokens.HasLiveTokenNamed(ownerId, name, ApiTokenNameRules.NameComparison))
                 return DuplicateName(name);
 
             if (IsAtQuota(ownerId))
@@ -110,7 +110,7 @@ namespace HSMServer.Controllers
                 // The manager refused. Name the reason when a pre-check raced — the
                 // losing side of two concurrent creates must not be told to read the
                 // server log for a duplicate name or a full quota.
-                if (_tokens.HasLiveTokenNamed(ownerId, name))
+                if (_tokens.HasLiveTokenNamed(ownerId, name, ApiTokenNameRules.NameComparison))
                     return DuplicateName(name);
 
                 if (IsAtQuota(ownerId))
@@ -261,7 +261,7 @@ namespace HSMServer.Controllers
                     EntityId = t.EntityId,
                     Name = t.Name,
                     Note = t.Note,
-                    MonitoringPath = $"{ApiTokenUsageNode.TokenUsageRoot}/{ApiTokenUsageNode.PerTokenSegment}/{loginSegment}/{t.Name}",
+                    MonitoringPath = ApiTokenUsageNode.UsagePath(loginSegment, t.Name),
                     ReadOnly = t.ReadOnly,
                     Status = DescribeStatus(t, globalGeneration, ownerGeneration),
                     CreatedAtUnixMs = ToUnixMs(t.CreatedAtUtc),

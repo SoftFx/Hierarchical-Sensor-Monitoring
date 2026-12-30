@@ -236,7 +236,7 @@ namespace HSMServer.Authentication
                 // two concurrent creates cannot both pass a caller-side check and take
                 // one name. Only LIVE tokens hold their name — a revoked or
                 // generation-invalidated record frees it at once (#2246).
-                if (HasLiveTokenNamed(ownerUserId, sanitizedName))
+                if (HasLiveTokenNamed(ownerUserId, sanitizedName, ApiTokenNameRules.NameComparison))
                 {
                     _logger.LogWarning("API token creation refused: owner {OwnerUserId} already has a live token named {TokenName}",
                         ownerUserId, sanitizedName);
@@ -653,16 +653,21 @@ namespace HSMServer.Authentication
                 GlobalRevocationGeneration, GetOwnerRevocationGeneration(token.OwnerUserId));
         }
 
-        // The slot rule of token-usage monitoring (#2246, ADR-0028): the usage subtree
-        // keyed by (owner, name) lives exactly while the owner holds a LIVE token with
-        // that name. The owner's bucket is walked directly (no .Keys snapshot) and no
-        // ApiTokenInfo projection is built — the eviction sweep runs this over every
-        // monitored slot on every tick. Lock-free: readers may call it from request
-        // threads; the create path runs it under _stateLock as its hard uniqueness
-        // check, where it is exact rather than advisory.
-        public bool HasLiveTokenNamed(Guid ownerUserId, string name)
+        // The slot rule of token-usage monitoring and the create-time uniqueness rule
+        // in one walk (#2246, ADR-0028; the comparison is the caller's — see the
+        // interface). The owner's bucket is walked directly (no .Keys snapshot) and
+        // no ApiTokenInfo projection is built — the eviction sweep runs this over
+        // every monitored slot on every tick. Lock-free: readers may call it from
+        // request threads; the create path runs it under _stateLock as its hard
+        // uniqueness check, where it is exact rather than advisory.
+        public bool HasLiveTokenNamed(Guid ownerUserId, string name, StringComparison comparison)
         {
-            if (string.IsNullOrEmpty(name) || !_tokenIdsByOwner.TryGetValue(ownerUserId, out var tokenIds))
+            // The same gate as IsTokenLive: while the boot state is unproven the
+            // index answers "not live" for every token. The callers that act on the
+            // answer already refuse or abstain on this flag first (minting, the
+            // sweep); a caller that only asks must not be told otherwise.
+            if (!IsGenerationStateHealthy || string.IsNullOrEmpty(name) ||
+                !_tokenIdsByOwner.TryGetValue(ownerUserId, out var tokenIds))
                 return false;
 
             // One snapshot of both generations for the whole walk, so every token is
@@ -673,7 +678,7 @@ namespace HSMServer.Authentication
             foreach (var entry in tokenIds)
                 if (_tokensByTokenId.TryGetValue(entry.Key, out var token) &&
                     IsLive(token, globalGeneration, ownerGeneration) &&
-                    ApiTokenNameRules.SameName(token.Name, name))
+                    string.Equals(token.Name, name, comparison))
                     return true;
 
             return false;

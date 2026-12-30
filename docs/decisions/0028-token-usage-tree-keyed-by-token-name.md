@@ -13,7 +13,7 @@ ADR-0006 keyed a token's usage sensors by `<owner-login>/<token-EntityId>` becau
 ## Decision
 
 - Every API token has a **name**: required at creation, unique among the owner's live tokens (trimmed, case-insensitive), **permanent** — fixed like the read-only flag; changing it means revoke + create.
-- The usage sensors live under `API tokens/By owner/<owner-login>/<token name>/…`; the EntityId leaves the UI.
+- The usage sensors live under `API tokens/By owner/<owner-login>/<token name>/…`; the EntityId leaves the UI. The name must be placeable there — no `/`, `\` or leading dot: a name the server could not place would be a token whose usage is never recorded.
 - The former "note" becomes a separate optional editable field.
 - The usage node belongs to the slot `(owner, name)`: rotation keeps it; a name freed by revoke may be reused at once and revives the slot.
 - Existing tokens get `Token N` names at migration; their old note moves to the note field.
@@ -22,7 +22,7 @@ ADR-0006 keyed a token's usage sensors by `<owner-login>/<token-EntityId>` becau
 
 - ADR-0006's second reason (a rename orphans history) is removed by construction: there is no rename.
 - Rotation no longer orphans the usage subtree.
-- A reused name continues in the same subtree; the slot's history is shared by its incarnations.
+- A reused name continues in the same subtree, as spelled; the slot's history is shared by its incarnations. The model compares names case-insensitively, the tree keys a slot by its spelling: a name re-created in another case is a new subtree, and the old spelling's slot retires.
 - The name is disclosed to everyone who can read the self-monitoring product, like the owner login.
 - Pre-upgrade `<EntityId>` subtrees retire through SelfDestroy after the upgrade.
 - Slot revival is load-bearing: the collector never un-registers a stopped path.

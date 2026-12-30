@@ -427,21 +427,57 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
             manager.AdvanceOwnerRevocationGeneration(OwnerId);
             Assert.True(manager.TryCreateToken(OwnerId, "CI", null, readOnly: false, "u", out var third, out _));
 
-            Assert.True(manager.HasLiveTokenNamed(OwnerId, "ci"));
+            Assert.True(manager.HasLiveTokenNamed(OwnerId, "ci", ApiTokenNameRules.NameComparison));
             Assert.Equal(third.EntityId, manager.GetTokensByOwner(OwnerId).Single(t => t.Name == "CI" && t.RevokedAtUtc is null).EntityId);
 
             // The emergency revoke killed the second "ci": only the third is live.
             Assert.Equal(1, manager.CountQuotaEligibleTokens(OwnerId));
 
-            // The narrow slot rule the usage sweep asks: no live token, no live slot.
-            Assert.False(manager.HasLiveTokenNamed(OwnerId, "ci.deploy"));
-            Assert.False(manager.HasLiveTokenNamed(otherOwner, "deploy"));
-            Assert.False(manager.HasLiveTokenNamed(Guid.NewGuid(), "ci"));
+            // The same walk answers the tree, which compares spellings exactly:
+            // a slot lives only while a live token is SPELLED its name. The
+            // dead "ci" spellings keep no slot alive, and the slot "CI" is live.
+            Assert.True(manager.HasLiveTokenNamed(OwnerId, "CI", StringComparison.Ordinal));
+            Assert.False(manager.HasLiveTokenNamed(OwnerId, "ci", StringComparison.Ordinal));
+
+            // No live token, no live slot.
+            Assert.False(manager.HasLiveTokenNamed(OwnerId, "ci.deploy", ApiTokenNameRules.NameComparison));
+            Assert.False(manager.HasLiveTokenNamed(otherOwner, "deploy", ApiTokenNameRules.NameComparison));
+            Assert.False(manager.HasLiveTokenNamed(Guid.NewGuid(), "ci", ApiTokenNameRules.NameComparison));
+        }
+
+
+        // The contract says "healthy boot state", like IsTokenLive: while the
+        // state is unproven the index answers "not live" for every token, and a
+        // caller that only asks must not be told otherwise.
+        [Fact]
+        public void HasLiveTokenNamed_WhileGenerationStateIsUnhealthy_AnswersFalse()
+        {
+            using (var healthy = CreateManager())
+            {
+                healthy.Initialize().Wait();
+                healthy.TryCreateToken(OwnerId, "ci", null, readOnly: false, "u", out _, out _);
+            }
+
+            var failing = new HSMServer.Core.Tests.Infrastructure.FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false)
+            {
+                ShouldFailApiTokenOp = op => op == "GetGlobalRevocationGeneration",
+            };
+
+            using var unhealthy = new ApiTokenManager(failing, NullLogger<ApiTokenManager>.Instance);
+            unhealthy.Initialize().Wait();
+
+            Assert.False(unhealthy.IsGenerationStateHealthy);
+
+            // The row itself loaded and is unrevoked — only the boot state says no.
+            Assert.Null(Assert.Single(unhealthy.GetTokensByOwner(OwnerId)).RevokedAtUtc);
+
+            Assert.False(unhealthy.HasLiveTokenNamed(OwnerId, "ci", ApiTokenNameRules.NameComparison));
+            Assert.False(unhealthy.HasLiveTokenNamed(OwnerId, "ci", StringComparison.Ordinal));
         }
 
 
         // The name is a tree-path segment: beyond the length bound it must be
-        // path-safe. The manager is the hard gate, not only the controller.
+        // placeable there. The manager is the hard gate, not only the controller.
         [Fact]
         public void TryCreateToken_RejectsNamesThatAreNotPathSafe_OrOverLong()
         {
@@ -451,6 +487,7 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
             foreach (var (name, why) in new[]
                      {
                          ("ci/deploy", "a path separator would split the segment"),
+                         ("CORP\\svc-grafana", "the server refuses every value under a path containing a backslash"),
                          (".hidden", "a dot prefix draws a service node"),
                          (".", "the all-dot form"),
                          ("..", "the traversal-shaped form"),
@@ -1578,8 +1615,8 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
             Assert.Equal(names.Count, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
             Assert.Equal("Token 2", tokens.Single(t => t.EntityId == pending.EntityId).Name);
             Assert.Equal("ci", tokens.Single(t => t.EntityId == pending.EntityId).Note);
-            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 1"));
-            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 2"));
+            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 1", ApiTokenNameRules.NameComparison));
+            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 2", ApiTokenNameRules.NameComparison));
         }
 
 

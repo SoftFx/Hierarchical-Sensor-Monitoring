@@ -70,15 +70,23 @@ namespace HSMServer.Authentication
         // only sanctioned way to judge a record's liveness from its id.
         bool IsTokenLive(string tokenId);
 
-        // The slot rule of token-usage monitoring (#2246, ADR-0028): true when the owner
-        // has a LIVE token with that name — unrevoked, current global and owner
-        // generations, healthy boot state — compared trimmed and case-insensitive like
-        // the create-time uniqueness rule. A usage subtree keyed by the name lives
-        // exactly while this is true for some owner routing to it. Lock-free; the
-        // create path runs the same rule under the state lock. No ApiTokenInfo
+        // The slot rule of token-usage monitoring and the create-time uniqueness
+        // rule in one walk (#2246, ADR-0028): true when the owner has a LIVE token
+        // whose name equals `name` under `comparison` — unrevoked, current global
+        // and owner generations, healthy boot state (the IsTokenLive rule). Lock-free;
+        // the create path runs the same rule under the state lock. No ApiTokenInfo
         // projection is materialized (the sweep runs this over every monitored slot
         // on every tick).
-        bool HasLiveTokenNamed(Guid ownerUserId, string name);
+        //
+        // The comparison is the caller's, because the model and the tree compare
+        // names differently. ApiTokenNameRules.NameComparison (case-insensitive)
+        // for uniqueness: names that differ only in case are one name, so one of
+        // them is "taken". StringComparison.Ordinal for the usage tree: a slot is
+        // keyed by the spelling its path shows, so it lives only while a live token
+        // is spelled exactly that way — a name re-created in another case is
+        // another subtree, and the old spelling's slot must retire, not be kept
+        // alive by the new one.
+        bool HasLiveTokenNamed(Guid ownerUserId, string name, StringComparison comparison);
 
         // The narrow attribution projection for token-usage monitoring: resolves the
         // permanent NAME for a TokenId WITHOUT materializing the full ApiTokenInfo

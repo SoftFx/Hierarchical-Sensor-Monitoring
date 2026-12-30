@@ -105,7 +105,7 @@ internal sealed class ApiTokenUsageNode
 
         TokenName = tokenName;
         _tokenKey = $"{loginSegment}/{tokenName}";
-        _prefix = $"{TokenUsageRoot}/{PerTokenSegment}/{_tokenKey}";
+        _prefix = UsagePath(loginSegment, tokenName);
     }
 
 
@@ -115,6 +115,14 @@ internal sealed class ApiTokenUsageNode
 
     // The name half of the slot, for the eviction sweep's liveness question.
     internal string TokenName { get; }
+
+
+    // Where a token's usage lives in the tree: the folder the node builds its
+    // sensors under, spelled by the type that owns the path. The profile's
+    // tooltip promises the same location, and the rules test runs it through
+    // the server's own path check — one speller, so none of them can drift.
+    internal static string UsagePath(string loginSegment, string tokenName) =>
+        $"{TokenUsageRoot}/{PerTokenSegment}/{loginSegment}/{tokenName}";
 
 
     // False = the value was dropped (the node is evicted): the caller logs

@@ -187,13 +187,14 @@ namespace HSMServer.Core.Tests.Controllers
 
 
         // The name is required and must be a safe tree-path segment: blank,
-        // control-only, over-long, containing '/' or starting with a dot.
+        // control-only, over-long, containing '/', '\' or a tab, or starting with a dot.
         [Theory]
         [InlineData(null)]
         [InlineData("")]
         [InlineData("   ")]
         [InlineData("\u0001\u0002")]
         [InlineData("ci/deploy")]
+        [InlineData("CORP\\svc-grafana")]
         [InlineData(".hidden")]
         [InlineData(".")]
         [InlineData("..")]
@@ -242,18 +243,35 @@ namespace HSMServer.Core.Tests.Controllers
 
 
         // A name held by another LIVE token of the same owner is refused with its
-        // own code the page can word; the comparison is the manager's (trimmed,
-        // case-insensitive), reached through its narrow rule.
+        // own code the page can word; the surface asks with the model's comparison
+        // (names that differ only in case are one name), through the manager's
+        // narrow rule.
         [Fact]
         public void CreateToken_NameTakenByAnotherLiveToken_DeniedAsDuplicate()
         {
-            _tokens.Setup(t => t.HasLiveTokenNamed(OwnerId, "ci runner")).Returns(true);
+            _tokens.Setup(t => t.HasLiveTokenNamed(OwnerId, "ci runner", It.IsAny<StringComparison>())).Returns(true);
 
             var answer = Mutate(CreateController().CreateToken(BuildCreateRequest()));
 
             Assert.False(answer.Ok);
             Assert.Equal("duplicate_name", answer.Error);
             Assert.Contains("ci runner", answer.Message);
+            VerifyNoCreate();
+            _tokens.Verify(t => t.HasLiveTokenNamed(OwnerId, "ci runner", ApiTokenNameRules.NameComparison), Times.Once);
+        }
+
+        [Fact]
+        public void CreateToken_NameInAnotherCase_IsStillATakenName()
+        {
+            // "CI Runner" is "ci runner" to the model: the surface asks the
+            // manager with the model's comparison, so the answer is the
+            // duplicate one whatever the case the owner typed.
+            _tokens.Setup(t => t.HasLiveTokenNamed(OwnerId, "CI RUNNER", StringComparison.OrdinalIgnoreCase)).Returns(true);
+
+            var request = BuildCreateRequest();
+            request.Name = "CI RUNNER";
+
+            Assert.Equal("duplicate_name", Mutate(CreateController().CreateToken(request)).Error);
             VerifyNoCreate();
         }
 
@@ -265,7 +283,7 @@ namespace HSMServer.Core.Tests.Controllers
         [Fact]
         public void CreateToken_NameTakenBetweenPreCheckAndManager_StillAnsweredAsDuplicate()
         {
-            _tokens.SetupSequence(t => t.HasLiveTokenNamed(OwnerId, "ci runner"))
+            _tokens.SetupSequence(t => t.HasLiveTokenNamed(OwnerId, "ci runner", It.IsAny<StringComparison>()))
                 .Returns(false)
                 .Returns(true);
             SetupCreate((Guid _, string __, string ___, bool ____, string _____, out ApiTokenInfo info, out string token) =>

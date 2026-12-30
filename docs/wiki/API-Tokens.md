@@ -12,8 +12,9 @@ and shown once.
    **Note** if you like (optional, editable), and tick **Read-only** if nothing should change through it.
 3. Choose **Create**, then **Copy**. The token starts with `hsm_pat_v1_` and is never shown again.
 
-The name is 1–100 characters and may not contain `/` or start with a dot. To change a token's name or
-rights, revoke it and create a new one.
+The name is 1–100 characters and may not contain `/` or `\`, or start with a dot. Names that differ only in
+upper and lower case count as the same name. To change a token's name or rights, revoke it and create a new
+one.
 
 The dialog also shows how to use the token with the management API and with MCP.
 

@@ -341,6 +341,7 @@ namespace HSMServer.Core.Tests.BackgroundServices
         // dropped silently (the once-per-slot trace is the registry's).
         [Theory]
         [InlineData("ci/deploy")]
+        [InlineData("CORP\\svc-grafana")]
         [InlineData(".hidden")]
         [InlineData(".")]
         [InlineData("..")]
@@ -372,6 +373,36 @@ namespace HSMServer.Core.Tests.BackgroundServices
                 mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
             }
         }
+
+
+        // The model treats "CI" and "ci" as one name (one live token per name,
+        // whatever its case), but the tree keys by the spelling: the re-created
+        // name opens a subtree of its own — matching the token the tooltip
+        // names — and the sweep, asking the exact spelling, retires the old one
+        // instead of keeping it alive on the new token's behalf for ever.
+        [Fact]
+        public void RevokedCI_CreatedCi_OpensASiblingSubtree_AndTheOldSpellingRetires()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "CI", 1.0); // the old token, since revoked
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0); // the re-created one: another spelling, another slot
+
+            Assert.Equal(2, _created.Keys.Count(path => path.EndsWith("/REST/Request rate")));
+            Assert.Contains(_created.Keys, path => path.EndsWith("By owner/ops.user/CI/REST/Request rate"));
+            Assert.Contains(_created.Keys, path => path.EndsWith("By owner/ops.user/ci/REST/Request rate"));
+
+            // The sweep's predicate compares spellings exactly — the way
+            // TokenUsageLiveness asks (Ordinal).
+            sensors.EvictDeadTokens((owner, name) => owner == _owner && name == "ci");
+
+            RestRateOf("CI").Stoppable.Verify(s => s.StopAsync(), Times.Once);   // evicted: no live token is spelled "CI"
+            RestRateOf("ci").Stoppable.Verify(s => s.StopAsync(), Times.Never);  // live: the token spelled "ci" routes here
+        }
+
+
+        private SensorMocks RestRateOf(string spelling) =>
+            _created.Single(pair => pair.Key.EndsWith($"By owner/ops.user/{spelling}/REST/Request rate")).Value;
 
 
         // A REST-only slot evicts and re-sweeps cleanly: the MCP pair was
@@ -492,11 +523,34 @@ namespace HSMServer.Core.Tests.BackgroundServices
             var ownerId = Guid.NewGuid();
             var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
             tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
-            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(false);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name, It.IsAny<StringComparison>())).Returns(false);
             var users = new Mock<HSMServer.Authentication.IUserManager>();
             users.Setup(u => u[ownerId]).Returns(new HSMServer.Model.Authentication.User("ops.user"));
 
             Assert.False(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
+        }
+
+
+        // The sweep asks with the EXACT spelling. The model compares names
+        // case-insensitively — "CI" and "ci" are one name, so the re-created
+        // token was accepted — but the slot is keyed by the spelling its path
+        // shows. Asked the model's way, the old "CI" subtree would be kept
+        // alive by the new "ci" token for as long as it lives, posting zeros
+        // and never retiring.
+        [Fact]
+        public void TheSweepAsksWithTheExactSpelling_ACaseVariantDoesNotKeepTheOldSlotAlive()
+        {
+            var ownerId = Guid.NewGuid();
+            var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
+            tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, "CI", StringComparison.OrdinalIgnoreCase)).Returns(true);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, "CI", StringComparison.Ordinal)).Returns(false);
+            var users = new Mock<HSMServer.Authentication.IUserManager>();
+            users.Setup(u => u[ownerId]).Returns(new HSMServer.Model.Authentication.User("ops.user"));
+
+            Assert.False(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, "CI"));
+            tokens.Verify(t => t.HasLiveTokenNamed(ownerId, "CI", StringComparison.Ordinal), Times.Once);
+            tokens.Verify(t => t.HasLiveTokenNamed(ownerId, "CI", StringComparison.OrdinalIgnoreCase), Times.Never);
         }
 
 
@@ -512,12 +566,12 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
             var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
             tokens.Setup(t => t.IsGenerationStateHealthy).Returns(false);
-            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(false);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name, It.IsAny<StringComparison>())).Returns(false);
 
             var users = new Mock<HSMServer.Authentication.IUserManager>();
 
             Assert.True(TokenUsageLiveness.Compose(tokens.Object, users.Object)(ownerId, Name));
-            tokens.Verify(t => t.HasLiveTokenNamed(It.IsAny<Guid>(), It.IsAny<string>()), Times.Never);
+            tokens.Verify(t => t.HasLiveTokenNamed(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<StringComparison>()), Times.Never);
         }
 
 
@@ -525,7 +579,7 @@ namespace HSMServer.Core.Tests.BackgroundServices
         {
             var tokens = new Mock<HSMServer.Authentication.IApiTokenManager>();
             tokens.Setup(t => t.IsGenerationStateHealthy).Returns(true);
-            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name)).Returns(true);
+            tokens.Setup(t => t.HasLiveTokenNamed(ownerId, Name, It.IsAny<StringComparison>())).Returns(true);
             return tokens;
         }
     }
