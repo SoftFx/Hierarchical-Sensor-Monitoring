@@ -1,6 +1,6 @@
 # ADR-0006: Token usage sensors are keyed by owner login + token EntityId
 
-**Status:** Accepted
+**Status:** Superseded by ADR-0028
 **Date:** 2026-09-16
 **Supersedes:** —
 

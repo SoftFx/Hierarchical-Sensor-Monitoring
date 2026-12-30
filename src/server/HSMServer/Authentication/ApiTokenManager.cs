@@ -23,13 +23,12 @@ namespace HSMServer.Authentication
     //
     // Thread safety: the manager is a singleton reached from request threads. Every
     // lifecycle mutation and every generation advance runs its whole read -> persist ->
-    // publish sequence under _stateLock, so a rename/rotate derived from a
+    // publish sequence under _stateLock, so a note edit/rotate derived from a
     // pre-revocation snapshot can never durably overwrite a revocation. Readers take no
     // lock and walk lock-free snapshot-safe structures only.
     public sealed class ApiTokenManager : IApiTokenManager
     {
         private const int MaxInsertAttempts = 3;
-        private const int MaxNameLength = 256;
 
         // Revocation reasons and actor fields (createdBy/rotatedBy/revokedBy).
         private const int MaxFreeTextLength = 256;
@@ -179,23 +178,34 @@ namespace HSMServer.Authentication
         public long GetOwnerRevocationGeneration(Guid ownerUserId) => _ownerGenerations.GetValueOrDefault(ownerUserId);
 
 
-        public bool TryCreateToken(Guid ownerUserId, string name, bool readOnly, string createdBy,
+        public bool TryCreateToken(Guid ownerUserId, string name, string note, bool readOnly, string createdBy,
             out ApiTokenInfo entity, out string fullToken)
         {
             entity = null;
             fullToken = null;
 
-            var sanitizedName = Sanitize(name, MaxNameLength);
-
-            // Over-length name is rejected, not silently shortened — an
-            // operator's token must not be named something other than what they typed.
-            // (Actor fields and revocation reasons still truncate: a revocation must
-            // never be blocked by an over-long reason.)
-            if (name is not null && name.Trim().Length > MaxNameLength)
+            // Over-length input is rejected, not silently shortened — an operator's
+            // token must not be named (or annotated) something other than what they
+            // typed. (Actor fields and revocation reasons still truncate: a revocation
+            // must never be blocked by an over-long reason.)
+            if (name is not null && name.Trim().Length > ApiTokenNameRules.MaxNameLength)
+                return false;
+            if (note is not null && note.Trim().Length > ApiTokenNameRules.MaxNoteLength)
                 return false;
 
-            if (ownerUserId == Guid.Empty || string.IsNullOrEmpty(sanitizedName))
+            var sanitizedName = Sanitize(name, ApiTokenNameRules.MaxNameLength);
+            var sanitizedNote = Sanitize(note, ApiTokenNameRules.MaxNoteLength);
+
+            // The name is a tree-path segment and the uniqueness key of the usage
+            // subtree: the rule set is the hard gate here, not only the controller's.
+            if (ownerUserId == Guid.Empty)
                 return false;
+
+            if (!ApiTokenNameRules.IsValidName(sanitizedName, out var problem))
+            {
+                _logger.LogWarning("API token creation refused: the name breaks a rule ({Problem})", problem);
+                return false;
+            }
 
             var sanitizedCreatedBy = Sanitize(createdBy, MaxFreeTextLength);
 
@@ -222,6 +232,17 @@ namespace HSMServer.Authentication
                     return false;
                 }
 
+                // Hard name-uniqueness bound, on the same lock and for the same reason:
+                // two concurrent creates cannot both pass a caller-side check and take
+                // one name. Only LIVE tokens hold their name — a revoked or
+                // generation-invalidated record frees it at once (#2246).
+                if (HasLiveTokenNamed(ownerUserId, sanitizedName, ApiTokenNameRules.NameComparison))
+                {
+                    _logger.LogWarning("API token creation refused: owner {OwnerUserId} already has a live token named {TokenName}",
+                        ownerUserId, sanitizedName);
+                    return false;
+                }
+
                 // Both stamps are captured before the retry loop and inside a try: an
                 // unreadable generation row must fail the Try* contract with false, not
                 // escape as an exception from the middle of candidate construction.
@@ -231,6 +252,10 @@ namespace HSMServer.Authentication
                 for (var attempt = 1; attempt <= MaxInsertAttempts; attempt++)
                 {
                     var material = ApiTokenMaterial.Generate();
+
+                    // One clock for the row's creation and its naming: they are the
+                    // same event.
+                    var now = DateTime.UtcNow.Ticks;
 
                     var candidate = new ApiTokenEntity
                     {
@@ -243,12 +268,14 @@ namespace HSMServer.Authentication
                         GlobalRevocationGenerationAtIssue = globalGenerationAtIssue,
                         OwnerRevocationGenerationAtIssue = ownerGenerationAtIssue,
                         Name = sanitizedName,
+                        NamedAtUtc = now,
+                        Description = sanitizedNote,
                         ReadOnly = readOnly,
                         // The dormant grant list is always written EMPTY (#1384): a
                         // default ImmutableArray is not serializable and a non-empty
                         // one would fail closed at the next load anyway.
                         Grants = [],
-                        CreatedAtUtc = DateTime.UtcNow.Ticks,
+                        CreatedAtUtc = now,
                         CreatedBy = sanitizedCreatedBy,
                     };
 
@@ -283,23 +310,24 @@ namespace HSMServer.Authentication
         }
 
 
-        public bool TryRenameToken(Guid entityId, string newName, string renamedBy, out ApiTokenInfo entity)
+        public bool TryUpdateNote(Guid entityId, string note, out ApiTokenInfo entity)
         {
             entity = null;
 
-            var sanitizedName = Sanitize(newName, MaxNameLength);
-
-            // Over-length name is rejected, not silently shortened — the caller learns
-            // the name it typed is not storable instead of getting a different token.
-            if (newName is not null && newName.Trim().Length > MaxNameLength)
+            // Over-length note is rejected, not silently shortened — the owner learns
+            // the text they typed is not storable instead of getting a different note.
+            if (note is not null && note.Trim().Length > ApiTokenNameRules.MaxNoteLength)
                 return false;
+
+            // Blank or control-only input sanitizes to null: the note is cleared.
+            var sanitizedNote = Sanitize(note, ApiTokenNameRules.MaxNoteLength);
 
             lock (_stateLock)
             {
                 if (!TryGetTrackedToken(entityId, out var current))
                     return false;
 
-                // A revoked token is terminal; "rename succeeded" on a dead record would be
+                // A revoked token is terminal; "edit succeeded" on a dead record would be
                 // a misleading result for the management layer.
                 if (current.RevokedAtUtc is not null)
                     return false;
@@ -313,21 +341,16 @@ namespace HSMServer.Authentication
                 if (!IsIssuedAtCurrentGenerations(current, globalGeneration, ownerGeneration))
                     return false;
 
-                if (string.IsNullOrEmpty(sanitizedName))
-                    return false;
-
-                // A no-op rename succeeds without a durable write — nothing changed, so
+                // A no-op edit succeeds without a durable write — nothing changed, so
                 // there is nothing to persist.
-                if (sanitizedName == current.Name)
+                if (sanitizedNote == current.Description)
                 {
                     entity = ToInfo(current);
 
                     return true;
                 }
 
-                var renamed = current with { Name = sanitizedName };
-
-                return TryPersistAndPublish(renamed, out entity);
+                return TryPersistAndPublish(current with { Description = sanitizedNote }, out entity);
             }
         }
 
@@ -390,7 +413,14 @@ namespace HSMServer.Authentication
                         OwnerUserId = current.OwnerUserId,
                         GlobalRevocationGenerationAtIssue = globalGenerationAtIssue,
                         OwnerRevocationGenerationAtIssue = ownerGenerationAtIssue,
+                        // The permanent name and the note ride over unchanged — the
+                        // usage subtree is keyed by the name, so the replacement keeps
+                        // the node and its history (#2246). The name marker rides with
+                        // the name: a source whose boot migration write failed is
+                        // re-migrated at the next boot as this row.
                         Name = current.Name,
+                        NamedAtUtc = current.NamedAtUtc,
+                        Description = current.Description,
                         // The power profile survives rotation unchanged: rotation is a pure
                         // credential swap, and changing a token's power is what
                         // revoke + create is for (#1384).
@@ -623,44 +653,50 @@ namespace HSMServer.Authentication
                 GlobalRevocationGeneration, GetOwnerRevocationGeneration(token.OwnerUserId));
         }
 
-        public bool IsTokenLiveByEntityId(Guid entityId) =>
-            TryGetLiveOwner(entityId, out _);
-
-        // The IsTokenLiveByEntityId rule PLUS the owner id, resolved in ONE index
-        // walk without materializing the ApiTokenInfo projection: the eviction
-        // sweep runs this over every monitored token on every tick, and composing
-        // IsTokenLiveByEntityId + GetTokenByEntityId would walk the index twice and
-        // rebuild the full projection each time (#1403 review; same narrowness rule
-        // as TryGetEntityId).
-        public bool TryGetLiveOwner(Guid entityId, out Guid ownerUserId)
+        // The slot rule of token-usage monitoring and the create-time uniqueness rule
+        // in one walk (#2246, ADR-0028; the comparison is the caller's — see the
+        // interface). The owner's bucket is walked directly (no .Keys snapshot) and
+        // no ApiTokenInfo projection is built — the eviction sweep runs this over
+        // every monitored slot on every tick. Lock-free: readers may call it from
+        // request threads; the create path runs it under _stateLock as its hard
+        // uniqueness check, where it is exact rather than advisory. A row still
+        // awaiting its boot migration (its write failed) counts under the text
+        // the profile list shows for it: the list and uniqueness agree, and the
+        // next boot turns that text into the note and frees the name (#2247
+        // review).
+        public bool HasLiveTokenNamed(Guid ownerUserId, string name, StringComparison comparison)
         {
-            ownerUserId = Guid.Empty;
-
-            var token = GetEntityByEntityId(entityId);
-
-            if (token is null)
+            // The same gate as IsTokenLive: while the boot state is unproven the
+            // index answers "not live" for every token. The callers that act on the
+            // answer already refuse or abstain on this flag first (minting, the
+            // sweep); a caller that only asks must not be told otherwise.
+            if (!IsGenerationStateHealthy || string.IsNullOrEmpty(name) ||
+                !_tokenIdsByOwner.TryGetValue(ownerUserId, out var tokenIds))
                 return false;
 
-            // Same predicate family as IsTokenLive: boot health gates everything,
-            // and the record must be live against a single snapshot of both
-            // generations.
-            if (!IsGenerationStateHealthy || !IsLive(token,
-                GlobalRevocationGeneration, GetOwnerRevocationGeneration(token.OwnerUserId)))
-                return false;
+            // One snapshot of both generations for the whole walk, so every token is
+            // judged against the same pair of values.
+            var globalGeneration = GlobalRevocationGeneration;
+            var ownerGeneration = GetOwnerRevocationGeneration(ownerUserId);
 
-            ownerUserId = token.OwnerUserId;
-            return true;
+            foreach (var entry in tokenIds)
+                if (_tokensByTokenId.TryGetValue(entry.Key, out var token) &&
+                    IsLive(token, globalGeneration, ownerGeneration) &&
+                    string.Equals(token.Name, name, comparison))
+                    return true;
+
+            return false;
         }
 
-        public bool TryGetEntityId(string tokenId, out Guid entityId)
+        public bool TryGetTokenName(string tokenId, out string name)
         {
             if (GetEntity(tokenId) is { } token)
             {
-                entityId = token.EntityId;
+                name = token.Name;
                 return true;
             }
 
-            entityId = Guid.Empty;
+            name = null;
             return false;
         }
 
@@ -846,8 +882,8 @@ namespace HSMServer.Authentication
 
         // The one liveness rule, shared by authentication and quota counting (callers
         // snapshot the generations once and pass them in): unrevoked and issued
-        // at exactly the current generations. TryRenameToken/TryRevokeToken deliberately
-        // do NOT gate on IsGenerationStateHealthy the way create/rotate do: a rename
+        // at exactly the current generations. TryUpdateNote/TryRevokeToken deliberately
+        // do NOT gate on IsGenerationStateHealthy the way create/rotate do: a note edit
         // persisted onto an already-dead row grants nothing, and revoking must work
         // whenever the record is VISIBLE in the index. It is reachable per token only
         // then: after a failed boot scan the index is empty, every per-token revoke
@@ -960,9 +996,137 @@ namespace HSMServer.Authentication
 
                     Publish(candidate);
                 }
+
+                MigratePreNameRows();
             }
 
             return true;
+        }
+
+        // Boot migration of the named model (#2246, ADR-0028). A row without the name
+        // marker (NamedAtUtc null) is in the pre-name shape: its Name is the user's
+        // free-text note and its Description is empty — unless the row has been through
+        // the named model before and carries a note (see the loop: it is never
+        // overwritten). The note moves to Description and the row is named "Token N",
+        // N = 1.. per owner by creation order (ties by entity id)
+        // over ALL the owner's rows — live and dead, migrated or not. Every row holds
+        // a position, so the first migration of an owner numbers the rows the way a
+        // later retry sees them too; nothing is ever renumbered — a migrated row
+        // carries the marker and is never rewritten, so retention purging an older
+        // row changes no existing name.
+        //
+        // The number is the position when nothing is in the way, and the first free
+        // number from it otherwise: a generated name never collides with a name the
+        // owner's rows already hold. That can happen on a retry — a row whose write
+        // failed while an older row was since purged (positions moved), or a token
+        // typed as "Token N" in the meantime — and uniqueness is an invariant the
+        // create path enforces, not something the migration may quietly break.
+        //
+        // Persist-first like every mutation: a failed write leaves the row in its
+        // pre-name shape both durably and in the index (it keeps authenticating — the
+        // name is not a security field — and the usage registry refuses its
+        // not-path-safe text as a tree segment until the next boot migrates it).
+        //
+        // Callers hold _stateLock: the rows are the freshly published index entries,
+        // and no lifecycle mutation can interleave with the rewrite.
+        private void MigratePreNameRows()
+        {
+            var hasPending = false;
+
+            foreach (var entry in _tokensByTokenId)
+                if (entry.Value.NamedAtUtc is null)
+                {
+                    hasPending = true;
+                    break;
+                }
+
+            // Every boot after the first takes this exit: nothing to order, nothing written.
+            if (!hasPending)
+                return;
+
+            var namedAt = DateTime.UtcNow.Ticks;
+            var migrated = 0;
+            var failed = 0;
+
+            foreach (var ownerGroup in _tokensByTokenId.GroupBy(entry => entry.Value.OwnerUserId).OrderBy(group => group.Key))
+            {
+                var rows = ownerGroup.Select(entry => entry.Value)
+                    .OrderBy(token => token.CreatedAtUtc).ThenBy(token => token.EntityId)
+                    .ToList();
+
+                // The names already held by the owner's named rows; the ones this pass
+                // generates join it.
+                var taken = new HashSet<string>(
+                    rows.Where(row => row.NamedAtUtc is not null).Select(row => row.Name),
+                    StringComparer.OrdinalIgnoreCase);
+
+                var number = 0;
+
+                foreach (var row in rows)
+                {
+                    // Every row of the owner holds a position, so the numbering of the
+                    // rows still to migrate does not move when others succeed or fail.
+                    number++;
+
+                    if (row.NamedAtUtc is not null)
+                        continue;
+
+                    // The search for a free number walks its own counter: skipping
+                    // the names the owner already holds must not shift the rows
+                    // after the one that searched — each starts from its own position.
+                    var candidate = number;
+                    var name = $"Token {candidate}";
+
+                    while (!taken.Add(name))
+                        name = $"Token {++candidate}";
+
+                    try
+                    {
+                        // A note already on the row is never overwritten. A pre-name row's
+                        // Description is empty unless the row has been through the named
+                        // model before: a note the owner saved while a failed write left
+                        // the row unmigrated, or one kept through a rollback to a server
+                        // that drops the marker from every row it rewrites. The note stays
+                        // then, and the row's text is not carried into it — with a trace,
+                        // for that text may be the owner's (#2247 review).
+                        //
+                        // Otherwise the old name is the note exactly as stored, never cut
+                        // to the note bound: the profile controller — the only surface that
+                        // ever wrote it — capped it at the same 200.
+                        var keepsNote = !string.IsNullOrWhiteSpace(row.Description);
+
+                        if (keepsNote)
+                            _logger.LogWarning("API token name migration: entity {EntityId} already carries a note, which is kept; the row's text '{Text}' is not carried into it",
+                                row.EntityId, row.Name);
+
+                        var named = row with
+                        {
+                            Description = keepsNote ? row.Description : row.Name,
+                            Name = name,
+                            NamedAtUtc = namedAt,
+                        };
+
+                        _databaseCore.PutApiToken(named);
+                        Publish(named);
+
+                        migrated++;
+                    }
+                    catch (Exception e)
+                    {
+                        // The number stays taken: a sibling further down must not be
+                        // given the name this row will take when its retry succeeds.
+                        failed++;
+
+                        _logger.LogError(e, "API token name migration failed for entity {EntityId}; the row keeps its pre-name shape and is retried at the next boot",
+                            row.EntityId);
+                    }
+                }
+            }
+
+            if (failed == 0)
+                _logger.LogInformation("API token name migration: {Migrated} rows named", migrated);
+            else
+                _logger.LogWarning("API token name migration: {Migrated} rows named, {Failed} failed", migrated, failed);
         }
 
         private bool LoadGenerations()
@@ -1051,6 +1215,7 @@ namespace HSMServer.Authentication
                     GlobalRevocationGenerationAtIssue = entity.GlobalRevocationGenerationAtIssue,
                     OwnerRevocationGenerationAtIssue = entity.OwnerRevocationGenerationAtIssue,
                     Name = entity.Name,
+                    Note = entity.Description,
                     ReadOnly = entity.ReadOnly,
                     CreatedAtUtc = entity.CreatedAtUtc,
                     CreatedBy = entity.CreatedBy,

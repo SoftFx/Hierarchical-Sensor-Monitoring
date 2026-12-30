@@ -101,6 +101,11 @@ namespace HSMServer.Core.Tests.Infrastructure
         // durable nor live state.
         internal Func<string, bool> ShouldFailApiTokenOp { get; set; }
 
+        // Optional injection point keyed by the ROW being written through PutApiToken —
+        // for a pass that rewrites many rows and must leave a failed one untouched (the
+        // boot migration of pre-name token rows).
+        internal Func<ApiTokenEntity, bool> ShouldFailApiTokenPut { get; set; }
+
         // Optional blocking hook (operation name keyed), invoked on the calling thread
         // before the inner call — used to stall the security-event writer so a test can
         // fill the sink's bounded queue deterministically.
@@ -124,7 +129,7 @@ namespace HSMServer.Core.Tests.Infrastructure
 
         public void PutApiToken(ApiTokenEntity entity)
         {
-            if (ShouldFailApiTokenOp?.Invoke(nameof(PutApiToken)) == true)
+            if (ShouldFailApiTokenOp?.Invoke(nameof(PutApiToken)) == true || ShouldFailApiTokenPut?.Invoke(entity) == true)
                 throw new InvalidOperationException("Simulated DB failure for API token update");
 
             _inner.PutApiToken(entity);

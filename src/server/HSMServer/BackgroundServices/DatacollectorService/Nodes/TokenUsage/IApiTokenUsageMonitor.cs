@@ -6,16 +6,20 @@ namespace HSMServer.BackgroundServices;
 // registry behind it lives inside DataCollectorWrapper, and the measurement
 // middleware consumes it through the gate half below (the only half DI
 // publishes), which keeps the middleware unit-testable against a mock
-// instead of a booted collector. The entityId is a Guid end-to-end (no
-// string round-trip to parse on the request path) and is the ONLY token
-// identifier on the surface — the public lifecycle identity; the TokenId
-// (the authentication lookup key) never crosses it (ADR-0006: the sweep
-// resolves liveness by EntityId through IApiTokenManager).
+// instead of a booted collector.
+//
+// A request is attributed to its SLOT (#2246, ADR-0028): the owner's login
+// (the grouping segment) and the token's permanent NAME. The name is the
+// tree key; the owner id rides along only so the eviction sweep can ask
+// whether a live token of that owner still holds the name. Neither the
+// TokenId (the authentication lookup key) nor the EntityId crosses this
+// surface: the first never does, the second left the tree with the GUID
+// paths it produced.
 public interface IApiTokenUsageMonitor
 {
-    void AddRestRequest(string ownerLogin, Guid entityId, double durationMs);
+    void AddRestRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs);
 
-    void AddMcpRequest(string ownerLogin, Guid entityId, double durationMs);
+    void AddMcpRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs);
 
     void AddAuthenticationFailure();
 }

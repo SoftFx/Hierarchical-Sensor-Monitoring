@@ -32,14 +32,30 @@ namespace HSMDatabase.AccessManager.DatabaseEntities
 
         public long OwnerRevocationGenerationAtIssue { get; init; }
 
+        // The token's permanent name (#2246): required at creation, unique among the
+        // owner's live tokens, never changed — the usage tree is keyed by it. Rotated
+        // over as-is. Before the named model this field held the user's free-text note;
+        // the boot migration moves that text to Description and names the row "Token N".
         public string Name { get; init; }
 
-        // Dormant fields of the pre-#1384 fine-granted model, kept in the serialization
+        // When the permanent name was given: at creation, at rotation (carried with the
+        // name) or by the boot migration of a pre-name row. Null marks a row whose Name
+        // is still the pre-name note — the migration persists-first and retries such a
+        // row at the next boot. Deliberately a new property and not an EntityVersion
+        // bump: an older server skips higher-version rows, so a rollback would kill
+        // every token.
+        public long? NamedAtUtc { get; init; }
+
+        // The optional, editable note (#2246), stored in the field the pre-#1384
+        // fine-grained model used for a description. The loader never rejected a value
+        // here, so the old server reads named rows and shows their note as the name.
+        public string Description { get; init; }
+
+        // Dormant fields of the pre-#1384 fine-grained model, kept in the serialization
         // shape but always written empty: a record loaded with a non-empty Grants list or
         // a set ExpiresAtUtc is a pre-simplification row and fails closed at load
-        // (ApiTokenManager.LoadTokens). Description and the restriction stamps were part
-        // of the same surface and stay empty too.
-        public string Description { get; init; }
+        // (ApiTokenManager.LoadTokens). The restriction stamps were part of the same
+        // surface and stay empty too.
 
         public ImmutableArray<ApiTokenGrantEntity> Grants { get; init; }
 

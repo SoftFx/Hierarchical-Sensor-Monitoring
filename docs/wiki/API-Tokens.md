@@ -7,9 +7,14 @@ and shown once.
 ## Create a token
 
 1. Open the menu under your user name and choose **Personal tokens**.
-2. Choose **Create token**. Give it a **Note** that says what it is for (optional), and tick
-   **Read-only** if nothing should change through it.
+2. Choose **Create token**. Give it a **Name** — it identifies the token in your list and in the
+   monitoring tree, must be unique among your active tokens, and cannot be changed later. Add a
+   **Note** if you like (optional, editable), and tick **Read-only** if nothing should change through it.
 3. Choose **Create**, then **Copy**. The token starts with `hsm_pat_v1_` and is never shown again.
+
+The name is 1–100 characters and may not contain `/` or `\`, or start with a dot. Names that differ only in
+upper and lower case count as the same name. To change a token's name or rights, revoke it and create a new
+one.
 
 The dialog also shows how to use the token with the management API and with MCP.
 
@@ -70,23 +75,32 @@ user's token, not an administrator's.
 
 ## Manage your tokens
 
-On **Personal tokens**, each token shows its note, access, creation time, last use and status.
+On **Personal tokens**, each token shows its name (with the note under it, when there is one), access,
+creation time, last use and status. Hold the pointer over the name to see where the token's usage is
+counted in the monitoring tree.
 
 | Action | What it does |
 |---|---|
-| **Edit note** | Renames the token. |
-| **Rotate** | Replaces the secret; the token keeps its note and rights. Update every client with the new value. |
-| **Revoke** | Stops the token at once. |
+| **Edit note** | Changes the note. The name stays as it is. |
+| **Rotate** | Replaces the secret; the token keeps its name, note and rights. Update every client with the new value. |
+| **Revoke** | Stops the token at once. Its name is free again and can be used for a new token. |
 
 Tokens never expire. A user may hold 10 live tokens; the limit is a
 [server setting](Reference-Server-Settings).
 
+Tokens that existed before names were introduced are called **Token 1**, **Token 2**, … per user, in
+the order they were created; what used to be their note is now their note. A name cannot be changed:
+when a token needs a better one, revoke it and create a new token.
+
 ## Administrators
 
 - **Configuration → Users**, **Revoke API tokens** on a user's row stops all tokens of that user.
-- `ApiTokens.Disabled` in the server settings stops creating, renaming and rotating tokens on the
-  whole server; revoking still works.
-- Token use is counted in the product **HSM Server Monitoring**, under **API tokens**.
+- `ApiTokens.Disabled` in the server settings stops creating, editing notes and rotating tokens on
+  the whole server; revoking still works.
+- Token use is counted in the product **HSM Server Monitoring**, under **API tokens → By owner →
+  <login> → <token name>**. A login with characters the tree cannot show as they are is spelled with
+  them replaced and a short tag after it; hold the pointer over the token's name to see the exact
+  path. Everyone who can read that product sees the logins and the token names.
 
 ## See also
 

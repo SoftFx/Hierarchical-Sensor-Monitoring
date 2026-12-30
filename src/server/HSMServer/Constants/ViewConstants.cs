@@ -31,7 +31,7 @@
         public const string IndexAction = "Index";
 
         public const string CreateTokenAction = "CreateToken";
-        public const string RenameTokenAction = "RenameToken";
+        public const string UpdateNoteAction = "UpdateNote";
         public const string RotateTokenAction = "RotateToken";
         public const string RevokeTokenAction = "RevokeToken";
 

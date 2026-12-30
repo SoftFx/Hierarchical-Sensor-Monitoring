@@ -20,7 +20,7 @@ Use ADRs for durable decisions that future maintainers will ask about.
 | 0003 | Accepted | [HsmApiToken is an isolated, non-default scheme behind a fail-closed /api/v1 area](0003-hsm-api-token-scheme-isolation.md) | 2026-09-01 |
 | 0004 | Superseded by ADR-0005 | [No-expiration API tokens are the issuance default](0004-no-expiration-tokens-default.md) | 2026-09-09 |
 | 0005 | Accepted | [An API token is an eternal owner mirror with a read-only flag](0005-api-token-owner-mirror.md) | 2026-09-10 |
-| 0006 | Accepted | [Token usage sensors are keyed by owner login + token EntityId](0006-token-usage-sensors-keyed-by-owner-and-entityid.md) | 2026-09-16 |
+| 0006 | Superseded by ADR-0028 | [Token usage sensors are keyed by owner login + token EntityId](0006-token-usage-sensors-keyed-by-owner-and-entityid.md) | 2026-09-16 |
 | 0007 | Accepted | [Distribute Caddy with DNS challenge modules as a pinned image](0007-bundled-dns-caddy-image.md) | 2026-09-24 |
 | 0008 | Superseded by ADR-0015 | [VictoriaLogs for HSM server log storage in the docker-compose deployment](0008-victorialogs-log-storage.md) | 2026-09-28 |
 | 0009 | Accepted | [Bar StdDev is sent by the native collector only (exception to rules #9/#10)](0009-bar-stddev-native-only.md) | 2026-10-07 |
@@ -41,4 +41,5 @@ Use ADRs for durable decisions that future maintainers will ask about.
 | 0024 | Accepted | [A LevelDB database refuses writes after a failed write until its write-ahead log is rolled](0024-leveldb-refuses-writes-after-a-failed-write.md) | 2026-11-28 |
 | 0025 | Accepted | [The web principal is the stored user object — resolve by shape, never off Identity.Name](0025-web-principal-is-the-stored-user-resolve-by-shape.md) | 2026-12-03 |
 | 0027 | Accepted | [The column coders and the table batch codec come from the ColPack package](0027-column-codec-from-the-colpack-package.md) | 2026-12-05 |
+| 0028 | Accepted | [The token usage tree is keyed by owner login + token name; the name is permanent and unique per owner](0028-token-usage-tree-keyed-by-token-name.md) | 2026-12-30 |
 | _template | Template | [ADR template](_TEMPLATE.md) | — |

@@ -14,24 +14,25 @@ using Xunit;
 namespace HSMServer.Core.Tests.Middleware
 {
     // The measurement half of the API-token usage monitoring (#1402):
-    // attribution of /api/v1 + /mcp requests to the authenticating token
-    // (owner login + EntityId, never the TokenId or the name), the REST/MCP
-    // split, the 401-only auth-failure aggregate, and the never-break rule
-    // for the measured request. The sensors surface is mocked via
-    // IApiTokenUsageGate — the registry itself lives inside the booted
-    // collector and is exercised by the E2E surface.
+    // attribution of /api/v1 + /mcp requests to the authenticating token's
+    // slot — the owner's login and id plus the token's permanent name
+    // (#2246), never the TokenId — the REST/MCP split, the 401-only
+    // auth-failure aggregate, and the never-break rule for the measured
+    // request. The sensors surface is mocked via IApiTokenUsageGate — the
+    // registry itself lives inside the booted collector and is exercised by
+    // the E2E surface.
     public class ApiTokenUsageMiddlewareTests
     {
         private const string TokenId = "AAAAAAAAAAAAAAAAAAAAAA";
 
-        private delegate void TryGetEntityIdCallback(string tokenId, out Guid entityId);
+        private delegate void TryGetTokenNameCallback(string tokenId, out string name);
 
         private readonly Mock<IApiTokenUsageGate> _monitor = new();
         private readonly Mock<IApiTokenManager> _tokens = new();
         private readonly Mock<IUserManager> _users = new();
 
         private readonly Guid _ownerId = Guid.NewGuid();
-        private readonly Guid _entityId = Guid.NewGuid();
+        private readonly string _tokenName = "ci";
         private readonly string _login = "ops.user";
 
 
@@ -39,8 +40,8 @@ namespace HSMServer.Core.Tests.Middleware
         {
             _monitor.Setup(m => m.Enabled).Returns(true);
 
-            _tokens.Setup(t => t.TryGetEntityId(TokenId, out It.Ref<Guid>.IsAny))
-                .Callback(new TryGetEntityIdCallback((string _, out Guid id) => id = _entityId))
+            _tokens.Setup(t => t.TryGetTokenName(TokenId, out It.Ref<string>.IsAny))
+                .Callback(new TryGetTokenNameCallback((string _, out string name) => name = _tokenName))
                 .Returns(true);
 
             _users.Setup(u => u[_ownerId]).Returns(new User(_login));
@@ -82,8 +83,8 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddRestRequest(_login, _entityId, It.Is<double>(ms => ms >= 0)), Times.Once);
-            _monitor.Verify(m => m.AddMcpRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<double>()), Times.Never);
+            _monitor.Verify(m => m.AddRestRequest(_login, _ownerId, _tokenName, It.Is<double>(ms => ms >= 0)), Times.Once);
+            _monitor.Verify(m => m.AddMcpRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<double>()), Times.Never);
             _monitor.Verify(m => m.AddAuthenticationFailure(), Times.Never);
         }
 
@@ -107,7 +108,7 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(ReplaceUser).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddRestRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddRestRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
         }
 
 
@@ -118,8 +119,8 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddMcpRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
-            _monitor.Verify(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<double>()), Times.Never);
+            _monitor.Verify(m => m.AddMcpRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<double>()), Times.Never);
         }
 
 
@@ -148,7 +149,7 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddMcpRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddMcpRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
         }
 
 
@@ -162,7 +163,7 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddRestRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddRestRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
         }
 
 
@@ -174,7 +175,7 @@ namespace HSMServer.Core.Tests.Middleware
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
             _monitor.Verify(m => m.AddAuthenticationFailure(), Times.Once);
-            _monitor.Verify(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<double>()), Times.Never);
+            _monitor.Verify(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<double>()), Times.Never);
         }
 
 
@@ -191,7 +192,7 @@ namespace HSMServer.Core.Tests.Middleware
 
             await CreateMiddleware(_ => Task.CompletedTask).InvokeAsync(context);
 
-            _monitor.Verify(m => m.AddRestRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddRestRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
             _monitor.Verify(m => m.AddAuthenticationFailure(), Times.Never);
         }
 
@@ -235,7 +236,7 @@ namespace HSMServer.Core.Tests.Middleware
             // The principal authenticated, but the token record was purged (revocation
             // (purge race): neither a usage tick nor an auth failure —
             // the request itself answered 200 through the real pipeline.
-            _tokens.Setup(t => t.TryGetEntityId(TokenId, out It.Ref<Guid>.IsAny)).Returns(false);
+            _tokens.Setup(t => t.TryGetTokenName(TokenId, out It.Ref<string>.IsAny)).Returns(false);
 
             var context = Context("/api/v1/products", TokenPrincipal());
 
@@ -315,7 +316,7 @@ namespace HSMServer.Core.Tests.Middleware
         {
             // Metrics are best-effort by contract: a failure inside the
             // observation must not replace the outcome of a finished request.
-            _monitor.Setup(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<double>()))
+            _monitor.Setup(m => m.AddRestRequest(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<double>()))
                 .Throws(new InvalidOperationException("collector is down"));
 
             var context = Context("/api/v1/products", TokenPrincipal());
@@ -341,7 +342,7 @@ namespace HSMServer.Core.Tests.Middleware
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 CreateMiddleware(_ => throw new InvalidOperationException("handler failed")).InvokeAsync(context));
 
-            _monitor.Verify(m => m.AddRestRequest(_login, _entityId, It.IsAny<double>()), Times.Once);
+            _monitor.Verify(m => m.AddRestRequest(_login, _ownerId, _tokenName, It.IsAny<double>()), Times.Once);
         }
 
 
@@ -371,6 +372,43 @@ namespace HSMServer.Core.Tests.Middleware
             // login reaches a path segment, a log line or a description.
             Assert.Equal("ci__WARN_fake", HSMServer.BackgroundServices.ApiTokenUsageNode.SanitizeLogin("ci\r\nWARN fake"));
         }
+
+
+        // #2247 review: the sanitizer is lossy, and a slot is keyed by segment
+        // + token name — two owners whose logins spell alike ("a b", "a_b")
+        // with tokens named alike ("Token 1" after the boot migration) would
+        // share one subtree. A rewritten login carries a tag of its owner; a
+        // login kept whole (unique already) carries none.
+        [Theory]
+        [InlineData("ops.user", "ops.user")]
+        [InlineData(".hidden", ".hidden")]
+        [InlineData("ops user", "ops_user~1a2b3c4d5e6f")]
+        [InlineData("a/b", "a_b~1a2b3c4d5e6f")]
+        [InlineData("ci\r\nWARN fake", "ci__WARN_fake~1a2b3c4d5e6f")]
+        [InlineData(".", "_~1a2b3c4d5e6f")]    // the all-dots forms are rewritten, so tagged too
+        [InlineData(null, "_~1a2b3c4d5e6f")]
+        public void LoginSegment_ARewrittenLoginCarriesItsOwnersTag(string login, string expected) =>
+            Assert.Equal(expected, HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment(login, OwnerTagged("1a2b3c4d5e6f")));
+
+        [Fact]
+        public void LoginSegment_AlikeSpelledLoginsAreToldApartByTheTag_AndAKeptLoginCannotForgeOne()
+        {
+            var doe = Guid.Parse("1a2b3c4d-5e6f-0000-0000-000000000001");
+            var under = Guid.Parse("ffeeddcc-bbaa-0000-0000-000000000002");
+
+            string Segment(string login, Guid owner) => HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment(login, owner);
+
+            Assert.NotEqual(Segment("john doe", doe), Segment("john doe", under)); // same letters, other owner
+            Assert.NotEqual(Segment("john doe", doe), Segment("john_doe", under)); // the kept-whole twin stays bare
+            Assert.Equal("john_doe", Segment("john_doe", under));
+
+            // A login that itself contains the tag separator is rewritten, so it
+            // can never land on another owner's tagged segment.
+            Assert.NotEqual(Segment("john doe", doe), Segment("john_doe~1a2b3c4d5e6f", under));
+        }
+
+        // A Guid whose tag — the first 48 bits — is the given hex.
+        private static Guid OwnerTagged(string tag) => new(tag + new string('0', 32 - tag.Length));
 
 
         [Fact]

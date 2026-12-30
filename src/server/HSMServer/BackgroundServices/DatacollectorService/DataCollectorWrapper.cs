@@ -65,7 +65,8 @@ namespace HSMServer.BackgroundServices
         internal ClientStatisticsSensors WebRequestsSensors { get; }
 
         // Per-token usage monitoring of the management API (#1402): request
-        // rate + duration per (owner login, token EntityId), REST and MCP.
+        // rate + duration per (owner login, token name) — the slot the usage
+        // tree is keyed by (#2246) — REST and MCP.
         internal ApiTokenUsageSensors ApiTokenUsageSensors { get; }
 
         internal DatabaseSensorsSize DbSizeSensors { get; }
@@ -220,6 +221,8 @@ namespace HSMServer.BackgroundServices
             _notificationsCenter.MattermostChannel.MessageSended -= OnMattermostMessageSended;
             _notificationsCenter.MattermostChannel.ErrorHandled -= OnMattermostErrorHandled;
             _notificationsCenter.MattermostChannel.MessageSending -= OnMattermostMessageSending;
+            ApiTokenUsageSensors.SuspendRevival();
+
             _collector?.Dispose();
         }
 
@@ -237,10 +240,21 @@ namespace HSMServer.BackgroundServices
             ApiTokenUsageSensors.ResetLiveNodes();
 
             await _collector.Start();
+
+            // Revival was suspended by Stop (and starts suspended): a request
+            // may re-initialize a tombstoned slot's sensors only now that the
+            // collector's own sweep over every registered instance is over.
+            ApiTokenUsageSensors.ResumeRevival();
         }
 
         internal async Task Stop()
         {
+            // BEFORE the collector's own stop: from here until the next Start
+            // a request must not re-initialize a tombstoned slot's sensors —
+            // the collector is about to stop every registered instance, and a
+            // Start racing a StopAsync on one handle has an undefined winner.
+            ApiTokenUsageSensors.SuspendRevival();
+
             await _collector.Stop();
             ApiTokenUsageSensors.ResetLiveNodes();
         }
@@ -274,11 +288,11 @@ namespace HSMServer.BackgroundServices
             WebRequestsSensors.RetireDeadClients();
 
             // Token-usage retention: rate sensors never idle on their own,
-            // so a dead token's subtree is evicted here. The predicate is
-            // COMPOSED (#1403 review): IsTokenLive alone says
-            // nothing about the owner, and owner deletion invalidates the
-            // credential without touching the token row — the sweep composes
-            // the same way authentication does.
+            // so a slot no live token holds anymore is evicted here. The
+            // predicate is COMPOSED (#1403 review): a live token with the
+            // name alone says nothing about the owner, and owner deletion
+            // invalidates the credential without touching the token row —
+            // the sweep composes the same way authentication does.
             ApiTokenUsageSensors.EvictDeadTokens(TokenUsageLiveness.Compose(_apiTokens, _users));
         }
 
