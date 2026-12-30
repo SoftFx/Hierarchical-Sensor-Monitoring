@@ -221,6 +221,8 @@ namespace HSMServer.BackgroundServices
             _notificationsCenter.MattermostChannel.MessageSended -= OnMattermostMessageSended;
             _notificationsCenter.MattermostChannel.ErrorHandled -= OnMattermostErrorHandled;
             _notificationsCenter.MattermostChannel.MessageSending -= OnMattermostMessageSending;
+            ApiTokenUsageSensors.SuspendRevival();
+
             _collector?.Dispose();
         }
 
@@ -238,10 +240,21 @@ namespace HSMServer.BackgroundServices
             ApiTokenUsageSensors.ResetLiveNodes();
 
             await _collector.Start();
+
+            // Revival was suspended by Stop (and starts suspended): a request
+            // may re-initialize a tombstoned slot's sensors only now that the
+            // collector's own sweep over every registered instance is over.
+            ApiTokenUsageSensors.ResumeRevival();
         }
 
         internal async Task Stop()
         {
+            // BEFORE the collector's own stop: from here until the next Start
+            // a request must not re-initialize a tombstoned slot's sensors —
+            // the collector is about to stop every registered instance, and a
+            // Start racing a StopAsync on one handle has an undefined winner.
+            ApiTokenUsageSensors.SuspendRevival();
+
             await _collector.Stop();
             ApiTokenUsageSensors.ResetLiveNodes();
         }

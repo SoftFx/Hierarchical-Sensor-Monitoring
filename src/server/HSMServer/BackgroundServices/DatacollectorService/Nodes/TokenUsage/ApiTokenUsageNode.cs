@@ -218,8 +218,11 @@ internal sealed class ApiTokenUsageNode
     // instances still occupy this slot's paths and a fresh Create* call
     // would hand them back dead; re-initializing them is the only way the
     // path carries values again. Both steps are idempotent on a LIVE
-    // instance (a second Start on a scheduled handle is a no-op), so a
-    // revival that races the collector's own re-initialization is harmless.
+    // instance (a second Start on a scheduled handle is a no-op), but NOT
+    // against a concurrent stop: the scheduler leaves the winner of a Start
+    // racing a StopAsync on one handle undefined (ScheduledTaskHandle). The
+    // registry therefore revives only while the collector is running — see
+    // ApiTokenUsageSensors.SuspendRevival/ResumeRevival.
     //
     // Under _gate, unlike the eviction's stops: a caller that already found
     // the node in the registry must not add between the flag reset and the
@@ -340,7 +343,9 @@ internal sealed class ApiTokenUsageNode
     // concrete type that is not ISensor cannot be re-initialized: the node
     // is receivable again but that sensor stays stopped, so the miss is
     // logged (the doubles of the test suite carry ISensor like the real
-    // sensors).
+    // sensors). An InitAsync that reports a failure is logged for the same
+    // reason — the collector reports it through its own error channel, which
+    // does not say that this slot's values now go nowhere (invariant 8).
     private static void Reinitialize(object sensor)
     {
         // A never-used channel has no sensors — the next Add* on it creates
@@ -350,7 +355,10 @@ internal sealed class ApiTokenUsageNode
 
         if (sensor is HSMDataCollector.DefaultSensors.ISensor initializable)
         {
-            initializable.InitAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+            if (!initializable.InitAsync().ConfigureAwait(false).GetAwaiter().GetResult())
+                Logger.Warn("A token-usage sensor reported a failed re-initialization on revival; its values may stay unsent until the collector restarts ({0})",
+                    initializable.SensorPath);
+
             initializable.StartAsync().ConfigureAwait(false).GetAwaiter().GetResult();
             return;
         }

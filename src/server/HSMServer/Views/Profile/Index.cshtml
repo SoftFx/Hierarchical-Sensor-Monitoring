@@ -136,7 +136,7 @@
                 <div style="flex: 2; min-width: 0;">
                     @* The name is the token's identity in the list and in the usage tree;
                        the EntityId stays in the DOM for the page's own mutation calls only. *@
-                    <div class="fw-medium text-truncate" title="Usage tree: @token.MonitoringPath">@token.Name</div>
+                    <div class="fw-medium text-truncate" title="Self-monitoring → @(token.MonitoringPath.Replace("/", " → "))">@token.Name</div>
                     @if (!string.IsNullOrEmpty(token.Note))
                     {
                         <div class="text-secondary text-truncate" style="font-size: 0.8125rem;" title="@token.Note">@token.Note</div>

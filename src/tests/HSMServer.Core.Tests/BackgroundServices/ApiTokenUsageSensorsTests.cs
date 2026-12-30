@@ -81,7 +81,17 @@ namespace HSMServer.Core.Tests.BackgroundServices
         }
 
 
-        private ApiTokenUsageSensors CreateSensors() => new(_collector.Object);
+        // The registry starts with revival suspended — it is built around a
+        // collector that is not running yet; the fake collector here is
+        // "running", so the test says so the way DataCollectorWrapper.Start does.
+        private ApiTokenUsageSensors CreateSensors()
+        {
+            var sensors = new ApiTokenUsageSensors(_collector.Object);
+
+            sensors.ResumeRevival();
+
+            return sensors;
+        }
 
         private SensorMocks RestRate() => _created.Single(pair => pair.Key.EndsWith(RestRateSuffix)).Value;
 
@@ -181,6 +191,82 @@ namespace HSMServer.Core.Tests.BackgroundServices
             sensors.AddRestRequest("ops.user", _owner, "ci", 3.0);
             RestRate().Rate.Verify(s => s.AddValue(1), Times.Exactly(3));
             VerifyRestCreatedTimes(1);
+        }
+
+
+        // Rotation mints a fresh credential under the SAME name: the replacement's
+        // first request finds the slot alive and simply adds to it — no second
+        // creation on the path, no revival, no stop. The node and its history are
+        // the rotated token's.
+        [Fact]
+        public void RotatedToken_KeepsTheNode_NoRecreationNoRevival()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);   // the token
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0);   // its rotation: same login, same name
+            sensors.AddMcpRequest("ops.user", _owner, "ci", 3.0);    // on the other channel too
+
+            RestRate().Rate.Verify(s => s.AddValue(1), Times.Exactly(2));
+            VerifyRestCreatedTimes(1);
+            Assert.Single(_created.Keys, path => path.EndsWith("/MCP/Request rate"));
+
+            foreach (var mocks in _created.Values.Where(m => m.Stoppable is not null))
+            {
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
+                mocks.Stoppable.Verify(s => s.StopAsync(), Times.Never);
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
+            }
+        }
+
+
+        // The collector's Stop and its Start sweep re-initialize every REGISTERED
+        // instance — the tombstoned ones too — without the registry's lock, and a
+        // Start racing a StopAsync on one handle has an undefined winner. So a
+        // request for a tombstoned slot is dropped while the collector is stopping
+        // or starting, and brings the slot back on the first request after the
+        // restart: the tombstone outlives the window.
+        [Fact]
+        public void Revival_IsRefusedWhileTheCollectorIsStoppingOrStarting_TheFirstRequestAfterTheRestartRevives()
+        {
+            var sensors = CreateSensors();
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false);
+
+            sensors.SuspendRevival();                              // DataCollectorWrapper.Stop
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0); // dropped with the trace, not revived
+            sensors.EvictDeadTokens((_, _) => false);              // the sweep's re-stop still runs
+
+            foreach (var mocks in RestSensors())
+            {
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
+                mocks.Disposable.Verify(d => d.Dispose(), Times.Exactly(2)); // the evicting sweep + the sweep in the window
+            }
+
+            sensors.ResumeRevival();                               // DataCollectorWrapper.Start, after the collector's sweep
+            sensors.AddRestRequest("ops.user", _owner, "ci", 3.0);
+
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Once);
+            RestRate().Rate.Verify(s => s.AddValue(1), Times.Exactly(2));
+            VerifyRestCreatedTimes(1);
+        }
+
+
+        [Fact]
+        public void Revival_WhileSuspendedFromTheStart_IsRefusedUntilResumed()
+        {
+            // The registry is born suspended: nothing may re-initialize sensors
+            // around a collector that has not started yet.
+            var sensors = new ApiTokenUsageSensors(_collector.Object);
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 1.0);
+            sensors.EvictDeadTokens((_, _) => false);
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0);
+
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
         }
 
 

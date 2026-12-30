@@ -997,13 +997,19 @@ namespace HSMServer.Authentication
         // Boot migration of the named model (#2246, ADR-0028). A row without the name
         // marker (NamedAtUtc null) predates it: its Name is the user's free-text note
         // and its Description is empty. The note moves to Description and the row is
-        // named "Token N", N = 1.. per owner over ALL the owner's rows — live and dead,
-        // migrated or not — by creation order, ties by entity id. Counting every row
-        // keeps the numbers stable: a row whose write fails here is retried at the next
-        // boot with the same N (its position never depended on which rows were
-        // migrated), and nothing is ever renumbered — retention purging an older row
-        // changes no name, and a row written by this code carries the marker and is
-        // never rewritten.
+        // named "Token N", N = 1.. per owner by creation order (ties by entity id)
+        // over ALL the owner's rows — live and dead, migrated or not. Every row holds
+        // a position, so the first migration of an owner numbers the rows the way a
+        // later retry sees them too; nothing is ever renumbered — a migrated row
+        // carries the marker and is never rewritten, so retention purging an older
+        // row changes no existing name.
+        //
+        // The number is the position when nothing is in the way, and the first free
+        // number from it otherwise: a generated name never collides with a name the
+        // owner's rows already hold. That can happen on a retry — a row whose write
+        // failed while an older row was since purged (positions moved), or a token
+        // typed as "Token N" in the meantime — and uniqueness is an invariant the
+        // create path enforces, not something the migration may quietly break.
         //
         // Persist-first like every mutation: a failed write leaves the row in its
         // pre-name shape both durably and in the index (it keeps authenticating — the
@@ -1033,10 +1039,19 @@ namespace HSMServer.Authentication
 
             foreach (var ownerGroup in _tokensByTokenId.GroupBy(entry => entry.Value.OwnerUserId).OrderBy(group => group.Key))
             {
+                var rows = ownerGroup.Select(entry => entry.Value)
+                    .OrderBy(token => token.CreatedAtUtc).ThenBy(token => token.EntityId)
+                    .ToList();
+
+                // The names already held by the owner's named rows; the ones this pass
+                // generates join it.
+                var taken = new HashSet<string>(
+                    rows.Where(row => row.NamedAtUtc is not null).Select(row => row.Name),
+                    StringComparer.OrdinalIgnoreCase);
+
                 var number = 0;
 
-                foreach (var row in ownerGroup.Select(entry => entry.Value)
-                             .OrderBy(token => token.CreatedAtUtc).ThenBy(token => token.EntityId))
+                foreach (var row in rows)
                 {
                     // Every row of the owner holds a position, so the numbering of the
                     // rows still to migrate does not move when others succeed or fail.
@@ -1045,9 +1060,14 @@ namespace HSMServer.Authentication
                     if (row.NamedAtUtc is not null)
                         continue;
 
+                    var name = $"Token {number}";
+
+                    while (!taken.Add(name))
+                        name = $"Token {++number}";
+
                     try
                     {
-                        var named = row with { Description = row.Name, Name = $"Token {number}", NamedAtUtc = namedAt };
+                        var named = row with { Description = row.Name, Name = name, NamedAtUtc = namedAt };
 
                         _databaseCore.PutApiToken(named);
                         Publish(named);
@@ -1056,6 +1076,8 @@ namespace HSMServer.Authentication
                     }
                     catch (Exception e)
                     {
+                        // The number stays taken: a sibling further down must not be
+                        // given the name this row will take when its retry succeeds.
                         failed++;
 
                         _logger.LogError(e, "API token name migration failed for entity {EntityId}; the row keeps its pre-name shape and is retried at the next boot",

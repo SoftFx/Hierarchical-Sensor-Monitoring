@@ -1541,6 +1541,48 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
         }
 
 
+        // A generated name never collides with one the owner's rows already hold.
+        // A row whose migration write failed kept its old note as its "name", so
+        // the owner was free to create a token typed as its number meanwhile; the
+        // retry must take the next free number instead of breaking the uniqueness
+        // the create path enforces.
+        [Fact]
+        public void Initialize_MigrationRetry_SkipsANumberTheOwnerAlreadyHolds()
+        {
+            var t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+            var pending = PreNameRow('B', "ci", t0);
+            _databaseCoreManager.DatabaseCore.PutApiToken(pending);
+
+            var failing = new HSMServer.Core.Tests.Infrastructure.FailingDatabaseCore(_databaseCoreManager.DatabaseCore, _ => false)
+            {
+                ShouldFailApiTokenOp = op => op == "PutApiToken",
+            };
+
+            using (var manager = new ApiTokenManager(failing, NullLogger<ApiTokenManager>.Instance))
+            {
+                manager.Initialize().Wait();
+
+                // "Token 1" is free while the row is unmigrated (its name is still "ci").
+                Assert.True(manager.TryCreateToken(OwnerId, "Token 1", null, readOnly: false, "u", out _, out _));
+            }
+
+            // The retry: the unmigrated row sits at position 1, but "Token 1" is taken.
+            using var healed = CreateManager();
+            healed.Initialize().Wait();
+
+            var tokens = healed.GetTokensByOwner(OwnerId);
+            var names = tokens.Select(t => t.Name).ToList();
+
+            Assert.Equal(2, names.Count);
+            Assert.Equal(names.Count, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+            Assert.Equal("Token 2", tokens.Single(t => t.EntityId == pending.EntityId).Name);
+            Assert.Equal("ci", tokens.Single(t => t.EntityId == pending.EntityId).Note);
+            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 1"));
+            Assert.True(healed.HasLiveTokenNamed(OwnerId, "Token 2"));
+        }
+
+
         // The name marker rides with the name through rotation: a source whose
         // migration write failed is migrated as the replacement row at the next boot.
         [Fact]

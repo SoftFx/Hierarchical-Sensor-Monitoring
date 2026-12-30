@@ -37,6 +37,21 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     // stop of that slot to finish.
     private readonly object _lifecycleLock = new();
 
+    // Whether a tombstoned slot may be brought back: only while the collector
+    // is RUNNING. A revival re-initializes sensor instances, and the
+    // collector's Stop and its Start sweep do the same to EVERY registered
+    // instance (the tombstoned ones too) without this registry's lock — and
+    // the scheduler leaves the winner of a Start racing a StopAsync on one
+    // handle undefined (ScheduledTaskHandle: the send loop may survive the
+    // stop). The wrapper suspends revival before the collector's Stop and
+    // resumes it after its Start; the registry starts suspended, since it is
+    // built around a collector that is not running yet. Outside the window a
+    // request for a tombstoned slot is dropped with the usual trace: the
+    // tombstone stays, and the first request after the restart brings the
+    // slot back. Guarded by _lifecycleLock, so a revival in progress finishes
+    // its re-initialization before the suspension lands.
+    private bool _revivalAllowed;
+
     private readonly IDataCollector _collector;
 
     // The aggregate counter is created eagerly: unlike per-slot nodes it
@@ -84,6 +99,23 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     }
 
     public void AddAuthenticationFailure() => _authFailures.AddValue(1);
+
+
+    // The collector lifecycle hooks of the wrapper (DataCollectorWrapper.Stop /
+    // Start / Dispose); see _revivalAllowed. Taking the lock makes each call
+    // wait for a revival holding it, so the collector's Stop never meets a
+    // half-re-initialized sensor.
+    internal void SuspendRevival()
+    {
+        lock (_lifecycleLock)
+            _revivalAllowed = false;
+    }
+
+    internal void ResumeRevival()
+    {
+        lock (_lifecycleLock)
+            _revivalAllowed = true;
+    }
 
 
     // The eviction half of retention: rate sensors are monitoring sensors
@@ -238,19 +270,25 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     // new live token took the freed name, and the slot's history continues
     // in the same subtree. The one exception — a request of the token that
     // died, still in flight across the eviction — costs one extra eviction
-    // cycle: the next sweep finds no live token and tombstones the slot
-    // again (a dead credential never authenticates, so nothing can keep a
-    // slot alive that no live token holds).
+    // cycle: the next sweep finds no live token and tombstones the slot again
+    // (a dead credential never authenticates, so nothing can keep a slot
+    // alive that no live token holds).
     //
     // Under _lifecycleLock with the sweep's eviction: a node mid-eviction
     // (terminal flag set, sensors still stopping) must not be re-initialized
-    // from under the stop — the revival waits for the stop to finish.
+    // from under the stop — the revival waits for the stop to finish. And
+    // only while revival is allowed (see _revivalAllowed): outside the
+    // collector's running window the request is dropped and the tombstone
+    // stays for the first request after the restart.
     private ApiTokenUsageNode Revive(string key)
     {
         lock (_lifecycleLock)
         {
             if (_tombstones.TryGetValue(key, out var tombstone))
             {
+                if (!_revivalAllowed)
+                    return null;
+
                 // A fresh node the lock-free half of NodeFor may have put on
                 // the occupied path while the sweep was evicting: never added
                 // to, nothing to stop. Out before the tombstone goes in.
@@ -316,14 +354,15 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     // every cause of a refused value: a straggler of a dead token (a revoked
     // credential fails authentication, so at most in-flight requests reach
     // this path), an in-flight request holding a node a collector restart
-    // just reset — the token is not dead in that case (#1403 review) — and a
-    // name that is not path-safe (a row awaiting its boot migration).
+    // just reset, a revival refused outside the collector's running window —
+    // the token is not dead in those cases (#1403 review) — and a name that
+    // is not path-safe (a row awaiting its boot migration).
     private void LogDroppedValues(string ownerLogin, string tokenName)
     {
-        var key = $"{ApiTokenUsageNode.SanitizeLogin(ownerLogin)}/{tokenName}";
+        var key = SlotKey(ApiTokenUsageNode.SanitizeLogin(ownerLogin), tokenName);
 
         if (_dropLogOnce.TryAdd(key, 0))
-            Logger.Warn("Dropping token-usage values for slot {0} (no live node: dead slot, collector restart, or a name that is not a safe tree path)", key);
+            Logger.Warn("Dropping token-usage values for slot {0} (no live node: dead slot, collector stopping or restarting, or a name that is not a safe tree path)", key);
     }
 
     private static string SlotKey(string loginSegment, string tokenName) => $"{loginSegment}/{tokenName}";
