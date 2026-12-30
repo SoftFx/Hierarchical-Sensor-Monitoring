@@ -250,9 +250,9 @@ namespace HSMServer.Controllers
 
             // The login segment exactly as the usage node spells it: the tooltip
             // promises a path, and the node rewrites a login outside the path
-            // charset, so the raw login could send the operator to a node that
-            // does not exist.
-            var loginSegment = ApiTokenUsageNode.SanitizeLogin(ownerLogin);
+            // charset — tagging a rewritten one with the owner — so the raw login
+            // could send the operator to a node that does not exist.
+            var loginSegment = ApiTokenUsageNode.LoginSegment(ownerLogin, ownerId);
 
             return _tokens.GetTokensByOwner(ownerId)
                 .OrderByDescending(t => t.CreatedAtUtc)

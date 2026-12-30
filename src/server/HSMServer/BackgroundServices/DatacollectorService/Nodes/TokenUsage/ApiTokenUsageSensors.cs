@@ -87,7 +87,7 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
         var node = NodeFor(ownerLogin, ownerUserId, tokenName);
 
         if (node?.AddRestRequest(ownerUserId, durationMs) != true)
-            LogDroppedValues(ownerLogin, tokenName);
+            LogDroppedValues(ownerUserId, ownerLogin, tokenName);
     }
 
     public void AddMcpRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs)
@@ -95,7 +95,7 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
         var node = NodeFor(ownerLogin, ownerUserId, tokenName);
 
         if (node?.AddMcpRequest(ownerUserId, durationMs) != true)
-            LogDroppedValues(ownerLogin, tokenName);
+            LogDroppedValues(ownerUserId, ownerLogin, tokenName);
     }
 
     public void AddAuthenticationFailure() => _authFailures.AddValue(1);
@@ -125,8 +125,9 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     // that name AND the owner still exists — record liveness alone says
     // nothing about the owner, and owner deletion invalidates the credential
     // without touching the token row). A slot is kept while ANY owner that
-    // routed to it is live under the predicate (two logins may share a path
-    // segment — and so a slot). A dead slot moves to the TOMBSTONES and its
+    // routed to it is live under the predicate (two owners whose login
+    // segments coincide — a tag collision, see ApiTokenUsageNode.LoginSegment
+    // — may share a slot). A dead slot moves to the TOMBSTONES and its
     // sensors are stopped; the server's self-destroy sweep then retires the
     // idle sensors after the retention window.
     //
@@ -236,11 +237,11 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
         // the next boot migrates the row.
         if (!ApiTokenNameRules.IsPathSafe(tokenName))
         {
-            LogDroppedValues(ownerLogin, tokenName);
+            LogDroppedValues(ownerUserId, ownerLogin, tokenName);
             return null;
         }
 
-        var segment = ApiTokenUsageNode.SanitizeLogin(ownerLogin);
+        var segment = ApiTokenUsageNode.LoginSegment(ownerLogin, ownerUserId);
         var key = SlotKey(segment, tokenName);
 
         if (_tombstones.ContainsKey(key))
@@ -362,9 +363,9 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     // just reset, a revival refused outside the collector's running window —
     // the token is not dead in those cases (#1403 review) — and a name that
     // is not path-safe (a row awaiting its boot migration).
-    private void LogDroppedValues(string ownerLogin, string tokenName)
+    private void LogDroppedValues(Guid ownerUserId, string ownerLogin, string tokenName)
     {
-        var key = SlotKey(ApiTokenUsageNode.SanitizeLogin(ownerLogin), tokenName);
+        var key = SlotKey(ApiTokenUsageNode.LoginSegment(ownerLogin, ownerUserId), tokenName);
 
         if (_dropLogOnce.TryAdd(key, 0))
             Logger.Warn("Dropping token-usage values for slot {0} (no live node: dead slot, collector stopping or restarting, or a name that is not a safe tree path)", key);

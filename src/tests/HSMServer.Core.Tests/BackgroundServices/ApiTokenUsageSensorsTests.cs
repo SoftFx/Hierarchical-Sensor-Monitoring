@@ -297,41 +297,68 @@ namespace HSMServer.Core.Tests.BackgroundServices
         }
 
 
-        // The sweep asks the composed predicate PER OWNER that routed to the
-        // slot, and keeps the slot while ANY of them is live: two logins
-        // outside the path charset may share a segment ("a b" and "a_b" both
-        // collapse to "a_b") and so a slot — exactly as they share a path.
-        // A single remembered owner would evict the other's live subtree.
+        // #2247 review: "a b" and "a_b" spell one segment, and after the boot
+        // migration every owner holds a "Token 1" — a slot keyed by the bare
+        // spelling and the name summed two owners' usage into one subtree
+        // under one of their logins. A rewritten login carries a tag of its
+        // owner (ApiTokenUsageNode.LoginSegment): each owner's slot is their
+        // own, and each is kept while their own token is live.
         [Fact]
-        public void SharedLoginSegment_StaysLiveWhileAnyOwnerHoldsTheName()
+        public void AlikeSpelledLogins_GetSubtreesOfTheirOwn_EachKeptWhileItsOwnTokenIsLive()
         {
             var sensors = CreateSensors();
             var otherOwner = Guid.NewGuid();
 
-            sensors.AddRestRequest("a b", _owner, "ci", 1.0);
-            sensors.AddRestRequest("a_b", otherOwner, "ci", 1.0);
+            sensors.AddRestRequest("a b", _owner, "Token 1", 1.0);
+            sensors.AddRestRequest("a_b", otherOwner, "Token 1", 1.0);
 
-            Assert.Single(_created.Keys, path => path.EndsWith("/By owner/a_b/ci/REST/Request rate"));
+            var rewritten = $"By owner/{ApiTokenUsageNode.LoginSegment("a b", _owner)}/Token 1/REST/Request rate";
+            var keptWhole = $"By owner/{ApiTokenUsageNode.LoginSegment("a_b", otherOwner)}/Token 1/REST/Request rate";
 
-            var liveOwners = new HashSet<Guid> { _owner, otherOwner };
-            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
+            Assert.Equal(2, _created.Keys.Count(path => path.EndsWith("/REST/Request rate")));
+            Assert.Contains("By owner/a_b~", rewritten);                            // rewritten: tagged with the owner
+            Assert.EndsWith("By owner/a_b/Token 1/REST/Request rate", keptWhole);    // kept whole: no tag
+            Assert.Contains(_created.Keys, path => path.EndsWith(rewritten));
+            Assert.Contains(_created.Keys, path => path.EndsWith(keptWhole));
 
-            foreach (var mocks in RestSensors())
-                mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
+            // The first owner's token died: only their subtree goes.
+            sensors.EvictDeadTokens((owner, _) => owner == otherOwner);
 
-            // The first owner's token died; the other's is still live: kept.
-            liveOwners.Remove(_owner);
-            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
+            RestRateUnder(rewritten).Stoppable.Verify(s => s.StopAsync(), Times.Once);
+            RestRateUnder(keptWhole).Stoppable.Verify(s => s.StopAsync(), Times.Never);
+        }
 
-            foreach (var mocks in RestSensors())
-                mocks.Disposable.Verify(d => d.Dispose(), Times.Never);
+        // The tag is 48 bits of the owner id: two owners whose tags coincide
+        // and whose logins spell alike share a segment, and so a slot — exactly
+        // as they share a path (one node per path is a correctness requirement:
+        // the storage dedups by path). The sweep keeps such a slot while ANY
+        // of the owners is live under the predicate.
+        [Fact]
+        public void OwnersWhoseTagsCoincide_ShareASlot_KeptWhileAnyOfThemIsLive()
+        {
+            var sensors = CreateSensors();
+            var first = Guid.Parse("1a2b3c4d-5e6f-0000-0000-000000000001");
+            var second = Guid.Parse("1a2b3c4d-5e6f-0000-0000-000000000002"); // the same first 48 bits
+
+            sensors.AddRestRequest("a b", first, "Token 1", 1.0);
+            sensors.AddRestRequest("a/b", second, "Token 1", 1.0);
+
+            Assert.Equal(ApiTokenUsageNode.LoginSegment("a b", first), ApiTokenUsageNode.LoginSegment("a/b", second));
+            Assert.Single(_created.Keys, path => path.EndsWith("/REST/Request rate"));
+
+            var live = new HashSet<Guid> { first, second };
+            sensors.EvictDeadTokens((owner, _) => live.Contains(owner));
+            RestRateUnder("Token 1/REST/Request rate").Stoppable.Verify(s => s.StopAsync(), Times.Never);
+
+            // The first owner's token died; the second's is still live: kept.
+            live.Remove(first);
+            sensors.EvictDeadTokens((owner, _) => live.Contains(owner));
+            RestRateUnder("Token 1/REST/Request rate").Stoppable.Verify(s => s.StopAsync(), Times.Never);
 
             // Nobody holds the name: evicted.
-            liveOwners.Clear();
-            sensors.EvictDeadTokens((owner, name) => name == "ci" && liveOwners.Contains(owner));
-
-            foreach (var mocks in RestSensors())
-                mocks.Stoppable.Verify(s => s.StopAsync(), Times.Exactly(1));
+            live.Clear();
+            sensors.EvictDeadTokens((owner, _) => live.Contains(owner));
+            RestRateUnder("Token 1/REST/Request rate").Stoppable.Verify(s => s.StopAsync(), Times.Exactly(1));
         }
 
 
@@ -451,6 +478,9 @@ namespace HSMServer.Core.Tests.BackgroundServices
 
         private SensorMocks RestRateOf(string spelling) =>
             _created.Single(pair => pair.Key.EndsWith($"By owner/ops.user/{spelling}/REST/Request rate")).Value;
+
+        private SensorMocks RestRateUnder(string pathSuffix) =>
+            _created.Single(pair => pair.Key.EndsWith(pathSuffix)).Value;
 
 
         // A REST-only slot evicts and re-sweeps cleanly: the MCP pair was

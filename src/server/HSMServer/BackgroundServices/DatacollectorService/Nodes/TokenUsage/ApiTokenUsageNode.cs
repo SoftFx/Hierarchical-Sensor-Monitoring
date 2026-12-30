@@ -87,15 +87,15 @@ internal sealed class ApiTokenUsageNode
 
     // The owners whose requests reached this slot — guarded by _gate like
     // _disposed. The eviction predicate is asked per owner (a login segment
-    // does not map back to one owner: the sanitizer is lossy). Seeded with
+    // does not map back to one owner: see LoginSegment). Seeded with
     // the owner whose request created the slot: the node is visible to the
     // sweep the moment it is registered, and a sweep running before the
     // first value is added must already have an owner to ask — without one it
     // would evict a slot a live token has just started using, drop that first
     // value and revive the slot on the next request (#2247 review).
-    // A later owner sharing the segment joins with its first value; a sweep
-    // in that gap drops that one value (refused, traced) and the next
-    // request revives the slot.
+    // The second owner of a shared segment (a tag collision) joins with its
+    // first value; a sweep in that gap drops that one value (refused, traced)
+    // and the next request revives the slot.
     private readonly HashSet<Guid> _owners;
 
     // NOT nulled on disposal, deliberately: the sweep's anti-resurrection
@@ -315,6 +315,28 @@ internal sealed class ApiTokenUsageNode
         static char Whitelist(char c) =>
             char.IsLetterOrDigit(c) || "_.@+-".Contains(c) ? c : '_';
     }
+
+    // The login as the tree spells a slot's segment — unique per OWNER. The
+    // sanitizer is lossy ("john doe" and "john_doe" both come out "john_doe"),
+    // and a slot is keyed by segment + name: two such owners with tokens named
+    // alike — "Token 1..N" after the boot migration makes that the rule — would
+    // have their usage summed into one subtree under one of their logins
+    // (#2247 review). A login the sanitizer rewrites therefore carries a tag of
+    // its owner; a login it keeps whole needs none, logins being unique. '~' is
+    // outside the whitelist above, so a kept-whole login can never spell a
+    // tagged segment. Two owners whose tags coincide may still share one — the
+    // registry keeps such a slot while ANY of them is live (see
+    // ApiTokenUsageSensors.EvictDeadTokens).
+    internal static string LoginSegment(string login, Guid ownerUserId)
+    {
+        var sanitized = SanitizeLogin(login);
+
+        return sanitized == login ? sanitized : $"{sanitized}~{Tag(ownerUserId)}";
+    }
+
+    // 48 bits of the owner id in hex: short enough for a path segment, long
+    // enough that two owners with alike-spelled logins never meet in practice.
+    private static string Tag(Guid ownerUserId) => ownerUserId.ToString("N")[..12];
 
     // The factory interfaces do not carry ISensor, but the concrete sensors
     // implement it. FLUSH ON THE FIRST STOP: the collector distinguishes

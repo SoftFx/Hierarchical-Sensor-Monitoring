@@ -23,6 +23,7 @@ ADR-0006 keyed a token's usage sensors by `<owner-login>/<token-EntityId>` becau
 - ADR-0006's second reason (a rename orphans history) is removed by construction: there is no rename.
 - Rotation no longer orphans the usage subtree.
 - A reused name continues in the same subtree, as spelled; the slot's history is shared by its incarnations. The model compares names case-insensitively, the tree keys a slot by its spelling: a name re-created in another case is a new subtree, and the old spelling's slot retires.
+- The login is spelled as one tree segment, and a login the spelling rewrites carries a tag of its owner (`john doe` → `john_doe~1a2b3c4d5e6f`): two owners whose logins spell alike never share a token's subtree. Without the tag the migration's `Token 1..N` would have collided them at once, summing their usage under one of the logins (#2247 review).
 - The name is disclosed to everyone who can read the self-monitoring product, like the owner login.
 - Pre-upgrade `<EntityId>` subtrees retire through SelfDestroy after the upgrade.
 - Slot revival is load-bearing: the collector never un-registers a stopped path.

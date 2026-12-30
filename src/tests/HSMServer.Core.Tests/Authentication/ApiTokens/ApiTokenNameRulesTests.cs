@@ -98,6 +98,11 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
 
             Assert.True(ServerAcceptsUsagePath("a b", new string('n', ApiTokenNameRules.MaxNameLength), out _),
                 "six path parts, the longest name: within the server's ten");
+
+            // The segment as the tree spells it for a rewritten login carries an
+            // owner tag; the server accepts it like any other segment (#2247 review).
+            foreach (var login in new[] { "a b", "a/b", ".", "..", "...", "", "   ", null, "ci\r\nWARN fake", "üser 日本", "john_doe~1a2b3c4d5e6f" })
+                Assert.True(ServerAcceptsSegment(ApiTokenUsageNode.LoginSegment(login, Guid.NewGuid()), "ci runner", out var why), $"login '{login}': {why}");
         }
 
 
@@ -108,8 +113,11 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
         // spelled by the node itself, with one of the leaf sensors — through
         // the server's own check.
         private static bool ServerAcceptsUsagePath(string ownerLogin, string tokenName, out string message) =>
+            ServerAcceptsSegment(ApiTokenUsageNode.LoginSegment(ownerLogin, Guid.NewGuid()), tokenName, out message);
+
+        private static bool ServerAcceptsSegment(string loginSegment, string tokenName, out string message) =>
             new PathProbe(Guid.NewGuid(),
-                    $"{ApiTokenUsageNode.UsagePath(ApiTokenUsageNode.SanitizeLogin(ownerLogin), tokenName)}/REST/Request rate")
+                    $"{ApiTokenUsageNode.UsagePath(loginSegment, tokenName)}/REST/Request rate")
                 .TryCheckRequest(out message);
     }
 }

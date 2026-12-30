@@ -659,7 +659,11 @@ namespace HSMServer.Authentication
         // no ApiTokenInfo projection is built — the eviction sweep runs this over
         // every monitored slot on every tick. Lock-free: readers may call it from
         // request threads; the create path runs it under _stateLock as its hard
-        // uniqueness check, where it is exact rather than advisory.
+        // uniqueness check, where it is exact rather than advisory. A row still
+        // awaiting its boot migration (its write failed) counts under the text
+        // the profile list shows for it: the list and uniqueness agree, and the
+        // next boot turns that text into the note and frees the name (#2247
+        // review).
         public bool HasLiveTokenNamed(Guid ownerUserId, string name, StringComparison comparison)
         {
             // The same gate as IsTokenLive: while the boot state is unproven the

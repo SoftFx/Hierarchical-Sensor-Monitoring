@@ -374,6 +374,43 @@ namespace HSMServer.Core.Tests.Middleware
         }
 
 
+        // #2247 review: the sanitizer is lossy, and a slot is keyed by segment
+        // + token name — two owners whose logins spell alike ("a b", "a_b")
+        // with tokens named alike ("Token 1" after the boot migration) would
+        // share one subtree. A rewritten login carries a tag of its owner; a
+        // login kept whole (unique already) carries none.
+        [Theory]
+        [InlineData("ops.user", "ops.user")]
+        [InlineData(".hidden", ".hidden")]
+        [InlineData("ops user", "ops_user~1a2b3c4d5e6f")]
+        [InlineData("a/b", "a_b~1a2b3c4d5e6f")]
+        [InlineData("ci\r\nWARN fake", "ci__WARN_fake~1a2b3c4d5e6f")]
+        [InlineData(".", "_~1a2b3c4d5e6f")]    // the all-dots forms are rewritten, so tagged too
+        [InlineData(null, "_~1a2b3c4d5e6f")]
+        public void LoginSegment_ARewrittenLoginCarriesItsOwnersTag(string login, string expected) =>
+            Assert.Equal(expected, HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment(login, OwnerTagged("1a2b3c4d5e6f")));
+
+        [Fact]
+        public void LoginSegment_AlikeSpelledLoginsAreToldApartByTheTag_AndAKeptLoginCannotForgeOne()
+        {
+            var doe = Guid.Parse("1a2b3c4d-5e6f-0000-0000-000000000001");
+            var under = Guid.Parse("ffeeddcc-bbaa-0000-0000-000000000002");
+
+            string Segment(string login, Guid owner) => HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment(login, owner);
+
+            Assert.NotEqual(Segment("john doe", doe), Segment("john doe", under)); // same letters, other owner
+            Assert.NotEqual(Segment("john doe", doe), Segment("john_doe", under)); // the kept-whole twin stays bare
+            Assert.Equal("john_doe", Segment("john_doe", under));
+
+            // A login that itself contains the tag separator is rewritten, so it
+            // can never land on another owner's tagged segment.
+            Assert.NotEqual(Segment("john doe", doe), Segment("john_doe~1a2b3c4d5e6f", under));
+        }
+
+        // A Guid whose tag — the first 48 bits — is the given hex.
+        private static Guid OwnerTagged(string tag) => new(tag + new string('0', 32 - tag.Length));
+
+
         [Fact]
         public async Task MonitoringDisabled_PassesThroughUncounted()
         {

@@ -663,10 +663,11 @@ namespace HSMServer.Core.Tests.Controllers
 
             Assert.Equal("ci runner", tokens[0].Name);
             Assert.Equal("Grafana dashboard", tokens[0].Note);
-            Assert.Equal("API tokens/By owner/ops_user/ci runner", tokens[0].MonitoringPath);
+            Assert.Equal($"API tokens/By owner/{HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment("ops user", OwnerId)}/ci runner", tokens[0].MonitoringPath);
+            Assert.StartsWith("API tokens/By owner/ops_user~", tokens[0].MonitoringPath); // a rewritten login carries its owner's tag (#2247 review)
             Assert.Equal("deploy", tokens[1].Name);
             Assert.Null(tokens[1].Note);
-            Assert.Equal("API tokens/By owner/ops_user/deploy", tokens[1].MonitoringPath);
+            Assert.Equal($"API tokens/By owner/{HSMServer.BackgroundServices.ApiTokenUsageNode.LoginSegment("ops user", OwnerId)}/deploy", tokens[1].MonitoringPath);
         }
 
 

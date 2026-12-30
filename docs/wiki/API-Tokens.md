@@ -98,7 +98,9 @@ when a token needs a better one, revoke it and create a new token.
 - `ApiTokens.Disabled` in the server settings stops creating, editing notes and rotating tokens on
   the whole server; revoking still works.
 - Token use is counted in the product **HSM Server Monitoring**, under **API tokens → By owner →
-  <login> → <token name>**. Everyone who can read that product sees the logins and the token names.
+  <login> → <token name>**. A login with characters the tree cannot show as they are is spelled with
+  them replaced and a short tag after it; hold the pointer over the token's name to see the exact
+  path. Everyone who can read that product sees the logins and the token names.
 
 ## See also
 
