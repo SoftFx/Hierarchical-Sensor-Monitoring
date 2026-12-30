@@ -814,6 +814,15 @@ namespace hsm::collector
             return hsm_collector_report_log_folder(handle_, folder.c_str()) == HSM_RESULT_OK;
         }
 
+        /// The log folder of another host and module than the options' (since 0.21.0), for a program whose
+        /// sensors sit under one node and whose logs the server knows under another name. An empty
+        /// `computer_name` names no host. The collector keeps one report: the last call wins, this or
+        /// ReportLogFolder. True when accepted; never throws. See hsm_collector_report_log_folder_for.
+        bool ReportLogFolderFor(const std::string& computer_name, const std::string& module, const std::string& folder) noexcept
+        {
+            return hsm_collector_report_log_folder_for(handle_, computer_name.c_str(), module.c_str(), folder.c_str()) == HSM_RESULT_OK;
+        }
+
         /// The folder with the kinds the module declares in it (since 0.19.0): the module's whole
         /// declaration, sent in the same report and replacing the one reported before; an empty
         /// `kinds` declares none (as ReportLogFolder(folder)). The last call accepted wins, folder and

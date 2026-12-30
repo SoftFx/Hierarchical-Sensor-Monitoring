@@ -48,5 +48,8 @@ Server/API change:
 Storage change:
 `glossary.md` -> `features/storage/overview.md` -> target feature folder -> `review_roles/database.md`.
 
+Product logs (epic #2034):
+`glossary.md` -> `docs/decisions/0026-product-logs-vector-and-victorialogs-set-up-by-hsm.md` -> `features/server/product-logs/feature.md` (model, rules, host configuration) -> `features/server/product-logs/troubleshooting.md` (operator reference and an index of where each operator detail lives) -> `features/server/log-store/`, `log-administration/`, `log-sensors/`, `log-read-gate/`; the hosts in `features/integrations/linux-probe/feature.md` and `features/agent/feature.md`. The user guide for people is `wiki-git/Product-Logs.md`.
+
 UI/docs change:
 `glossary.md` -> `features/site/overview.md` -> `screens/site/` when screen behavior changes -> public docs under `ai-docs/`, `docs/`, or `wiki-draft/`.

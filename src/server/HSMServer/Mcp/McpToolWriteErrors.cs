@@ -15,6 +15,14 @@ namespace HSMServer.Mcp
         public static T Unwrap<T>(PolicyWriteResult<T> result) =>
             result.Success ? result.Value : Throw<T>(result.Failure);
 
+        // The twin of PolicyWriteResultMvcExtensions.ToActionResultNamingTheMissingPart: a not-found that carries a message
+        // (a part of a resource the caller sees, such as a reported row of a product, #2118) is that message; one without
+        // keeps the single not-found text.
+        public static T UnwrapNamingTheMissingPart<T>(PolicyWriteResult<T> result) =>
+            result.Failure is { Outcome: PolicyWriteOutcome.NotFound, Message: { } message }
+                ? throw new McpException(message)
+                : Unwrap(result);
+
         // Delete flows carry no payload; the tool composes its own success
         // record and only the failure path throws.
         public static void Unwrap(PolicyWriteResult result)

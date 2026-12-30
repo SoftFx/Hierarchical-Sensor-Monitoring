@@ -92,6 +92,14 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         run: dotnet publish src/server/HSMServer/HSMServer.csproj -c Release --os linux --arch x64 -p:PublishProfile=DefaultContainer -p:ContainerImageName=${{ env.SERVER_REPOSITORY }}
 
+      # What the tests take from Docker Hub: Testcontainers' own helper container (the name and digest
+      # its package asks for: update it with the Testcontainers version, otherwise the tests pull the
+      # new one themselves) and the base of the native driver's image.
+      - uses: ./.github/actions/pull-docker-hub-images
+        if: steps.changes.outputs.run == 'true'
+        with:
+          images: testcontainers/ryuk:0.14.0@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0 debian:13
+
       # NativeTableSensorEndToEndTests (#1848 step 6) is part of this run: it builds the native
       # collector's table driver with `docker build` (Debian 13, the distribution's libcurl, zstd and
       # zlib) and runs it on the fixture's network against this server image.

@@ -51,6 +51,8 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                 names.Add("canAddSensors");
             if ((permissions & KeyPermissions.CanReadSensorData) != 0)
                 names.Add("canReadSensorData");
+            if ((permissions & KeyPermissions.CanSendLogs) != 0)
+                names.Add("canSendLogs");
 
             return [.. names];
         }
@@ -79,6 +81,9 @@ namespace HSMServer.Model.ManagementApi.AccessKeys
                         break;
                     case "canReadSensorData":
                         permissions |= KeyPermissions.CanReadSensorData;
+                        break;
+                    case "canSendLogs":
+                        permissions |= KeyPermissions.CanSendLogs;
                         break;
                     default:
                         unknownName = name;

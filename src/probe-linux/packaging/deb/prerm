@@ -7,6 +7,10 @@ if [ -d /run/systemd/system ]; then
             # The top disk I/O helper (#1547), enabled by install.sh where the config asks for it:
             # disabled here so no enablement link outlives the unit file.
             systemctl disable --now hsm-linux-probe-io.service >/dev/null 2>&1 || true
+            # The log shipper (#2040): removing the agent leaves no Vector running. Its helper
+            # first, so it does not start Vector again meanwhile.
+            systemctl disable --now hsm-linux-probe-logs.service >/dev/null 2>&1 || true
+            systemctl disable --now hsm-vector.service >/dev/null 2>&1 || true
             ;;
         upgrade)
             # Remember a running probe, so the new package's postinst starts it again: an upgrade
@@ -15,7 +19,28 @@ if [ -d /run/systemd/system ]; then
                 touch /run/hsm-linux-probe.restart-after-upgrade 2>/dev/null || true
             fi
             systemctl stop hsm-linux-probe.service >/dev/null 2>&1 || true
+            # The product-logs helper, which would otherwise restart the Vector stopped below.
+            if systemctl is-active --quiet hsm-linux-probe-logs.service; then
+                touch /run/hsm-linux-probe-logs.restart-after-upgrade 2>/dev/null || true
+            fi
+            systemctl stop hsm-linux-probe-logs.service >/dev/null 2>&1 || true
+            # The same for Vector, whose binary the upgrade replaces: the new agent reads the
+            # checkpoints of the Vector it ships, so the old one must not keep running. Its data
+            # directory (read positions, container buffer) stays.
+            if systemctl is-active --quiet hsm-vector.service; then
+                touch /run/hsm-vector.restart-after-upgrade 2>/dev/null || true
+            fi
+            systemctl stop hsm-vector.service >/dev/null 2>&1 || true
             ;;
     esac
 fi
+# The folders root bound for the two units (/run/hsm-linux-probe-view): their view units take
+# them away when they stop, this covers a stop that did not run that (no systemd, a unit that never stopped).
+# While the binary is still here: postrm only removes the folders left empty.
+case "$1" in
+    remove|deconfigure)
+        /usr/bin/hsm-linux-probe-logs --clear-view read >/dev/null 2>&1 || true
+        /usr/bin/hsm-linux-probe-logs --clear-view delete >/dev/null 2>&1 || true
+        ;;
+esac
 exit 0

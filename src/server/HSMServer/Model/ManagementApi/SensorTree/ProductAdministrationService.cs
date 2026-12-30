@@ -120,7 +120,8 @@ namespace HSMServer.Model.ManagementApi.SensorTree
             // The common duplicate case, answered before any state changes —
             // the web view model's UniqueValidation check (exact match, root
             // products, the same _productsByName index).
-            if (_cache.GetProductByName(trimmed) is not null)
+            // A log name of a product counts as its name (#2037).
+            if (_cache.GetNameHolder(trimmed) is not null)
                 return PolicyWriteResult<ProductDto>.Fail(PolicyWriteOutcome.Validation,
                     NameError(NameDuplicateMessage));
 

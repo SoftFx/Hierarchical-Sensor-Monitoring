@@ -103,6 +103,38 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
         }
 
 
+        [Theory]
+        [InlineData("/logs-gate")]
+        [InlineData("/LOGS-GATE")]
+        public async Task LegacyGuard_HsmBearerOnTheLogReadGate_PassesThrough(string path)
+        {
+            // The read gate of product logs (#2039): Caddy's forward_auth passes the
+            // reader's Authorization header, and an HSM token is a reader's credential
+            // there. The gate authenticates it itself.
+            var credential = ApiTokenMaterial.FormatToken(new string('A', 22), new string('B', 43));
+            var context = BuildContext(path, authorization: $"Bearer {credential}");
+
+            await new LegacyBearerGuardMiddleware(NextThatMarks).InvokeAsync(context);
+
+            Assert.True(context.Items.ContainsKey("reached"));
+        }
+
+        [Theory]
+        [InlineData("/logs-gate/x")]
+        [InlineData("/logs-gates")]
+        [InlineData("/logs/short/select/logsql/query")]
+        public async Task LegacyGuard_HsmBearerNearTheLogReadGate_IsAMisplacedToken(string path)
+        {
+            // The exemption is the exact path, as for /mcp.
+            var credential = ApiTokenMaterial.FormatToken(new string('A', 22), new string('B', 43));
+            var context = BuildContext(path, authorization: $"Bearer {credential}");
+
+            await new LegacyBearerGuardMiddleware(NextThatMarks).InvokeAsync(context);
+
+            Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+            Assert.False(context.Items.ContainsKey("reached"));
+        }
+
         [Fact]
         public async Task LegacyGuard_HsmBearerOnMcpSubPath_IsAMisplacedToken()
         {

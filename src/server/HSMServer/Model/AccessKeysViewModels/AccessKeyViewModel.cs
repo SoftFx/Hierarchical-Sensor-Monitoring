@@ -29,6 +29,12 @@ namespace HSMServer.Model.AccessKeysViewModels
 
         public string Permissions { get; private set; }
 
+        // The log store's write login can be fetched with such a key (#2037): administrators only see it.
+        public bool CanSendLogs { get; private set; }
+
+        // The log key of a product (#2034) has no right the edit form knows.
+        public bool IsLogKey { get; private set; }
+
         public string NodePath => ParentProduct?.FullPath;
 
         public string StatusTitle { get; private set; }
@@ -56,6 +62,8 @@ namespace HSMServer.Model.AccessKeysViewModels
         {
             DisplayName = accessKey.DisplayName;
             Permissions = BuildPermissions(accessKey.Permissions);
+            CanSendLogs = accessKey.Permissions.HasFlag(KeyPermissions.CanSendLogs);
+            IsLogKey = accessKey.Permissions == KeyPermissions.CanSendLogs;
             State = accessKey.State;
             StatusTitle = $"Status : {State}{Environment.NewLine}Expiration date : {ExpirationDate}";
 
@@ -68,7 +76,10 @@ namespace HSMServer.Model.AccessKeysViewModels
                 ? nameof(AccessKeyExpiration.Unlimited)
                 : expirationTime.ToDefaultFormat();
 
-        private static string BuildPermissions(KeyPermissions permissions) =>
-            permissions == AccessKeyModel.FullPermissions ? "Full" : permissions.ToString();
+        internal static string BuildPermissions(KeyPermissions permissions) =>
+            permissions == AccessKeyModel.FullPermissions ? "Full"
+            // What the right is: the key sends no log line, the agent gets its log settings with it (#2034).
+            : permissions == KeyPermissions.CanSendLogs ? "Log settings only (for an agent)"
+            : permissions.ToString().Replace(nameof(KeyPermissions.CanSendLogs), "log settings");
     }
 }

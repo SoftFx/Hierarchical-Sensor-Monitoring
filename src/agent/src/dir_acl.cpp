@@ -1,11 +1,14 @@
 #include "agent/dir_acl.hpp"
 
+#include "agent/vector_acl.hpp"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
 #include <aclapi.h>
+#include <sddl.h>
 
 namespace hsm::agent
 {
@@ -40,7 +43,7 @@ namespace hsm::agent
         }
     } // namespace
 
-    bool ApplyAgentDirectoryDacl(const std::wstring& path, std::string& error)
+    bool ApplyAgentDirectoryDacl(const std::wstring& path, std::string& error, VectorAccess vector_access)
     {
         // Refuse a junction / symlink: before #1279 Users could create entries under the data dir (and
         // anyone can create folders in %ProgramData%), so a non-admin could have pre-created the data
@@ -70,13 +73,31 @@ namespace hsm::agent
             return false;
         }
 
-        EXPLICIT_ACCESS_W entries[2] = {};
+        EXPLICIT_ACCESS_W entries[3] = {};
+        ULONG count = 2;
         FullControl(entries[0], system_sid);
         FullControl(entries[1], admins_sid);
 
-        // No old ACL to merge: the new DACL holds exactly these two ACEs.
+        // A SID that cannot be made costs Vector its read, never the folder its protection.
+        PSID vector_sid = nullptr;
+        if (vector_access != VectorAccess::None)
+        {
+            const std::string text = vector::ServiceSidString(L"HsmVector");
+            if (!text.empty() && ConvertStringSidToSidA(text.c_str(), &vector_sid))
+            {
+                const bool read = vector_access == VectorAccess::Read;
+                EXPLICIT_ACCESS_W& entry = entries[count++];
+                FullControl(entry, vector_sid);
+                entry.grfAccessPermissions = read ? vector::rights::kReadExecute : vector::rights::kPassThrough;
+                entry.grfInheritance = read ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
+                entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            }
+        }
+
+        // No old ACL to merge: the new DACL holds exactly these ACEs.
         PACL dacl = nullptr;
-        const DWORD built = SetEntriesInAclW(2, entries, nullptr, &dacl);
+        const DWORD built = SetEntriesInAclW(count, entries, nullptr, &dacl);
+        LocalFree(vector_sid);
         if (built != ERROR_SUCCESS)
         {
             error = Failure(path, "SetEntriesInAclW", built);

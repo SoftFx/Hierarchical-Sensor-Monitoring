@@ -1,4 +1,4 @@
-//! Probe logging: stderr (captured by the journal under systemd) plus an optional file.
+//! Probe logging: stderr (captured by the journal under systemd) and a file a day in the log folder.
 //!
 //! The collector's own diagnostics are routed into the same sink, so one file holds the whole
 //! story. The line format matches the collector's built-in file logger —
@@ -63,6 +63,8 @@ pub fn collector_message_level(level: LogLevel, message: &str) -> Level {
 pub struct Logger {
     min_level: Level,
     file: Option<Mutex<LogFile>>,
+    /// Where `file` is, when there is one.
+    directory: Option<std::path::PathBuf>,
     /// Test-only capture of every formatted line, so tests can assert on what was logged.
     #[cfg(test)]
     capture: Option<CaptureSink>,
@@ -104,10 +106,16 @@ impl Logger {
         });
         Self {
             min_level,
+            directory: directory.filter(|_| file.is_some()).map(Path::to_path_buf),
             file,
             #[cfg(test)]
             capture: None,
         }
+    }
+
+    /// The folder the log files are written to; `None` when the probe logs to stderr only.
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
     }
 
     /// A logger that also hands every line to `sink` (tests only).
@@ -116,6 +124,7 @@ impl Logger {
         Self {
             min_level,
             file: None,
+            directory: None,
             capture: Some(Box::new(sink)),
         }
     }

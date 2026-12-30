@@ -42,7 +42,7 @@
             </tr>
         </thead>
         <tbody>
-            @foreach (var key in Model.Keys)
+            @foreach (var key in Model.KeysFor(user))
             {
                 var isParentEditAvailable = key.ParentProduct is not null && key.ParentProduct.IsChangingAccessKeysAvailable(user);
 
@@ -156,9 +156,12 @@
                                     <i class="fa fa-ellipsis-vertical disabled" style="color: darkgrey"></i>
                                 }
                                 <ul id="dropdown_@key.Id" class='dropdown-menu overflow-auto' aria-labelledby="dropdownMenuButton">
-                                    <li>
-                                        <button id='changeAccessKey_@key.Id' class='dropdown-item'>Edit</button>
-                                    </li>
+                                    @if (!key.IsLogKey)
+                                    {
+                                        <li>
+                                            <button id='changeAccessKey_@key.Id' class='dropdown-item'>Edit</button>
+                                        </li>
+                                    }
                                     @if (key.State != KeyState.Expired)
                                     {
                                         <li>

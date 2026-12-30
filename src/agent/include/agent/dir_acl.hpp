@@ -3,15 +3,28 @@
 /// @file
 /// @brief Protected DACL for the agent data directory (#1279): only NT AUTHORITY\SYSTEM and
 /// BUILTIN\Administrators may access `%ProgramData%\HSM Agent`, because `config.json` there holds the
-/// product access key in cleartext. Windows-only.
+/// product access key in cleartext. Its `logs` folder is also readable for `NT SERVICE\HsmVector`, the
+/// account of the agent's Vector, which ships the agent's own log. Windows-only.
 
 #include <string>
 
 namespace hsm::agent
 {
+    /// What `NT SERVICE\HsmVector` may do with one of the agent's folders. The account exists only for that
+    /// service, which an administrator installs; where it is not installed the entry names nobody.
+    enum class VectorAccess
+    {
+        /// Nothing (no entry).
+        None,
+        /// Pass through this folder alone: not list it, not read what is in it.
+        PassThrough,
+        /// Read this folder and everything in it.
+        Read,
+    };
+
     /// Replace the DACL of directory `path` with a **protected** one (inheritance from the parent is
     /// blocked) that grants full control to `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` only,
-    /// both inheritable to sub-folders and files (OI)(CI). Every other ACE — `Users`,
+    /// both inheritable to sub-folders and files (OI)(CI), and `vector` to the agent's Vector. Every other ACE — `Users`,
     /// `Authenticated Users`, `Everyone`, `CREATOR OWNER`, any operator-added ACE — is dropped.
     ///
     /// Trustees are built from well-known SIDs (`CreateWellKnownSid`), never account names, so the
@@ -29,5 +42,5 @@ namespace hsm::agent
     ///
     /// Idempotent: re-applying to an already-hardened directory changes nothing. Returns false and
     /// fills `error` (UTF-8, includes the Win32 error code) on any failure; never throws.
-    bool ApplyAgentDirectoryDacl(const std::wstring& path, std::string& error);
+    bool ApplyAgentDirectoryDacl(const std::wstring& path, std::string& error, VectorAccess vector = VectorAccess::None);
 } // namespace hsm::agent

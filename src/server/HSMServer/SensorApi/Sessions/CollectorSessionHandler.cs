@@ -307,7 +307,8 @@ namespace HSMServer.SensorApi.Sessions
                     ReadFact(context, SessionProtocol.CollectorKindHeader),
                     ReadFact(context, SessionProtocol.CollectorVersionHeader),
                     ReadFact(context, SessionProtocol.AgentVersionHeader),
-                    _time.GetUtcNow().UtcDateTime);
+                    _time.GetUtcNow().UtcDateTime,
+                    agentPlatform: ReadFact(context, SessionProtocol.AgentPlatformHeader));
 
                 _registry.Register(session);
                 SessionProtocol.MarkUpgraded(context);

@@ -20,7 +20,11 @@
         <div class="mb-3" id="ssoError" style="color: red">@Model.SsoError</div>
     }
     <div>
-        <form method="post" action="@nameof(AccountController.Authenticate)" enctype="application/x-www-form-urlencoded">
+        <form method="post" action="@nameof(AccountController.Authenticate)" enctype="application/x-www-form-urlencoded" id="loginForm">
+            @if (Model.ReturnUrl != null)
+            {
+                <input type="hidden" name="returnUrl" id="returnUrlInput" value="@Model.ReturnUrl" />
+            }
             <div class="mb-1">
                 <input class="form-control" placeholder="Username" name="username" id="usernameInput"
                        value="@Model.Username" type="text" /><br />
@@ -42,5 +46,15 @@
         {
             <span style="color: red; font-size: large; font-weight:normal">@TempData["ErrorMessage"].ToString()</span>
         }
+
+        <script>
+            // The log store's web UI keeps its query after '#', which the server never sees: send it with the return.
+            document.getElementById('loginForm').addEventListener('submit', function () {
+                var field = document.getElementById('returnUrlInput');
+
+                if (field && field.value.indexOf('#') < 0 && window.location.hash)
+                    field.value += window.location.hash;
+            });
+        </script>
     </div>
 </div>

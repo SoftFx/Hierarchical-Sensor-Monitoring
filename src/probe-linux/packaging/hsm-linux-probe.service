@@ -55,6 +55,13 @@ LogsDirectory=hsm-linux-probe
 LogsDirectoryMode=0750
 
 LoadCredential=access-key:/etc/hsm-linux-probe/access-key
+# The access keys of other products this host's agent may serve (#2118 part 6a), from systemd's
+# credential store: /etc/credstore/hsm-linux-probe.product-keys (root's, 0400; written by
+# `hsm-linux-probe-logs --add-product-key`). Named by its store name, not a path: for that form a
+# missing file is not fatal, so a host without one, or whose file was removed, starts the probe as
+# before (a missing absolute path would stop the unit). The copy is made at start: a change is seen
+# after `systemctl restart hsm-linux-probe`, which the command runs.
+LoadCredential=product-keys:hsm-linux-probe.product-keys
 
 # --- Hardening (§4.3) ---------------------------------------------------------------------------
 NoNewPrivileges=yes

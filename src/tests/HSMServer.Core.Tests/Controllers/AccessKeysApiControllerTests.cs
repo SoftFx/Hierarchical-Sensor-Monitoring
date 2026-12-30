@@ -85,7 +85,7 @@ namespace HSMServer.Core.Tests.Controllers
         }
 
         private AccessKeysApiController CreateController() =>
-            new(new AccessKeysReadService(_cache.Object, _authorization.Object),
+            new(new AccessKeysReadService(_cache.Object, _authorization.Object, _users.Object),
                 new AccessKeysAdministrationService(_cache.Object, _authorization.Object,
                     _users.Object, _journal.Object))
             {
@@ -272,7 +272,7 @@ namespace HSMServer.Core.Tests.Controllers
                 .Returns((AccessKeyModel k) => k);
 
             var controller = new AccessKeysApiController(
-                new AccessKeysReadService(_cache.Object, _authorization.Object),
+                new AccessKeysReadService(_cache.Object, _authorization.Object, _users.Object),
                 new AccessKeysAdministrationService(_cache.Object, _authorization.Object,
                     _users.Object, _journal.Object))
             {
@@ -578,6 +578,206 @@ namespace HSMServer.Core.Tests.Controllers
             product.AccessKeys.TryRemove(vanished.Id, out _);
 
             Assert.Equal(404, StatusCodeOf(CreateController().DeleteAccessKey(product.Id, vanished.Id)));
+        }
+
+
+        // === "May send logs" (#2037): an administrator's to grant or remove ===
+
+        private AccessKeysApiController CreateController(bool ownerIsAdmin)
+        {
+            var ownerId = Guid.NewGuid();
+
+            _users.Setup(u => u[ownerId]).Returns(new User("the-owner") { Id = ownerId, IsAdmin = ownerIsAdmin });
+
+            var controller = CreateController();
+            controller.ControllerContext.HttpContext.User = BuildPrincipal(ownerId);
+
+            return controller;
+        }
+
+        private Func<Core.Cache.UpdateEntities.AccessKeyUpdate> CaptureUpdate(AccessKeyModel key)
+        {
+            Core.Cache.UpdateEntities.AccessKeyUpdate applied = default;
+
+            _cache.Setup(c => c.UpdateAccessKey(It.IsAny<Core.Cache.UpdateEntities.AccessKeyUpdate>()))
+                .Callback<Core.Cache.UpdateEntities.AccessKeyUpdate>(u => applied = u)
+                .Returns((Core.Cache.UpdateEntities.AccessKeyUpdate u) =>
+                {
+                    key.Update(u);
+
+                    return key;
+                });
+
+            return () => applied;
+        }
+
+        [Fact]
+        public void SendLogs_IsNotAPartOfFullPermissions()
+        {
+            Assert.Equal(15, (int)AccessKeyModel.FullPermissions);
+            Assert.False(AccessKeyModel.FullPermissions.HasFlag(KeyPermissions.CanSendLogs));
+        }
+
+        // Bit 16 was CanUseGrafana in server 3.16.3 (FullPermissions 31), and servers 2.11.6..2.12.2 stored their default
+        // keys as 16: keys with that bit are in databases, so the log permission is a bit no release ever wrote.
+        [Fact]
+        public void SendLogs_IsABitNoReleaseEverWrote()
+        {
+            Assert.Equal(32, (long)KeyPermissions.CanSendLogs);
+            Assert.Equal(0, (long)KeyPermissions.CanSendLogs & 31);
+        }
+
+        [Theory]
+        [InlineData(16L, new string[0])]
+        [InlineData(31L, new[] { "canSendSensorData", "canAddNodes", "canAddSensors", "canReadSensorData" })]
+        public void AStoredKeyWithBit16_DoesNotSendLogs_AndReadsAsBefore(long stored, string[] permissions)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "old", (KeyPermissions)stored);
+
+            Assert.False(key.Permissions.HasFlag(KeyPermissions.CanSendLogs));
+
+            var result = CreateController(ownerIsAdmin: true).GetProductAccessKey(product.Id, key.Id);
+            var dto = Assert.IsType<AccessKeyDto>(Assert.IsType<OkObjectResult>(result).Value);
+
+            Assert.Equal(permissions, dto.Permissions);
+        }
+
+        [Theory]
+        [InlineData(16L, false)]
+        [InlineData(31L, false)]
+        [InlineData(16L, true)]
+        [InlineData(31L, true)]
+        public void EditingAStoredKeyWithBit16_DoesNotAddSendLogs(long stored, bool administrator)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "old", (KeyPermissions)stored);
+            var applied = CaptureUpdate(key);
+
+            Assert.IsType<OkObjectResult>(CreateController(ownerIsAdmin: administrator).UpdateAccessKey(product.Id, key.Id,
+                new UpdateAccessKeyRequestDto { Permissions = ["canSendSensorData"] }));
+
+            Assert.Equal(KeyPermissions.CanSendSensorData, applied().Permissions);
+            Assert.False(key.Permissions.HasFlag(KeyPermissions.CanSendLogs));
+        }
+
+        [Fact]
+        public void CreateAccessKey_WithSendLogs_IsRefusedToANonAdministrator_AndGrantedByAnAdministrator()
+        {
+            var product = AddProduct("Alpha");
+
+            _cache.Setup(c => c.AddAccessKey(It.IsAny<AccessKeyModel>())).Returns((AccessKeyModel k) => k);
+
+            var request = new CreateAccessKeyRequestDto { DisplayName = "agent", Permissions = ["canSendSensorData", "canSendLogs"] };
+
+            var refused = CreateController(ownerIsAdmin: false).CreateAccessKey(product.Id, request);
+            Assert.Equal(400, StatusCodeOf(refused));
+            Assert.Contains(AccessKeysAdministrationService.SendLogsAdminOnlyMessage, FieldErrorsOf(refused, "permissions"));
+            _cache.Verify(c => c.AddAccessKey(It.IsAny<AccessKeyModel>()), Times.Never());
+
+            var granted = Assert.IsType<AccessKeyDto>(Assert.IsType<CreatedAtActionResult>(
+                CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, request)).Value);
+            Assert.Equal(["canSendSensorData", "canSendLogs"], granted.Permissions);
+        }
+
+        // The log store's write login can be fetched with such a key (#2034).
+        [Theory]
+        [InlineData(true, 3)]
+        [InlineData(false, 1)]
+        public void ListAccessKeys_AKeyThatGetsTheLogSettings_IsForAdministratorsOnly(bool administrator, int expected)
+        {
+            var product = AddProduct("Alpha");
+            var plain = AddKey(product, "app");
+            AddKey(product, "Logs", KeyPermissions.CanSendLogs);
+            AddKey(product, "agent", KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs);
+
+            var page = Assert.IsType<ApiPageDto<AccessKeyDto>>(Assert.IsType<OkObjectResult>(
+                CreateController(administrator).GetProductAccessKeys(product.Id)).Value);
+
+            Assert.Equal((expected, expected), (page.TotalCount, page.Items.Count));
+            Assert.Contains(page.Items, k => k.Id == plain.Id);
+        }
+
+        [Theory]
+        [InlineData(KeyPermissions.CanSendLogs, "canSendLogs")]
+        [InlineData(KeyPermissions.CanSendSensorData, "canSendSensorData")]
+        public void TheJournal_NamesAKey_WithoutItsId(KeyPermissions permission, string permissionName)
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "Logs", permission);
+
+            _cache.Setup(c => c.AddAccessKey(It.IsAny<AccessKeyModel>())).Returns((AccessKeyModel k) => k);
+            _cache.Setup(c => c.RemoveAccessKey(key.Id)).Returns(key);
+
+            CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, new CreateAccessKeyRequestDto { DisplayName = "Logs 2", Permissions = [permissionName] });
+            CreateController(ownerIsAdmin: true).DeleteAccessKey(product.Id, key.Id);
+
+            Assert.Equal(["Logs 2", "Logs"], _journalRecords.Select(r => r.NewValue ?? r.OldValue));
+        }
+
+        [Fact]
+        public void CreateAccessKey_TheDefaultProfile_DoesNotSendLogs()
+        {
+            var product = AddProduct("Alpha");
+
+            _cache.Setup(c => c.AddAccessKey(It.IsAny<AccessKeyModel>())).Returns((AccessKeyModel k) => k);
+
+            var dto = Assert.IsType<AccessKeyDto>(Assert.IsType<CreatedAtActionResult>(
+                CreateController(ownerIsAdmin: true).CreateAccessKey(product.Id, new CreateAccessKeyRequestDto { DisplayName = "agent" })).Value);
+
+            Assert.DoesNotContain("canSendLogs", dto.Permissions);
+        }
+
+        [Fact]
+        public void UpdateAccessKey_ANonAdministratorsList_KeepsTheKeysOwnSendLogsBit()
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "agent", KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs);
+            var applied = CaptureUpdate(key);
+
+            var result = CreateController(ownerIsAdmin: false).UpdateAccessKey(product.Id, key.Id,
+                new UpdateAccessKeyRequestDto { Permissions = ["canSendSensorData", "canAddNodes"] });
+
+            Assert.IsType<OkObjectResult>(result);
+            Assert.Equal(KeyPermissions.CanSendSensorData | KeyPermissions.CanAddNodes | KeyPermissions.CanSendLogs, applied().Permissions);
+        }
+
+        [Fact]
+        public void UpdateAccessKey_ANonAdministratorNamingSendLogs_OnAKeyWithoutIt_IsRefused()
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "agent", KeyPermissions.CanSendSensorData);
+
+            var result = CreateController(ownerIsAdmin: false).UpdateAccessKey(product.Id, key.Id,
+                new UpdateAccessKeyRequestDto { Permissions = ["canSendSensorData", "canSendLogs"] });
+
+            Assert.Equal(400, StatusCodeOf(result));
+            Assert.Contains(AccessKeysAdministrationService.SendLogsAdminOnlyMessage, FieldErrorsOf(result, "permissions"));
+            _cache.Verify(c => c.UpdateAccessKey(It.IsAny<Core.Cache.UpdateEntities.AccessKeyUpdate>()), Times.Never());
+        }
+
+        [Fact]
+        public void UpdateAccessKey_AnAdministrator_RemovesSendLogs()
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "agent", KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs);
+            var applied = CaptureUpdate(key);
+
+            Assert.IsType<OkObjectResult>(CreateController(ownerIsAdmin: true).UpdateAccessKey(product.Id, key.Id,
+                new UpdateAccessKeyRequestDto { Permissions = ["canSendSensorData"] }));
+
+            Assert.Equal(KeyPermissions.CanSendSensorData, applied().Permissions);
+        }
+
+        [Fact]
+        public void SendLogs_RoundTripsThroughTheStoredKey()
+        {
+            var product = AddProduct("Alpha");
+            var key = AddKey(product, "agent", KeyPermissions.CanSendSensorData | KeyPermissions.CanSendLogs);
+
+            var reloaded = new AccessKeyModel(key.ToAccessKeyEntity());
+
+            Assert.True(reloaded.Permissions.HasFlag(KeyPermissions.CanSendLogs));
         }
     }
 }

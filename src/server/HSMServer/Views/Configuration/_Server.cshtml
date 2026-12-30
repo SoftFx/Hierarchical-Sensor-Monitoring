@@ -51,6 +51,26 @@
     </div>
 </div>
 
+@if (Model.ShowLogsAddress)
+{
+    <h6 class="mt-2">Logs</h6>
+
+    <div class="row mt-2">
+        <div class="col-2">
+            <label class="col-form-label" asp-for="LogsAddress"></label>
+        </div>
+        <div class="col">
+            <input class="form-control" asp-for="LogsAddress" placeholder="@LogsUiConfig.AddressExample">
+            <span class="text-danger" asp-validation-for="LogsAddress"></span>
+        </div>
+    </div>
+    <div class="row">
+        <div class="offset-2 col-10">
+            <label class="note">Open logs opens the logs at this address. Empty: the address HSM is opened at.</label>
+        </div>
+    </div>
+}
+
 <div class="d-flex justify-content-end mt-2">
     <button type="submit" class="btn btn-primary independentSizeButton mt-1">Save</button>
 </div>

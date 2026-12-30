@@ -33,7 +33,11 @@ namespace HSMServer.SensorApi
     // `_tableLimits` are the limits a table registration is checked against (the configured
     // TableSensors section): its column count and the byte length of its path. Required, so that
     // a construction site cannot fall back to the defaults without saying so.
-    public sealed class SensorIngestionService(ITreeValuesCache _cache, ISensorApiTelemetry _telemetry, TableBlockLimits _tableLimits)
+    //
+    // `_moduleFolders` takes the log folder a module reports (#2118, part 4); without it the
+    // report is refused as a command this server does not take.
+    public sealed class SensorIngestionService(ITreeValuesCache _cache, ISensorApiTelemetry _telemetry, TableBlockLimits _tableLimits,
+        HSMServer.Core.ProductLogs.IModuleFolderReports _moduleFolders = null)
     {
         public const string InvalidRequest = "Public API request info not found";
         public const string UnsupportedCommand = "This type of command is not supported";
@@ -168,12 +172,45 @@ namespace HSMServer.SensorApi
         // previousPathsApplied: the batch's sensor moves were already made by ApplyPreviousPathsAsync.
         public async Task<string> ApplyCommandAsync(PublicApiRequestInfo info, CommandRequestBase command, bool previousPathsApplied = false)
         {
+            if (command is LogFolderRequest logFolder)
+                return ReportLogFolder(info, logFolder);
+
             if (command is not AddOrUpdateSensorRequest sensorUpdate)
                 return UnsupportedCommand;
 
             var result = await AddOrUpdateSensorAsync(info, sensorUpdate, previousPathsApplied);
 
             return result.IsOk ? null : result.Error;
+        }
+
+        // A module's log folder (#2118, part 4), for the product of the key that sent it, from the
+        // host the collector names (its computer name; none: every host of the product). A refusal
+        // is the returned error, and so are the declared kinds left out of a report that was taken
+        // (part 5a); a fault of the server (the write failed) leaves as an exception.
+        // The report changes what the product's agents read, so it takes the permission a
+        // registration of a new sensor takes: a key that may only read (or only send values) is refused.
+        private string ReportLogFolder(PublicApiRequestInfo info, LogFolderRequest report)
+        {
+            if (info is null)
+                return InvalidRequest;
+
+            if (_moduleFolders is null)
+                return UnsupportedCommand;
+
+            if (!info.Key.IsValid(HSMServer.Core.Model.KeyPermissions.CanAddSensors, out var keyProblem))
+                return $"The log folder report is refused: {keyProblem}";
+
+            // The kinds the module declared (part 5a): checked and stored with its row, read from part 5c.
+            var kinds = report.Kinds?.Select(k => k is null ? null : new HSMServer.Core.ProductLogs.LogDeclaredKind
+            {
+                Name = k.Name,
+                Mask = k.Mask,
+                StartPattern = k.StartPattern,
+                Vrl = k.Vrl,
+            }).ToList();
+
+            return _moduleFolders.ReportModuleFolder(info.Product.Id, report.ComputerName, report.Module, report.Folder,
+                HSMServer.Core.TableOfChanges.InitiatorInfo.AsCollector(info.Key.DisplayName, false), kinds);
         }
 
         public async Task<TaskResult> AddOrUpdateSensorAsync(PublicApiRequestInfo info, AddOrUpdateSensorRequest request,

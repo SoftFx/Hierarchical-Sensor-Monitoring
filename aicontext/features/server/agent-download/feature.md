@@ -74,6 +74,14 @@ pure-native exe's own `--install`. No .NET runtime, no C#/MSI installer is produ
   `Update_NamesTheCommandAndTheInstallScript_NotTheDeletedScript`. A bare
   double-click on the exe shows a matching message box (`../../agent/feature.md` → *Service model*).
 
+- **Vector in the bundle (#2040, not yet).** The generated install script passes a bundle's
+  `vector\` folder to `hsm-agent.exe --install --vector-from` when it holds `vector\bin\vector.exe`
+  (`AgentInstallerBundle.VectorFolder`, pinned by `InstallScript_HandsTheBundledVectorToInstall`), and
+  agent releases from 0.7.0 publish that folder as `hsm-agent-vector.zip`. The zip built here does not
+  carry it yet: staging the asset in `server-build.yml` and adding its entries (plus the README lines and
+  the MPL-2.0 notice) is a follow-up once `agent-release.txt` names a release that has it. Until then the
+  script runs a plain `--install`, as before. See `../../agent/feature.md` → *Product logs*.
+
 ## Key components
 
 | Component | Location |

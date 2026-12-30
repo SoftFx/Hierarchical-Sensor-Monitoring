@@ -24,9 +24,10 @@ namespace HSMServer.Core.Model.Requests
             Response = new Dictionary<string, string>();
         }
 
+        // Written to the server log by the queue: the key is the caller's credential and stays out of it.
         public override string ToString()
         {
-            return $"Key = {Key}, ProductId = {ProductId}, Count = { (Values is List<SensorValueBase> list ? list.Count : string.Empty) }";
+            return $"ProductId = {ProductId}, Count = { (Values is List<SensorValueBase> list ? list.Count : string.Empty) }";
         }
     }
 }

@@ -1,0 +1,30 @@
+# systemd unit for the folders the product logs helper binds its deletion roots from (#2040,
+# third review).
+#
+# The .deb installs it as /lib/systemd/system/hsm-linux-probe-logs-view.service, static:
+# hsm-linux-probe-logs.service requires it and is ordered after it, and it is part of that unit,
+# so a start, stop or restart of the helper makes the view again from
+# /etc/hsm-linux-probe/logs-policy.json or takes it away.
+#
+# What it makes, as root in the host's mount namespace: /run/hsm-linux-probe-view/delete/<root>
+# for every outermost deletionRoots entry that no other user can replace (no link in its path,
+# every folder above it root's and not writable by group or others, a sticky one aside), a bind of
+# the folder it checked, remounted nosymfollow,nosuid,nodev,noexec. The helper's policy drop-in
+# binds each root writable from there (BindPaths=), never ReadWritePaths=, which follows a link
+# put in a root's place. A root that fails the check is not bound and is reported.
+#
+# A unit of its own, like hsm-vector-view.service: the helper's own commands run inside its
+# sandbox.
+
+[Unit]
+Description=HSM Linux probe: the log folders the product logs helper may delete in (bind view)
+Documentation=https://github.com/SoftFx/Hierarchical-Sensor-Monitoring/blob/master/src/probe-linux/README.md
+After=local-fs.target
+Before=hsm-linux-probe-logs.service
+PartOf=hsm-linux-probe-logs.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/hsm-linux-probe-logs --prepare-view delete
+ExecStop=/usr/bin/hsm-linux-probe-logs --clear-view delete

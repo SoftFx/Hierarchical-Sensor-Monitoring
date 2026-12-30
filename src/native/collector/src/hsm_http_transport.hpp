@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -31,8 +32,20 @@ namespace hsm::http
         bool cancelled_unsent = false;
         // Response headers captured by the libcurl header callback. Names are lowercased.
         std::vector<HttpHeader> response_headers;
+        // A GET with a body limit (GetLimits) whose answer was larger: the transfer was ended,
+        // transport_ok is false and the body is empty.
+        bool body_too_large = false;
 
         bool IsSuccess() const { return transport_ok && status_code >= 200 && status_code < 300; }
+    };
+
+    // What a host's GET may take (#2040): the largest body it accepts, and a check that ends the
+    // transfer when it answers true (polled by libcurl's progress callback, about once a second
+    // and on every chunk).
+    struct GetLimits
+    {
+        size_t max_body_bytes = 0; // 0: no limit
+        std::function<bool()> should_cancel;
     };
 
     // One transport per collector. Each call takes the kept libcurl easy handle (creating one when
@@ -69,6 +82,9 @@ namespace hsm::http
             const std::vector<HttpHeader>& headers,
             int64_t timeout_ms);
         HttpResponse Get(const std::string& url, const std::vector<HttpHeader>& headers);
+        // A GET whose body is refused past `limits.max_body_bytes` (CURLOPT_MAXFILESIZE_LARGE for a
+        // declared length, the write callback for the rest) and which `limits.should_cancel` ends.
+        HttpResponse Get(const std::string& url, const std::vector<HttpHeader>& headers, const GetLimits& limits);
 
         void Cancel();
         void ResetCancel();
@@ -95,7 +111,8 @@ namespace hsm::http
             const std::vector<HttpHeader>& headers,
             int64_t timeout_ms,
             bool is_post,
-            const std::string& body);
+            const std::string& body,
+            const GetLimits* limits = nullptr);
 
         Handle AcquireHandle();
         void ReleaseHandle(Handle handle, bool reusable);

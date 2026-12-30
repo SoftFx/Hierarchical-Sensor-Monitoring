@@ -1,0 +1,9 @@
+{
+  "sinkHosts": [],
+  "readRoots": ["/var/log/hsm"],
+  "deletionRoots": ["/var/log/hsm"],
+  "minRetentionSecs": 3600,
+  "deleteUndelivered": true,
+  "journaldUnits": [],
+  "containers": []
+}

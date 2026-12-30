@@ -35,6 +35,8 @@ namespace HSMServer.Core.Model.Policies
 
         internal override Policy AddLargeFileAlert() => null;
 
+        internal override Policy AddServerDefaultAlert(string template) => null;
+
         internal override void ApplyPolicies(List<string> policyIds, Dictionary<string, PolicyEntity> allPolicies)
         {
             // A table sensor is never given a policy; one on its entity was written by hand or by a bug.

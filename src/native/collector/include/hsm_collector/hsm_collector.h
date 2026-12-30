@@ -17,7 +17,7 @@ extern "C"
    returns the packed value at runtime; HSM_COLLECTOR_VERSION_STRING is the "MAJOR.MINOR.PATCH" form
    reported as the ".module/Collector version" sensor. */
 #define HSM_COLLECTOR_VERSION_MAJOR 0
-#define HSM_COLLECTOR_VERSION_MINOR 19
+#define HSM_COLLECTOR_VERSION_MINOR 21
 #define HSM_COLLECTOR_VERSION_PATCH 0
 #define HSM_COLLECTOR_VERSION \
     ((HSM_COLLECTOR_VERSION_MAJOR * 10000) + (HSM_COLLECTOR_VERSION_MINOR * 100) + HSM_COLLECTOR_VERSION_PATCH)
@@ -782,6 +782,20 @@ hsm_result_t hsm_collector_get_registration_json(
    concurrently with Start and Stop; never throws across the boundary. */
 hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const char* folder);
 
+/* hsm_collector_report_log_folder for a host and module other than the options' (since 0.21.0): a
+   program whose sensors are under one node and whose logs are known to the server under another name
+   (the HSM agents: their own logs are the module "agent" of the host they run on, whatever their
+   `module` and `computer_name` options say). NULL: the option's value; a computer_name of "" names no
+   host. Everything else is hsm_collector_report_log_folder's: the collector keeps one report, so the last call of
+   either wins, and the sensors stay where they are.
+   - HSM_RESULT_INVALID_ARGUMENT: as hsm_collector_report_log_folder, or a module that is whitespace-only.
+   - HSM_RESULT_INVALID_STATE: a NULL module in a collector without one, or a disposed collector. */
+hsm_result_t hsm_collector_report_log_folder_for(
+    hsm_collector_t* collector,
+    const char* computer_name,
+    const char* module,
+    const char* folder);
+
 /* A kind of logs the module declares in its folder (#2118, since 0.19.0): the shape of a kind of a
    product type's tree on the server, with its parsing inline. All strings are UTF-8, read during the
    call only (copied); the caller keeps ownership.
@@ -1177,6 +1191,37 @@ typedef void (*hsm_server_directive_callback_t)(
 hsm_result_t hsm_collector_set_server_directive_handler(
     hsm_collector_t* collector,
     hsm_server_directive_callback_t callback,
+    void* user_data);
+
+/* One GET on this collector's server (#2040, since 0.20.0): how a host fetches what a directive
+   names (e.g. the agents' host log configuration) over the collector's own server address, TLS
+   settings (peer and host verification unless allow_untrusted_server_certificate) and request
+   timeout, with its access key ("Key"), "ClientName" and the extra request headers. `path` is
+   appended to the server root ("<scheme>://<host>[:<port>]"): it starts with '/', is at most 2048
+   printable ASCII characters without spaces, and its query may carry arguments. No redirect is
+   followed. The body is refused past `max_body_bytes` (> 0): HSM_RESULT_LIMIT_EXCEEDED.
+   `should_cancel` (NULL: none) is polled during the transfer, about once a second; true ends it
+   (HSM_RESULT_INTERNAL_ERROR, like any failed transfer: no answer, connection or TLS refused,
+   timeout; hsm_collector_last_error says which). When an answer came, `on_response` is called once,
+   on the calling thread, with its HTTP status (any) and body (valid for the call only), and the
+   result is HSM_RESULT_OK. Blocks the calling thread for up to the request timeout: never call it
+   from a collector callback (the directive handler, the logger). Callable in any state but
+   Disposed (HSM_RESULT_INVALID_STATE), and HSM_RESULT_INVALID_STATE in a build without
+   HSM_COLLECTOR_HTTP. Nothing is logged: the host reports the outcome. */
+typedef void (*hsm_server_get_response_callback_t)(
+    int32_t status,
+    const char* body,
+    size_t body_length,
+    void* user_data);
+
+typedef bool (*hsm_server_get_cancel_callback_t)(void* user_data);
+
+hsm_result_t hsm_collector_server_get(
+    hsm_collector_t* collector,
+    const char* path,
+    size_t max_body_bytes,
+    hsm_server_get_response_callback_t on_response,
+    hsm_server_get_cancel_callback_t should_cancel,
     void* user_data);
 
 size_t hsm_collector_sent_count(const hsm_collector_t* collector);

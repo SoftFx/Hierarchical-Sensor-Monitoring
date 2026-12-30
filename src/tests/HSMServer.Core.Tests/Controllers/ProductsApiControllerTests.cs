@@ -441,6 +441,7 @@ namespace HSMServer.Core.Tests.Controllers
         public async System.Threading.Tasks.Task CreateProduct_DuplicateRootName_Is400WithTheWebMessage()
         {
             _cache.Setup(c => c.GetProductByName("Alpha")).Returns(BuildRoot("Alpha", Guid.NewGuid()));
+            _cache.Setup(c => c.GetNameHolder("Alpha")).Returns(Guid.NewGuid());
 
             var result = await CreateController().CreateProduct(new CreateProductRequestDto { Name = "Alpha" });
 

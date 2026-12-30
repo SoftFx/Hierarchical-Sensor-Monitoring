@@ -115,7 +115,8 @@ namespace HSMServer.Core.Tests.Infrastructure
 
         internal static void TestAccessKeyModel(ProductModel expected, AccessKeyModel actual)
         {
-            var fullPermissions = (KeyPermissions)(1 << Enum.GetValues<KeyPermissions>().Length) - 1;
+            // The default key has the four permissions it always had; log sending is granted on its own (#2037).
+            var fullPermissions = AccessKeyModel.FullPermissions;
 
             Assert.NotNull(actual);
             Assert.Equal(expected.AuthorId, actual.AuthorId);

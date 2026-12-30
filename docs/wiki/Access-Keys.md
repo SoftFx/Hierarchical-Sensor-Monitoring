@@ -14,7 +14,8 @@ the key. The same list for one product is in the product's settings, section **A
 The list also shows when a key was last used and from which address. Use it to find keys nobody needs, or
 to check that a new source has connected.
 
-**Everyone with a role on a product, a Viewer too, can see and copy its keys.**
+**Everyone with a role on a product, a Viewer too, can see and copy its keys.** Keys with `canSendLogs` are the
+exception: only administrators see them.
 
 ## Make a key
 
@@ -53,7 +54,8 @@ In the menu at the end of the key's row:
 | **Remove** | The key is gone for good. The sensors and their history stay. |
 
 **When a key has leaked:** make a new key, put it into the source, check that the source sends with it, then
-block the old one. Remove it when nothing is missing.
+block the old one. Remove it when nothing is missing. For a log key follow the order in
+[Product Logs](Product-Logs) instead.
 
 ## Keys for "All products" do not work
 

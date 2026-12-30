@@ -61,6 +61,40 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
         std::path::Path::new(probe_only::top_disk_io::SNAPSHOT),
         &logger,
     ));
+    // Before Start: the directive handler and the agent-version header (#2040 part L3).
+    let delivery = probe_only::log_configuration::register(
+        &collector,
+        &config.product_logs,
+        PROBE_VERSION,
+        &logger,
+    )
+    .map(|(fetcher, delivery)| {
+        probe_only_sources.push(fetcher);
+        delivery
+    });
+    probe_only_sources.extend(probe_only::product_logs::register(
+        &collector,
+        &config.product_logs,
+        std::path::Path::new(probe_only::product_logs::STATUS),
+        delivery,
+        &logger,
+    ));
+    // The keys of other products (#2118 part 6a): each checked with the probe's own options; the
+    // products they serve fetched with each one's key and shipped (part 6c).
+    probe_only_sources.extend(probe_only::product_keys::register(
+        &collector,
+        &config.product_logs,
+        collector_options(config, "-"),
+        secret::resolve_key_path(
+            &config.hsm.access_key_file,
+            std::env::var_os("CREDENTIALS_DIRECTORY").as_deref(),
+        )
+        .ok(),
+        std::path::Path::new(probe_only::product_logs::STATUS),
+        &logger,
+    ));
+
+    report_own_logs(&collector, config, &logger);
 
     logger.info(format!(
         "starting: collector {} -> {}:{} (sensors under {})",
@@ -125,6 +159,33 @@ pub fn run(config: &Config, logger: Arc<Logger>) -> Result<(), Box<dyn std::erro
     });
 
     Ok(())
+}
+
+/// The module the agents' own logs are known by on the server, whatever the collector's module is:
+/// the module of the template "HSM Agent template" the server ships.
+const LOG_MODULE: &str = "agent";
+
+/// Tell the server where this agent's own log files are, for this agent's product only. Named by the
+/// host they are on (the collector's computer name is empty by default), so that another agent of the
+/// same product does not set this folder aside. Nothing is reported while product logs are off here or
+/// the probe writes no file: the product then stays as it is.
+fn report_own_logs(collector: &Collector, config: &Config, logger: &Logger) {
+    let Some(folder) = own_log_folder(config, logger) else {
+        return;
+    };
+    let host = hsm_linux_probe_logs::host_config::this_host_names()
+        .into_iter()
+        .next();
+    if let Err(error) =
+        collector.report_log_folder_for(host.as_deref(), LOG_MODULE, &folder.to_string_lossy())
+    {
+        logger.error(format!("cannot report the agent's log folder: {error}"));
+    }
+}
+
+/// The folder to report: the one the log files are written to, wherever the configuration puts it.
+fn own_log_folder<'a>(config: &Config, logger: &'a Logger) -> Option<&'a std::path::Path> {
+    logger.directory().filter(|_| config.product_logs.enabled)
 }
 
 /// How long a stop waits for the probe-only source threads before draining without them.
@@ -399,6 +460,33 @@ mod tests {
     use super::*;
     use crate::config::ProbeConfig;
     use crate::logging::Level;
+
+    /// What a host's configuration says of its log files stays after an upgrade: its own folder is
+    /// the one reported, `null` (journal only), a folder that cannot be written and product logs
+    /// that are off report none.
+    #[test]
+    fn the_folder_of_the_configured_log_files_is_reported_and_null_reports_none() {
+        let work = std::env::temp_dir().join(format!("hsm-own-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let own = work.join("own");
+        let file = work.join("a-file");
+        std::fs::write(&file, "").unwrap();
+        let reported = |directory: Option<&std::path::Path>, enabled: bool| {
+            let config = serde_json::json!({
+                "hsm": { "address": "https://hsm.example.com", "port": 443, "accessKeyFile": "/k" },
+                "logging": { "directory": directory },
+                "productLogs": { "enabled": enabled },
+            });
+            let config = Config::parse(&config.to_string()).expect("parse");
+            let logger = Logger::new(Level::Error, config.logging.directory.as_deref());
+            own_log_folder(&config, &logger).map(std::path::Path::to_path_buf)
+        };
+        assert_eq!(reported(Some(&own), true), Some(own.clone()));
+        assert_eq!(reported(Some(&own), false), None);
+        assert_eq!(reported(None, true), None);
+        assert_eq!(reported(Some(&file.join("below")), true), None);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
 
     fn test_collector(port: u16) -> Collector {
         let mut options = CollectorOptions::new("unit-test-key", "http://127.0.0.1", port);

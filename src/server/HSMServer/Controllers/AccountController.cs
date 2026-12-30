@@ -44,10 +44,13 @@ namespace HSMServer.Controllers
         [AllowAnonymous]
         [UnauthorizedAccessOnlyFilter]
         [ActionName(nameof(Index))]
-        public IActionResult Index([FromQuery(Name = HsmOidcDefaults.ErrorQueryKey)] SsoSignInError ssoError = SsoSignInError.None)
+        public IActionResult Index([FromQuery(Name = HsmOidcDefaults.ErrorQueryKey)] SsoSignInError ssoError = SsoSignInError.None,
+            [FromQuery] string returnUrl = null)
         {
             return View(new LoginViewModel
             {
+                // Kept only for the log store's web UI; the form posts it back and Authenticate checks it again.
+                ReturnUrl = LogsSignInReturn.Target(returnUrl, IsLocalUrl),
                 SsoDisplayName = _oidc.IsActive ? _oidc.DisplayName : null,
                 SsoError = HsmOidcDefaults.Describe(ssoError),
             });
@@ -80,6 +83,9 @@ namespace HSMServer.Controllers
             }
         }
 
+        // Url is made on first use: a sign-in without a return never needs it.
+        private bool IsLocalUrl(string url) => Url.IsLocalUrl(url);
+
         [AllowAnonymous]
         [Consumes("application/x-www-form-urlencoded")]
         //[ValidateAntiForgeryToken]
@@ -87,16 +93,20 @@ namespace HSMServer.Controllers
         {
             LoginValidator validator = new(_userManager);
             var results = validator.Validate(model);
+            var target = LogsSignInReturn.Target(model.ReturnUrl, IsLocalUrl);
+
             if (!results.IsValid)
             {
                 TempData[TextConstants.TempDataErrorText] = ValidatorHelper.GetErrorString(results.Errors);
-                return Redirect("/Home");
+
+                // A failed attempt keeps the log store's address (and its query) for the next one.
+                return Redirect(target is null ? "/Home" : LogsSignInReturn.SignInPageFor(target, "/Account/Index"));
             }
 
             TempData.Remove(TextConstants.TempDataErrorText);
             await Authenticate(model.Username, model.KeepLoggedIn);
 
-            return Redirect("/Home");
+            return Redirect(target ?? "/Home");
         }
 
         #endregion

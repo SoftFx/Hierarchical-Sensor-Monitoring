@@ -2183,6 +2183,13 @@ namespace
                ",\"Key\":null,\"Path\":\"" + EscapeJsonWire(LogFolderNodePath(computer_name, module)) + "\"}";
     }
 
+    // The host and module a log folder report names.
+    struct LogFolderSource
+    {
+        std::string computer_name;
+        std::string module;
+    };
+
     // Canonical cross-language text of a log folder report (log_folder_contract.hsmtest): must stay
     // byte-identical to the managed driver's text. Escaped with the corpus' EscapeJson.
     std::string BuildLogFolderReportText(const std::string& computer_name, const std::string& module, const std::string& folder,
@@ -3211,16 +3218,16 @@ namespace
         // Each status is said once per report (log_folder_said_). A 200 whose per-path errors name the
         // module's node is a refusal of the server, logged (also when it took the folder and refused some
         // declared kinds: its answer says which, and nothing is retried).
-        RegistrationPost PostLogFolderWire(const std::string& folder, const std::vector<LogKindDeclaration>& kinds)
+        RegistrationPost PostLogFolderWire(const LogFolderSource& source, const std::string& folder, const std::vector<LogKindDeclaration>& kinds)
         {
-            const std::string node = LogFolderNodePath(computer_name_, module_);
+            const std::string node = LogFolderNodePath(source.computer_name, source.module);
             if (use_session_ && (!session_transport_ || !session_transport_->IsUp()))
             {
                 LogMessage(HSM_LOG_LEVEL_DEBUG, "The log folder of " + node + " was not reported: no collector session.");
                 return RegistrationPost::Retry;
             }
 
-            const std::string body = "[" + BuildWireLogFolderJson(computer_name_, module_, folder, kinds) + "]";
+            const std::string body = "[" + BuildWireLogFolderJson(source.computer_name, source.module, folder, kinds) + "]";
             const std::vector<hsm::http::HttpHeader> headers = {
                 { "Key", access_key_ },
                 { "ClientName", client_name_ },
@@ -3352,6 +3359,7 @@ namespace
                 registrations_wait = !pending_registrations_.empty();
             }
 
+            LogFolderSource source;
             std::string folder;
             std::vector<LogKindDeclaration> kinds;
             uint64_t version = 0;
@@ -3374,6 +3382,7 @@ namespace
                     log_folder_due_ms_.store(now + poll, std::memory_order_release);
                     return;
                 }
+                source = log_source_;
                 folder = log_folder_;
                 kinds = log_kinds_;
                 version = log_folder_version_;
@@ -3382,7 +3391,7 @@ namespace
                 log_folder_due_ms_.store(kLogFolderNotDue, std::memory_order_release);
             }
 
-            const RegistrationPost outcome = PostLogFolderWire(folder, kinds);
+            const RegistrationPost outcome = PostLogFolderWire(source, folder, kinds);
 
             std::lock_guard<std::mutex> guard(mutex_);
             if (version != log_folder_version_)
@@ -3408,6 +3417,7 @@ namespace
         // case: it does not go twice in one stop, and a server that never answers it does not make the stop longer.
         void FlushUntriedLogFolderReport()
         {
+            LogFolderSource source;
             std::string folder;
             std::vector<LogKindDeclaration> kinds;
             {
@@ -3416,10 +3426,11 @@ namespace
                 log_folder_post_pending_ = false;
                 if (!untried)
                     return;
+                source = log_source_;
                 folder = log_folder_;
                 kinds = log_kinds_;
             }
-            PostLogFolderWire(folder, kinds);
+            PostLogFolderWire(source, folder, kinds);
         }
 
         // The folder that is kept becomes the report to deliver, in place of one that still waits.
@@ -3440,11 +3451,16 @@ namespace
         // hsm_collector_report_log_folder_with_kinds (#2118 part 5b) adds the kinds the module declares:
         // copied here (outside the lock), kept with the folder and replaced with it, so the last call wins
         // for both. No kinds (a count of 0) is "declares none", which takes back the kinds declared before.
-        hsm_result_t ReportLogFolder(const char* folder, const hsm_log_kind_t* kinds = nullptr, size_t kind_count = 0)
+        // hsm_collector_report_log_folder_for names another host and module than the options' (nullptr: the
+        // options'), kept with the folder like the kinds.
+        hsm_result_t ReportLogFolder(const char* folder, const hsm_log_kind_t* kinds = nullptr, size_t kind_count = 0,
+                                     const char* computer_name = nullptr, const char* module = nullptr)
         {
             // The checks are in the managed collector's order, so one bad call says the same in both.
             // Blank counts as none: the node's path skips a blank part, so the report would name no module.
-            if (IsBlank(module_))
+            if (module != nullptr && IsBlank(module))
+                return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the module of the folder is empty");
+            if (module == nullptr && IsBlank(module_))
                 return RefuseLogFolder(HSM_RESULT_INVALID_STATE, "the collector has no module (set the module of the collector options)");
             if (folder == nullptr || IsBlank(folder))
                 return RefuseLogFolder(HSM_RESULT_INVALID_ARGUMENT, "the folder is empty");
@@ -3478,6 +3494,8 @@ namespace
                 std::lock_guard<std::mutex> guard(mutex_);
                 if (state_ != CollectorState::Disposed)
                 {
+                    log_source_ = { computer_name != nullptr ? std::string(computer_name) : computer_name_,
+                                    module != nullptr ? std::string(module) : module_ };
                     log_folder_ = folder;
                     log_kinds_ = std::move(copies);
                     if (CanStartNewSensorsLocked())
@@ -3515,7 +3533,7 @@ namespace
         // amount however long it runs.
         void RecordLogFolderReportLocked()
         {
-            log_folder_reports_.push_back(BuildLogFolderReportText(computer_name_, module_, log_folder_, log_kinds_));
+            log_folder_reports_.push_back(BuildLogFolderReportText(log_source_.computer_name, log_source_.module, log_folder_, log_kinds_));
             ++log_folder_report_total_;
             while (log_folder_reports_.size() > kKeptLogFolderReports)
                 log_folder_reports_.pop_front();
@@ -5074,6 +5092,62 @@ namespace
         {
             extra_request_headers_.push_back({ std::move(name), std::move(value) });
         }
+
+#if defined(HSM_COLLECTOR_HTTP)
+        // One GET of `path` on this collector's server for the host (#2040; hsm_collector_server_get).
+        // A transport of its own for each call: it shares neither the kept connection nor the
+        // Cancel() of the data path, and a fetch is rare. The headers are those of every request.
+        hsm_result_t ServerGet(
+            const char* path,
+            size_t max_body_bytes,
+            hsm_server_get_response_callback_t on_response,
+            hsm_server_get_cancel_callback_t should_cancel,
+            void* user_data)
+        {
+            if (path == nullptr || on_response == nullptr || max_body_bytes == 0)
+                return SetError(HSM_RESULT_INVALID_ARGUMENT, "A server GET needs a path, a response callback and a body limit.");
+
+            const std::string relative(path);
+            const bool printable = std::all_of(relative.begin(), relative.end(), [](char c) { return c > ' ' && c < 0x7f; });
+            if (relative.empty() || relative.size() > 2048 || relative[0] != '/' || relative.compare(0, 2, "//") == 0 || !printable)
+                return SetError(HSM_RESULT_INVALID_ARGUMENT, "A server GET path starts with '/' and is at most 2048 printable ASCII characters without spaces.");
+
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (state_ == CollectorState::Disposed)
+                    return SetError(HSM_RESULT_INVALID_STATE, "Collector is disposed.");
+            }
+
+            // "<scheme>://<host>[:<port>]/api/sensors": the root is the address every route starts with.
+            std::string root = hsm::http::MakeEndpoints(server_address_, port_, allow_plaintext_transport_).connection_address;
+            const std::string routes = "/api/sensors";
+            if (root.size() >= routes.size() && root.compare(root.size() - routes.size(), routes.size(), routes) == 0)
+                root.erase(root.size() - routes.size());
+
+            std::vector<hsm::http::HttpHeader> headers = {
+                { "Key", access_key_ },
+                { "ClientName", client_name_ },
+            };
+            for (const auto& [hdr_name, hdr_value] : extra_request_headers_)
+                headers.push_back({ hdr_name, hdr_value });
+
+            hsm::http::GetLimits limits;
+            limits.max_body_bytes = max_body_bytes;
+            if (should_cancel != nullptr)
+                limits.should_cancel = [should_cancel, user_data] { return should_cancel(user_data); };
+
+            hsm::http::HttpTransport transport(request_timeout_ms_, /*verify_peer=*/!allow_untrusted_certificate_);
+            const auto response = transport.Get(root + relative, headers, limits);
+            if (response.body_too_large)
+                return SetError(HSM_RESULT_LIMIT_EXCEEDED, "GET " + relative.substr(0, relative.find('?')) + ": " + response.error + ".");
+            if (!response.transport_ok)
+                return SetError(HSM_RESULT_INTERNAL_ERROR, "GET " + relative.substr(0, relative.find('?')) + " failed: " + response.error + ".");
+
+            on_response(static_cast<int32_t>(response.status_code), response.body.data(), response.body.size(), user_data);
+            ClearError();
+            return HSM_RESULT_OK;
+        }
+#endif
 
         // Optional host override for the reported ".module/Collector version". Empty (default) ->
         // HSM_COLLECTOR_VERSION_STRING (the native collector's own version). A host must NOT set this
@@ -7854,6 +7928,7 @@ namespace
         // how many reports were recorded, and the texts of the last kKeptLogFolderReports; and whether the
         // current folder is due for a post.
         static constexpr size_t kKeptLogFolderReports = 2;
+        LogFolderSource log_source_; // the host and module the folder was reported for
         std::string log_folder_;
         // The kinds declared with it (#2118 part 5b), in the order of the call; empty: none. Replaced with the
         // folder, so only one declaration is ever held.
@@ -9639,6 +9714,21 @@ hsm_result_t hsm_collector_report_log_folder(hsm_collector_t* collector, const c
     }
 }
 
+hsm_result_t hsm_collector_report_log_folder_for(hsm_collector_t* collector, const char* computer_name, const char* module, const char* folder)
+{
+    if (collector == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+
+    try
+    {
+        return collector->impl->ReportLogFolder(folder, nullptr, 0, computer_name, module);
+    }
+    catch (...)
+    {
+        return HSM_RESULT_INTERNAL_ERROR;
+    }
+}
+
 hsm_result_t hsm_collector_report_log_folder_with_kinds(hsm_collector_t* collector, const char* folder, const hsm_log_kind_t* kinds, size_t kind_count)
 {
     if (collector == nullptr)
@@ -10174,6 +10264,28 @@ hsm_result_t hsm_collector_set_extra_request_header(hsm_collector_t* collector, 
         return HSM_RESULT_INVALID_ARGUMENT;
     collector->impl->AddExtraRequestHeader(name, value);
     return HSM_RESULT_OK;
+}
+
+hsm_result_t hsm_collector_server_get(
+    hsm_collector_t* collector,
+    const char* path,
+    size_t max_body_bytes,
+    hsm_server_get_response_callback_t on_response,
+    hsm_server_get_cancel_callback_t should_cancel,
+    void* user_data)
+{
+    if (collector == nullptr || collector->impl == nullptr)
+        return HSM_RESULT_INVALID_ARGUMENT;
+#if defined(HSM_COLLECTOR_HTTP)
+    return collector->impl->ServerGet(path, max_body_bytes, on_response, should_cancel, user_data);
+#else
+    (void)path;
+    (void)max_body_bytes;
+    (void)on_response;
+    (void)should_cancel;
+    (void)user_data;
+    return HSM_RESULT_INVALID_STATE;
+#endif
 }
 
 hsm_result_t hsm_collector_set_collector_version_override(hsm_collector_t* collector, const char* version)

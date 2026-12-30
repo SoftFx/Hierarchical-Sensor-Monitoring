@@ -467,10 +467,11 @@ namespace HSMServer.Controllers
             {
                 try
                 {
-                    // Only a registration reads the caller; any other command is refused
-                    // without it, exactly as before the logic moved to the service.
+                    // A registration and a module's log folder report (#2118) read the
+                    // caller; any other command is refused without it, exactly as before
+                    // the logic moved to the service.
                     PublicApiRequestInfo info = null;
-                    if (sensorCommands[i] is AddOrUpdateSensorRequest)
+                    if (sensorCommands[i] is AddOrUpdateSensorRequest or LogFolderRequest)
                     {
                         var infoRequest = await IsValidRegistrationRequest(sensorCommands[i]);
 
@@ -565,14 +566,16 @@ namespace HSMServer.Controllers
 
         // The directives of a directive-aware agent (#1198) ride every accepted answer to a data
         // request; the set is computed by AgentDirectives, which the collector session uses too
-        // (#1660 step 5). A client that does not state X-Agent-Version gets none.
+        // (#1660 step 5). A client that does not state X-Agent-Version gets none; X-Agent-Platform
+        // picks the host log configuration (missing: linux).
         private void EmitAgentDirectives()
         {
             var agentVersion = Request.Headers[AgentDirectives.AgentVersionHeader].ToString();
+            var agentPlatform = Request.Headers[AgentDirectives.AgentPlatformHeader].ToString();
 
             HttpContext.TryGetPublicApiInfo(out var info);
 
-            foreach (var directive in _directives.For(agentVersion, info?.Product))
+            foreach (var directive in _directives.For(agentVersion, info?.Product, info?.Key, agentPlatform))
                 Response.Headers.Append(AgentDirectives.Header, directive);
         }
 

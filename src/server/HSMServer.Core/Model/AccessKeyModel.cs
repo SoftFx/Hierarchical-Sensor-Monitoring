@@ -11,7 +11,18 @@ namespace HSMServer.Core.Model
         CanSendSensorData = 1,
         CanAddNodes = 2,
         CanAddSensors = 4,
-        CanReadSensorData = 8
+        CanReadSensorData = 8,
+
+        // Only an agent whose key has it receives the host log configuration, which carries the
+        // log store's write logins (#2037). Granted by administrators only and never part of
+        // FullPermissions: a new default key gets no log configuration until an administrator
+        // (or the agent's shipping switch, step 5) grants it. A server that
+        // predates the flag keeps the bit as it loads it and drops it only when an
+        // administrator re-permissions the key there.
+        // Bit 16 means nothing and stays unused: it was CanUseGrafana in server 3.16.3 (whose
+        // default keys were stored as 31) and servers 2.11.6..2.12.2 stored their default keys
+        // as 16, so keys carrying it are in databases. 32 was never written by any release.
+        CanSendLogs = 32,
     }
 
     public enum KeyState : byte
@@ -27,7 +38,11 @@ namespace HSMServer.Core.Model
         internal static InvalidAccessKey InvalidKey { get; } = new();
 
 
-        public static KeyPermissions FullPermissions { get; } = (KeyPermissions)(1 << Enum.GetValues<KeyPermissions>().Length) - 1;
+        // The four permissions a default key has always had, written out: computed from the
+        // number of members it grew with every new flag, which would hand log sending to every
+        // new default key and stop calling the existing default keys "Full".
+        public static KeyPermissions FullPermissions { get; } =
+            KeyPermissions.CanSendSensorData | KeyPermissions.CanAddNodes | KeyPermissions.CanAddSensors | KeyPermissions.CanReadSensorData;
 
 
         public Guid Id { get; }

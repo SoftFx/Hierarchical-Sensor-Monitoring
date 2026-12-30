@@ -128,7 +128,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `get_agent_installer`
 
-*Changes data.* Issues a ONE-TIME short-lived (~10 min) download link for a product's HSM agent installer bundle ('windows' zip with the signed exe, or 'linux' tar.gz with the .deb probe). The bundle embeds the product's existing send-data access key in its generated config — it never creates one (a product without a usable key answers a field-keyed error; create_access_key fixes it). The returned url works WITHOUT an Authorization header (the token inside it is the single-use credential): fetch it on the target machine, verify the bytes against sha256, unpack, run the install script. Requires the token owner's ProductManager role and a READ-WRITE token (/mcp is POST-only; read-only tokens cannot reach any tool).
+*Changes data.* Issues a ONE-TIME short-lived (~10 min) download link for a product's HSM agent installer bundle ('windows' zip with the signed exe, or 'linux' tar.gz with the .deb probe). The bundle embeds the product's existing send-data access key in its generated config — it never creates one (a product without a usable key answers a field-keyed error; create_access_key fixes it). A key with canSendLogs is embedded for administrators only; for a manager another key is taken. The returned url works WITHOUT an Authorization header (the token inside it is the single-use credential): fetch it on the target machine, verify the bytes against sha256, unpack, run the install script. Requires the token owner's ProductManager role and a READ-WRITE token (/mcp is POST-only; read-only tokens cannot reach any tool).
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
@@ -137,7 +137,7 @@ The list your client receives from the server is authoritative; it may be newer 
 
 ### `list_access_keys`
 
-*Reads only.* Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).
+*Reads only.* Lists one product's access keys (the credentials HSM agents send in the 'Key' header), ordered by display name then id. The key id IS the credential itself — exposed deliberately (web parity). Keys with canSendLogs are listed for administrators only. Server-wide master keys never appear. An item's lastUseTime/lastIp answer 'has the installed agent connected'. Unknown/invisible product ids answer a tool error (indistinguishable).
 
 | Parameter | Type | Required | Meaning |
 |---|---|---|---|
