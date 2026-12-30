@@ -10,6 +10,13 @@
     attributes. Element ids are made of the value's time only.
 *@
 
+@if (Model.ShowNoData)
+{
+    <div class="d-flex justify-content-center align-items-center noData-label">
+        <label>No data</label>
+    </div>
+}
+
 @if (Model.ShowPasswordMissing)
 {
     <div class="alert alert-warning py-2 my-2 large-file-password-missing" role="alert">

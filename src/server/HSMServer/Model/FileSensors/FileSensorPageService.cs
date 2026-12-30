@@ -142,6 +142,7 @@ namespace HSMServer.Model.FileSensors
                 OlderThanTicks = files.Count > PageSize ? page[^1].Time.Ticks : null,
                 ShowPasswordMissing = passwordMissing,
                 PasswordSettingsUrl = passwordMissing && canManage ? ProductSettingsPath(productId) : null,
+                ShowNoData = firstPage && sensor.LastValue is null && allUploads.Count == 0 && rows.Count == 0,
             };
         }
 
