@@ -36,7 +36,8 @@ namespace HSMServer.Core.TableSensors
         TableBlockPutResult Put(Guid productId, Guid producerId, long producerSequence, byte[] block);
 
         /// <summary>
-        /// The rows of a table sensor with a time in <c>[from, to)</c>, sorted by time, equal times in the order they
+        /// The rows of a table sensor with a time in <c>[from, to)</c> (a <paramref name="to"/> of
+        /// <see cref="DateTime.MaxValue"/> includes that tick, #2159), sorted by time, equal times in the order they
         /// arrived; at most <paramref name="maxRows"/> (null: the configured maximum), the earliest ones, marked truncated
         /// when more matched. An error for an unknown id or a sensor that is not a table sensor. An arrival hour committed
         /// by the merge (#1850) is read from its batches only, any other from its blocks only.
@@ -250,7 +251,7 @@ namespace HSMServer.Core.TableSensors
 
             var limit = maxRows is > 0 ? Math.Min(maxRows.Value, _options.MaxReadRows) : _options.MaxReadRows;
             var fromTicks = Utc(from).Ticks;
-            var toTicks = Utc(to).Ticks;
+            var toTicks = ExclusiveEnd(Utc(to).Ticks);
 
             try
             {
@@ -818,6 +819,11 @@ namespace HSMServer.Core.TableSensors
             DateTimeKind.Local => time.ToUniversalTime(),
             _ => DateTime.SpecifyKind(time, DateTimeKind.Utc),
         };
+
+        // The exclusive end of a range in ticks. A row may be at DateTime.MaxValue (the block format allows times up to its
+        // ticks), and no DateTime is later, so a range ending at DateTime.MaxValue includes it: its end is one tick past
+        // (#2159). Every comparison of the read is on longs, where that tick exists.
+        internal static long ExclusiveEnd(long toTicks) => toTicks == DateTime.MaxValue.Ticks ? toTicks + 1 : toTicks;
 
         private static string TableIdText(TableBlockDirectory directory, int index) =>
             index >= 0 && index < directory.Entries.Count ? Printable(directory.Entries[index].TableId) : $"#{index}";

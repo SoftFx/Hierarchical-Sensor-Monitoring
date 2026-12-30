@@ -15,6 +15,9 @@ namespace HSMServer.Model.UserTreeShallowCopy
 
         public bool IsMutedState => _mutedValue ?? false;
 
+        // A table sensor (#2156): the tree's menu offers it neither "Edit last value" nor "Enable Grafana".
+        public virtual bool IsTableSensor => false;
+
 
         protected BaseNodeShallowModel(T data, User user) : base(data)
         {
@@ -30,7 +33,8 @@ namespace HSMServer.Model.UserTreeShallowCopy
             "time": "{{Data.UpdateTime.Ticks}}",
             "isManager": "{{CurUserIsManager}}",
             "isGrafanaEnabled": "{{IsGrafanaEnabled}}",
-            "isMutedState": "{{_mutedValue}}"
+            "isMutedState": "{{_mutedValue}}",
+            "isTableSensor": "{{IsTableSensor}}"
         }
         """;
     }

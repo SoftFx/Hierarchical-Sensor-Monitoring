@@ -108,7 +108,7 @@ A failed block write (disk, LevelDB) fails the put with `TableBlockStoreExceptio
 
 `TableBlockPutResult Put(Guid productId, Guid producerId, long producerSequence, byte[] block)`, in this order:
 
-1. **Verify** the block with `TableBlockReader.ReadDirectory` under the configured limits (header, checksum, frame, directory, every time value; no column is copied). A block that fails is answered `Invalid` with the format's error code; nothing is reserved or stored (`Invalid blocks` counter). This decompression happens before anything is locked.
+1. **Verify** the block with `TableBlockReader.ReadDirectory` under the configured limits (header, checksum, frame, directory, every time value; no column is copied). A block that fails is answered `Invalid` with the format's error code; nothing is reserved or stored (`Invalid blocks` counter; the session handler, which knows the connection, writes a rate-limited `Warn` naming the product, the connection and the error, #2159). This decompression happens before anything is locked.
 2. **Reserve** a sequence (`Reserve`). This is the first use that opens the store.
 3. **Match** every directory entry against the sensors, outside any lock. The identifier is the sensor path in UTF-8, looked up in the root product `productId` (the product of the key that sent the block). A table is refused with the first reason that applies:
 
@@ -139,7 +139,7 @@ So a block numbered before a sensor existed is never read for it: its tables wer
 
 ## The read (`ITableBlockService.Read`)
 
-`TaskResult<TableRows> Read(Guid sensorId, DateTime from, DateTime to, int? maxRows = null)`: the rows of a table sensor with a time in `[from, to)`. Times are UTC: a time of kind `Unspecified` is taken as UTC (as row times are), a `Local` one is converted.
+`TaskResult<TableRows> Read(Guid sensorId, DateTime from, DateTime to, int? maxRows = null)`: the rows of a table sensor with a time in `[from, to)`; a `to` of `DateTime.MaxValue` includes that tick (the read's end is one tick past it, in ticks), since a row may be there and no `to` can be later (#2159). The chart (`Reduce`) keeps `to` exclusive. Times are UTC: a time of kind `Unspecified` is taken as UTC (as row times are), a `Local` one is converted.
 
 **Since the merge (#1850 part 3) the read joins batches and blocks**: an arrival hour committed for the sensor's product is read from its batches only, any other from its blocks only, never both and never neither; the order and the early stop of the row limit are in `aicontext/features/storage/table-batches/feature.md`, section "The read". What follows is the part of the read that takes blocks.
 

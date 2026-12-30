@@ -95,6 +95,42 @@ namespace HSMServer.Core.Tests.Model.ManagementApi
             Assert.Empty(table.Policies.TTLPolicies);
         }
 
+        // The web form of a table sensor (#2155) submits empty lists: nothing to write, the save
+        // goes on to the settings. A list with a policy in it is still refused.
+        [Fact]
+        public async Task SensorLists_OnATableSensor_EmptyAreANoOp_NonEmptyAreRefused()
+        {
+            var path = "ProductA_concurrency/svcTableLists";
+            var registered = await _valuesCache.AddOrUpdateSensorAsync(new Core.Model.Requests.SensorAddOrUpdateRequest(_fixture.ProductAId, path)
+            {
+                Update = new SensorUpdate { Id = Guid.Empty },
+                Type = SensorType.Table,
+                TypeIsExplicit = true,
+                Schema = new HSMTableBlocks.TableSchema([new HSMTableBlocks.TableSchemaColumn("time", ColPack.Batches.TableColumnType.Time)]),
+            });
+            Assert.True(registered.IsOk, registered.Error);
+            Assert.True(_valuesCache.TryGetSensorByPath(_fixture.ProductAId, path, out var table));
+
+            var empty = await _service.WriteSensorListsAsync(table.Id, [], [], User);
+            var none = await _service.WriteSensorListsAsync(table.Id, null, null, User);
+
+            Assert.True(empty.Success, empty.Failure?.Message);
+            Assert.True(none.Success, none.Failure?.Message);
+
+            var data = await _service.WriteSensorListsAsync(table.Id, [RegularUpdate("first")], [], User);
+            var ttl = await _service.WriteSensorListsAsync(table.Id, [], [new PolicyUpdate { Id = Guid.NewGuid() }], User);
+
+            foreach (var refused in new[] { data.Failure, ttl.Failure })
+            {
+                Assert.NotNull(refused);
+                Assert.Equal(PolicyWriteOutcome.Invalid, refused.Outcome);
+                Assert.Contains("table sensor", refused.Errors["sensor"].Single());
+            }
+
+            Assert.Empty(table.Policies);
+            Assert.Empty(table.Policies.TTLPolicies);
+        }
+
 
         // === Slice A: data-policy merge on a sensor ===
 

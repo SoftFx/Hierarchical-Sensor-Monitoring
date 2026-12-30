@@ -789,7 +789,7 @@ namespace HSMServer.Model.ManagementApi.Alerts
         // Authorization FIRST (the evaluator owns the 404/403 split), then the
         // live model lookup — an unknown id never reaches validation.
         private (BaseSensorModel Sensor, PolicyWriteFailure Failure) ResolveWritableSensor(Guid sensorId,
-            ClaimsPrincipal user, ChangeSets.IChangeSetAccess access = null)
+            ClaimsPrincipal user, ChangeSets.IChangeSetAccess access = null, bool allowTable = false)
         {
             var failure = Authorize(user, SensorResource(sensorId), access);
 
@@ -802,7 +802,8 @@ namespace HSMServer.Model.ManagementApi.Alerts
                 return (null, NotFound());
 
             // A table sensor has no alerts (#1844): no data or TTL policy is written on it.
-            if (sensor.Type is SensorType.Table)
+            // allowTable: the caller writes no policy at all (the web form's empty lists, #2155).
+            if (sensor.Type is SensorType.Table && !allowTable)
                 return (null, new PolicyWriteFailure
                 {
                     Outcome = PolicyWriteOutcome.Invalid,
@@ -1294,22 +1295,35 @@ namespace HSMServer.Model.ManagementApi.Alerts
         // a separate settings-only cache update. Full-list semantics, no DTO
         // validation (the web view models validate the form); one journal
         // entry per submitted list, both under the request's undo group.
+        //
+        // A table sensor has no alerts (#1844), so its form submits no lists:
+        // with both lists empty there is nothing to write and the save is a
+        // success, so the form's settings still go through (#2155). A list
+        // with any policy in it is still refused on a table sensor.
         public Task<PolicyWriteResult> WriteSensorListsAsync(Guid sensorId,
             List<PolicyUpdate> dataPolicies,
             List<PolicyUpdate> ttlPolicies, ClaimsPrincipal user,
-            ChangeSetWriteOptions write = null, ChangeSets.IChangeSetAccess access = null) =>
-            LockedWriteAsync(ResolveWritableSensor(sensorId, user, access),
-                () => WriteSensorListsCoreAsync(sensorId, dataPolicies, ttlPolicies, user, write, access));
+            ChangeSetWriteOptions write = null, ChangeSets.IChangeSetAccess access = null)
+        {
+            var allowTable = dataPolicies is not { Count: > 0 } && ttlPolicies is not { Count: > 0 };
+
+            return LockedWriteAsync(ResolveWritableSensor(sensorId, user, access, allowTable),
+                () => WriteSensorListsCoreAsync(sensorId, dataPolicies, ttlPolicies, user, write, access, allowTable));
+        }
 
         private async Task<PolicyWriteResult> WriteSensorListsCoreAsync(Guid sensorId,
             List<PolicyUpdate> dataPolicies,
             List<PolicyUpdate> ttlPolicies, ClaimsPrincipal user,
-            ChangeSetWriteOptions write, ChangeSets.IChangeSetAccess access)
+            ChangeSetWriteOptions write, ChangeSets.IChangeSetAccess access, bool allowTable)
         {
-            var (sensor, failure) = ResolveWritableSensor(sensorId, user, access);
+            var (sensor, failure) = ResolveWritableSensor(sensorId, user, access, allowTable);
 
             if (failure is not null)
                 return PolicyWriteResult.Fail(failure.Outcome, failure.Errors, failure.Message);
+
+            // Reached only with both lists empty: a table sensor has no policies to clear.
+            if (sensor.Type is SensorType.Table)
+                return PolicyWriteResult.Ok();
 
             var initiator = InitiatorOf(user, write);
             var changeSetId = ChangeSetRecorder.ResolveChangeSetId(write);

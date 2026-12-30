@@ -111,6 +111,12 @@
     <form id="editMetaInfo_form" method="post" asp-action="@updateAction">
         <input id="metaInfo_encodedId" style='display: none' asp-for="EncodedId" value="@Model.EncodedId"/>
 
+        @* A save the server refused (#2155): the reason, not keyed to any one field. *@
+        @if (ViewData.ModelState[string.Empty]?.Errors.Count > 0)
+        {
+            <div id="metaInfo_saveError" asp-validation-summary="ModelOnly" class="text-danger small my-1"></div>
+        }
+
         <div id="headline_metainfo" class="d-none d-flex" style="height: 2rem;">
             <label id="description_title" class="col-form-label fw-bold">Description:</label>
         </div>
@@ -231,7 +237,7 @@
                     $('#editButtonMetaInfo').removeClass('d-none');
                     displayMetaInfo($('#metaInfo_encodedId').val(), viewData);
 
-                    if ($(".field-validation-error").length !== 0)
+                    if ($(".field-validation-error, #metaInfo_saveError").length !== 0)
                         editInfoButtonClick();
 
                     window.InitializeHistory();

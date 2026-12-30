@@ -1416,7 +1416,8 @@ namespace HSMServer.Core.Cache
             $"({string.Join(", ", schema.Columns.Select(c => $"{c.Name} {c.Type}"))})";
 
         // Updates a table sensor cannot take (#1844): alerts of any kind, TTL policies included
-        // (it has no values to judge), and aggregation of values. Null when the update is fine.
+        // (it has no values to judge), aggregation of values, and Grafana (#2156: Grafana reads
+        // values, not rows; switching it off stays allowed). Null when the update is fine.
         private static string RefuseForTableSensor(BaseSensorModel sensor, SensorUpdate update) =>
             sensor is TableSensorModel ? RefuseTableUpdate(sensor.FullPath, update) : null;
 
@@ -1427,6 +1428,9 @@ namespace HSMServer.Core.Cache
 
             if (update.AggregateValues is true)
                 return $"Sensor '{path}' is a table sensor: it has no values to aggregate.";
+
+            if (update.Integration is { } integration && integration.HasGrafana())
+                return $"Sensor '{path}' is a table sensor: Grafana does not read table rows.";
 
             return null;
         }
