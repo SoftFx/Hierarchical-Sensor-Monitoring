@@ -296,6 +296,10 @@ namespace HSMServer.Core.LargeFiles.DumpPasswords
                 if (c < '\x20' || c > '\x7E')
                     return DumpPasswordSetOutcome.NotPrintableAscii;
 
+            // Printable ASCII leaves the space as the only blank character.
+            if (password.All(c => c == ' '))
+                return DumpPasswordSetOutcome.Blank;
+
             if (password.Length > DumpPasswordRules.MaxLength)
                 return DumpPasswordSetOutcome.TooLong;
 
