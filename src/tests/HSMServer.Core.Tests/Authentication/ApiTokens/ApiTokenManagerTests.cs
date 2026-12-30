@@ -1620,6 +1620,35 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
         }
 
 
+        // The search for a free number walks its own counter: the numbers it
+        // skips shift none of the rows after the one that searched — each
+        // row starts from its own position.
+        [Fact]
+        public void Initialize_Migration_ASkippedNumber_DoesNotShiftTheRowsAfterIt()
+        {
+            var t0 = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+            // The owner typed "Token 1" (position 2) while the rows at
+            // positions 1 and 3 sat unmigrated.
+            var first = PreNameRow('B', "a", t0.AddMinutes(1));
+            var second = PreNameRow('C', "b", t0.AddMinutes(3));
+            var typed = NamedRow('D', "Token 1", t0.AddMinutes(2));
+
+            foreach (var row in new[] { first, typed, second })
+                _databaseCoreManager.DatabaseCore.PutApiToken(row);
+
+            using var manager = CreateManager();
+            manager.Initialize().Wait();
+
+            var tokens = manager.GetTokensByOwner(OwnerId);
+
+            // The first pending row skips the taken "Token 1"; the second
+            // starts again from its own position, 3 — not from where the
+            // first row's search stopped.
+            Assert.Equal(["Token 2", "Token 1", "Token 3"], tokens.OrderBy(t => t.CreatedAtUtc).Select(t => t.Name).ToArray());
+        }
+
+
         // The name marker rides with the name through rotation: a source whose
         // migration write failed is migrated as the replacement row at the next boot.
         [Fact]
@@ -1666,6 +1695,12 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
                 CreatedAtUtc = createdAt.Ticks,
                 RevokedAtUtc = revokedAt,
             };
+
+
+        // A row the named model wrote: the marker is set, so the boot migration
+        // leaves it alone whatever its name says.
+        private static ApiTokenEntity NamedRow(char tokenIdPrefix, string name, DateTime createdAt) =>
+            PreNameRow(tokenIdPrefix, name, createdAt) with { NamedAtUtc = 1L };
 
 
         // A valid new-model durable row: empty grants, no expiry — the only shape the

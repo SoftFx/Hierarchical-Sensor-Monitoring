@@ -84,7 +84,7 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
 
     public void AddRestRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs)
     {
-        var node = NodeFor(ownerLogin, tokenName);
+        var node = NodeFor(ownerLogin, ownerUserId, tokenName);
 
         if (node?.AddRestRequest(ownerUserId, durationMs) != true)
             LogDroppedValues(ownerLogin, tokenName);
@@ -92,7 +92,7 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
 
     public void AddMcpRequest(string ownerLogin, Guid ownerUserId, string tokenName, double durationMs)
     {
-        var node = NodeFor(ownerLogin, tokenName);
+        var node = NodeFor(ownerLogin, ownerUserId, tokenName);
 
         if (node?.AddMcpRequest(ownerUserId, durationMs) != true)
             LogDroppedValues(ownerLogin, tokenName);
@@ -223,7 +223,10 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
     }
 
 
-    private ApiTokenUsageNode NodeFor(string ownerLogin, string tokenName)
+    // Internal for the tests: registering a slot and adding its first value
+    // are two steps of one request, and the window between them is what the
+    // owner seeding of the node closes (see ApiTokenUsageNode._owners).
+    internal ApiTokenUsageNode NodeFor(string ownerLogin, Guid ownerUserId, string tokenName)
     {
         // A stored name is path-safe by the create-time rules — except on a
         // row whose boot migration write failed: its Name is still the
@@ -244,11 +247,13 @@ internal sealed class ApiTokenUsageSensors : IApiTokenUsageMonitor
             return Revive(key);
 
         // The arg-based GetOrAdd: the closure-free factory keeps the hit
-        // path (where ~all traffic lands) allocation-free.
+        // path (where ~all traffic lands) allocation-free. The creating
+        // owner goes in with the node, so the sweep never sees a slot with
+        // nobody to ask about.
         var node = _nodes.GetOrAdd(
             key,
-            static (slot, arg) => new ApiTokenUsageNode(arg.Collector, arg.Segment, arg.TokenName),
-            (Collector: _collector, Segment: segment, TokenName: tokenName));
+            static (slot, arg) => new ApiTokenUsageNode(arg.Collector, arg.Segment, arg.TokenName, arg.Owner),
+            (Collector: _collector, Segment: segment, TokenName: tokenName, Owner: ownerUserId));
 
         // The eviction race: the sweep can tombstone this slot between the
         // check above and the GetOrAdd — a fresh node then landed on the

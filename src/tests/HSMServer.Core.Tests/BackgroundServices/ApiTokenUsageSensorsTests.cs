@@ -375,6 +375,54 @@ namespace HSMServer.Core.Tests.BackgroundServices
         }
 
 
+        // #2247 review: the sweep decides from the owners a slot remembers,
+        // and a slot is registered before its first value is added. A sweep
+        // in that window must find the creating owner already there — with
+        // nobody to ask about, it evicted a brand-new slot of a live token,
+        // dropped the first value and revived the slot on the next request.
+        [Fact]
+        public void ANewSlot_RemembersItsCreatorBeforeItsFirstValue_ASweepInBetweenKeepsIt()
+        {
+            var sensors = CreateSensors();
+            var asked = new List<Guid>();
+
+            var node = sensors.NodeFor("ops.user", _owner, "ci"); // the request thread, before its first value
+
+            sensors.EvictDeadTokens((owner, name) =>
+            {
+                asked.Add(owner);
+
+                return name == "ci" && owner == _owner;
+            });
+
+            Assert.Equal([_owner], asked);                 // the sweep had an owner to ask about
+            Assert.True(node.AddRestRequest(_owner, 1.0));  // and the slot is still receivable
+            VerifyRestCreatedTimes(1);
+        }
+
+        // The other side of the same window: nobody live holds the name, so
+        // the slot IS evicted — the pending value is refused (the caller's
+        // once-per-slot trace), never added to stopped sensors — and the next
+        // request revives the slot, whose sensors were never created.
+        [Fact]
+        public void ANewSlot_OfADeadOwner_IsEvicted_ThePendingValueIsRefused_TheNextRequestRevives()
+        {
+            var sensors = CreateSensors();
+
+            var node = sensors.NodeFor("ops.user", _owner, "ci");
+            sensors.EvictDeadTokens((_, _) => false);
+
+            Assert.False(node.AddRestRequest(_owner, 1.0));
+            Assert.DoesNotContain(_created.Keys, path => path.Contains("/By owner/")); // nothing was created for a dead slot
+
+            sensors.AddRestRequest("ops.user", _owner, "ci", 2.0);
+
+            VerifyRestCreatedTimes(1); // fresh instances: the revival had nothing to re-initialize
+            foreach (var mocks in RestSensors())
+                mocks.Stoppable.Verify(s => s.InitAsync(), Times.Never);
+        }
+
+
         // The model treats "CI" and "ci" as one name (one live token per name,
         // whatever its case), but the tree keys by the spelling: the re-created
         // name opens a subtree of its own — matching the token the tooltip

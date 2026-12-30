@@ -1065,13 +1065,20 @@ namespace HSMServer.Authentication
                     if (row.NamedAtUtc is not null)
                         continue;
 
-                    var name = $"Token {number}";
+                    // The search for a free number walks its own counter: skipping
+                    // the names the owner already holds must not shift the rows
+                    // after the one that searched — each starts from its own position.
+                    var candidate = number;
+                    var name = $"Token {candidate}";
 
                     while (!taken.Add(name))
-                        name = $"Token {++number}";
+                        name = $"Token {++candidate}";
 
                     try
                     {
+                        // The old name is the note exactly as stored, never cut to the
+                        // note bound: the profile controller — the only surface that
+                        // ever wrote it — capped it at the same 200.
                         var named = row with { Description = row.Name, Name = name, NamedAtUtc = namedAt };
 
                         _databaseCore.PutApiToken(named);

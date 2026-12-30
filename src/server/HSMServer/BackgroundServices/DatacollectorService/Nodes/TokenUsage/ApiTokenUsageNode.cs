@@ -87,8 +87,16 @@ internal sealed class ApiTokenUsageNode
 
     // The owners whose requests reached this slot — guarded by _gate like
     // _disposed. The eviction predicate is asked per owner (a login segment
-    // does not map back to one owner: the sanitizer is lossy).
-    private readonly HashSet<Guid> _owners = [];
+    // does not map back to one owner: the sanitizer is lossy). Seeded with
+    // the owner whose request created the slot: the node is visible to the
+    // sweep the moment it is registered, and a sweep running before the
+    // first value is added must already have an owner to ask — without one it
+    // would evict a slot a live token has just started using, drop that first
+    // value and revive the slot on the next request (#2247 review).
+    // A later owner sharing the segment joins with its first value; a sweep
+    // in that gap drops that one value (refused, traced) and the next
+    // request revives the slot.
+    private readonly HashSet<Guid> _owners;
 
     // NOT nulled on disposal, deliberately: the sweep's anti-resurrection
     // pass re-stops THESE instances (see StopSensors), and a revival
@@ -99,13 +107,14 @@ internal sealed class ApiTokenUsageNode
     private IBarSensor<double> _mcpDuration;
 
 
-    public ApiTokenUsageNode(IDataCollector collector, string loginSegment, string tokenName)
+    public ApiTokenUsageNode(IDataCollector collector, string loginSegment, string tokenName, Guid ownerUserId)
     {
         _collector = collector;
 
         TokenName = tokenName;
         _tokenKey = $"{loginSegment}/{tokenName}";
         _prefix = UsagePath(loginSegment, tokenName);
+        _owners = [ownerUserId];
     }
 
 
