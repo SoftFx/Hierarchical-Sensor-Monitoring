@@ -7,7 +7,9 @@ using HSMDatabase.AccessManager.DatabaseEntities;
 using HSMServer.Authentication;
 using HSMServer.Core.Tests.DatabaseTests;
 using HSMServer.Core.Tests.MonitoringCoreTests.Fixture;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace HSMServer.Core.Tests.Authentication.ApiTokens
@@ -1646,6 +1648,69 @@ namespace HSMServer.Core.Tests.Authentication.ApiTokens
             // starts again from its own position, 3 — not from where the
             // first row's search stopped.
             Assert.Equal(["Token 2", "Token 1", "Token 3"], tokens.OrderBy(t => t.CreatedAtUtc).Select(t => t.Name).ToArray());
+        }
+
+
+        // #2247 review: a row without the marker may already carry a note — one the
+        // owner saved while a failed write left the row unmigrated, or one kept
+        // through a rollback to a server that drops the marker from every row it
+        // rewrites. The migration must not overwrite it with the row's text: the
+        // note stays, the text not carried is traced, and the row still gets its
+        // "Token N".
+        [Theory]
+        [InlineData("ci runner", "typed while the row sat unmigrated")] // the owner's later note
+        [InlineData("Token 1", "Grafana reader")]                        // after a rollback: a generated name must not become the note
+        public void Initialize_PreNameRowThatAlreadyCarriesANote_KeepsTheNote_AndTracesTheTextNotCarried(string text, string note)
+        {
+            var row = PreNameRow('B', text, new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc)) with { Description = note };
+            _databaseCoreManager.DatabaseCore.PutApiToken(row);
+
+            var logger = new Mock<ILogger<ApiTokenManager>>();
+
+            using (var manager = new ApiTokenManager(_databaseCoreManager.DatabaseCore, logger.Object))
+            {
+                manager.Initialize().Wait();
+
+                var token = Assert.Single(manager.GetTokensByOwner(OwnerId));
+                Assert.Equal("Token 1", token.Name);
+                Assert.Equal(note, token.Note);
+            }
+
+            Assert.Equal(note, _databaseCoreManager.DatabaseCore.GetApiToken(row.TokenId).Description);
+
+            logger.Verify(l => l.Log(
+                LogLevel.Warning,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((state, _) => state.ToString().Contains(text)),
+                It.IsAny<Exception>(),
+                It.IsAny<Func<It.IsAnyType, Exception, string>>()), Times.Once);
+        }
+
+        // A blank Description is no note: the old text becomes the note as usual.
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   ")]
+        public void Initialize_PreNameRowWithABlankDescription_GetsTheOldTextAsTheNote(string description)
+        {
+            var row = PreNameRow('B', "ci runner", new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc)) with { Description = description };
+            _databaseCoreManager.DatabaseCore.PutApiToken(row);
+
+            var logger = new Mock<ILogger<ApiTokenManager>>();
+
+            using var manager = new ApiTokenManager(_databaseCoreManager.DatabaseCore, logger.Object);
+            manager.Initialize().Wait();
+
+            var token = Assert.Single(manager.GetTokensByOwner(OwnerId));
+            Assert.Equal("Token 1", token.Name);
+            Assert.Equal("ci runner", token.Note);
+
+            logger.Verify(l => l.Log(
+                LogLevel.Warning,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((state, _) => state.ToString().Contains("already carries a note")),
+                It.IsAny<Exception>(),
+                It.IsAny<Func<It.IsAnyType, Exception, string>>()), Times.Never);
         }
 
 

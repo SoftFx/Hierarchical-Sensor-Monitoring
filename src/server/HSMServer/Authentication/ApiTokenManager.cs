@@ -1004,9 +1004,11 @@ namespace HSMServer.Authentication
         }
 
         // Boot migration of the named model (#2246, ADR-0028). A row without the name
-        // marker (NamedAtUtc null) predates it: its Name is the user's free-text note
-        // and its Description is empty. The note moves to Description and the row is
-        // named "Token N", N = 1.. per owner by creation order (ties by entity id)
+        // marker (NamedAtUtc null) is in the pre-name shape: its Name is the user's
+        // free-text note and its Description is empty — unless the row has been through
+        // the named model before and carries a note (see the loop: it is never
+        // overwritten). The note moves to Description and the row is named "Token N",
+        // N = 1.. per owner by creation order (ties by entity id)
         // over ALL the owner's rows — live and dead, migrated or not. Every row holds
         // a position, so the first migration of an owner numbers the rows the way a
         // later retry sees them too; nothing is ever renumbered — a migrated row
@@ -1080,10 +1082,29 @@ namespace HSMServer.Authentication
 
                     try
                     {
-                        // The old name is the note exactly as stored, never cut to the
-                        // note bound: the profile controller — the only surface that
+                        // A note already on the row is never overwritten. A pre-name row's
+                        // Description is empty unless the row has been through the named
+                        // model before: a note the owner saved while a failed write left
+                        // the row unmigrated, or one kept through a rollback to a server
+                        // that drops the marker from every row it rewrites. The note stays
+                        // then, and the row's text is not carried into it — with a trace,
+                        // for that text may be the owner's (#2247 review).
+                        //
+                        // Otherwise the old name is the note exactly as stored, never cut
+                        // to the note bound: the profile controller — the only surface that
                         // ever wrote it — capped it at the same 200.
-                        var named = row with { Description = row.Name, Name = name, NamedAtUtc = namedAt };
+                        var keepsNote = !string.IsNullOrWhiteSpace(row.Description);
+
+                        if (keepsNote)
+                            _logger.LogWarning("API token name migration: entity {EntityId} already carries a note, which is kept; the row's text '{Text}' is not carried into it",
+                                row.EntityId, row.Name);
+
+                        var named = row with
+                        {
+                            Description = keepsNote ? row.Description : row.Name,
+                            Name = name,
+                            NamedAtUtc = namedAt,
+                        };
 
                         _databaseCore.PutApiToken(named);
                         Publish(named);
